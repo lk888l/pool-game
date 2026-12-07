@@ -1,0 +1,23 @@
+[package]
+name = "billiards-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bevy = { workspace = true, features = [
+    "default_app", "bevy_winit", "keyboard", "mouse", "x11",
+    "bevy_pbr", "bevy_post_process", "bevy_anti_alias",
+    "bevy_ui_render", "bevy_core_pipeline", "multi_threaded",
+    "default_font", "system_font_discovery", "complex_script_segmentation",
+    "tonemapping_luts", "area_light_luts", "dfg_lut", "bluenoise_texture",
+    "experimental_pbr_pcss", "pbr_anisotropy_texture",
+    "pbr_multi_layer_material_textures",
+    "bevy_gltf", "png", "zstd_rust",
+] }
+billiards-domain.workspace = true
+billiards-game.workspace = true
+billiards-sim.workspace = true
+earcutr = "0.5"
+ron.workspace = true
+serde.workspace = true

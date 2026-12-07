@@ -1,0 +1,8 @@
+{
+    "chinese-nine-foot": (
+        cabinet: "models/q8-cabinet.glb",
+        // Playing length, cloth height, playing width in metres (world X/Y/Z).
+        reference_m: (2.540, 0.798, 1.270),
+        feet_xz_m: [(-1.051, -0.485), (-1.051, 0.485), (1.051, -0.485), (1.051, 0.485)],
+    ),
+}

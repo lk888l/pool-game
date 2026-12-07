@@ -1,0 +1,9 @@
+// Starting calibration for practice. Coefficients are dimensionless.
+(
+    id: "chinese-cloth",
+    slide_friction: 0.20,
+    roll_friction: 0.01,
+    ball_restitution: 0.95,
+    rail_restitution: 0.85,
+    max_speed_mps: 5.0,
+)

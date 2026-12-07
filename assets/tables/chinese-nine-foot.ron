@@ -1,0 +1,11 @@
+// Metres and kilograms. Height is the cloth surface above the floor.
+(
+    id: "chinese-nine-foot",
+    length_m: 2.540,
+    width_m: 1.270,
+    height_m: 0.798,
+    ball_radius_m: 0.028575,
+    ball_mass_kg: 0.165,
+    corner_mouth_m: 0.084,
+    side_mouth_m: 0.087,
+)

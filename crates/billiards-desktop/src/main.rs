@@ -1,0 +1,92 @@
+mod controls;
+mod hud;
+mod mesh;
+mod occlusion;
+mod scene;
+mod shaders;
+mod studio;
+mod surface;
+
+use std::path::PathBuf;
+
+use bevy::{
+    image::{ImagePlugin, ImageSamplerDescriptor},
+    prelude::*,
+};
+use billiards_domain::Catalog;
+use billiards_game::GamePlugin;
+
+fn bundled_file(name: &str) -> PathBuf {
+    let relative = PathBuf::from("assets").join(name);
+    if relative.is_file() {
+        return relative;
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let beside_exe = dir.join(&relative);
+        if beside_exe.is_file() {
+            return beside_exe;
+        }
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(relative)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let catalog = Catalog::load(
+        std::env::args_os()
+            .nth(1)
+            .map_or_else(|| bundled_file("catalog.ron"), PathBuf::from),
+    )?;
+    // Exercise catalogs can live anywhere. The renderer's models and textures
+    // travel together with the installed desktop content.
+    let visuals_file = bundled_file("table-visuals.ron");
+    let skins = scene::TableSkins::load(&visuals_file)?;
+    let art_root =
+        std::fs::canonicalize(visuals_file.parent().expect("asset file has a directory"))?;
+    App::new()
+        .insert_resource(skins)
+        .add_plugins(
+            DefaultPlugins
+                .set(AssetPlugin {
+                    file_path: art_root.to_string_lossy().into_owned(),
+                    ..default()
+                })
+                .set(ImagePlugin {
+                    default_sampler: ImageSamplerDescriptor {
+                        anisotropy_clamp: 16,
+                        ..ImageSamplerDescriptor::linear()
+                    },
+                })
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        title: "中式台球训练".into(),
+                        resolution: (1280, 800).into(),
+                        ..default()
+                    }),
+                    ..default()
+                }),
+        )
+        .add_plugins((GamePlugin::new(catalog), shaders::BilliardsMaterialsPlugin))
+        .init_resource::<controls::Controls>()
+        .add_systems(Startup, (studio::spawn, scene::equipment, hud::spawn))
+        .add_systems(
+            Update,
+            (
+                controls::read_input,
+                scene::enhance_cabinet_materials,
+                scene::update_table,
+                scene::spawn_balls,
+                scene::update_balls,
+                occlusion::update_ball_shades,
+                scene::update_view,
+                studio::fixture_visibility,
+                hud::refresh,
+            )
+                .chain(),
+        )
+        .run();
+    Ok(())
+}

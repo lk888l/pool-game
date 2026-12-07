@@ -1,0 +1,14 @@
+[package]
+name = "billiards-game"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bevy.workspace = true
+billiards-domain.workspace = true
+billiards-sim.workspace = true
+
+[dev-dependencies]
+ron.workspace = true
+tempfile = "3"

@@ -1,0 +1,244 @@
+use billiards_domain::{BallRole, Catalog, Point};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+fn assets() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets")
+}
+
+#[test]
+fn default_equipment_and_practices() {
+    let catalog = Catalog::load(assets().join("catalog.ron")).unwrap();
+    let ids: Vec<_> = (0..catalog.practice_count())
+        .map(|i| catalog.setup(i).unwrap().practice.id)
+        .collect();
+    assert_eq!(ids, ["straight", "cut", "cushion"]);
+    assert!(catalog.setup(catalog.practice_count()).is_none());
+    let setup = catalog.setup(0).unwrap();
+    let t = &setup.table;
+    assert_eq!((t.length_m, t.width_m, t.height_m), (2.540, 1.270, 0.798));
+    assert_eq!((t.ball_radius_m * 2.0, t.ball_mass_kg), (0.05715, 0.165));
+    assert_eq!((t.corner_mouth_m, t.side_mouth_m), (0.084, 0.087));
+    assert_eq!(setup.cloth.rail_restitution, 0.85);
+    for index in 0..catalog.practice_count() {
+        let practice = catalog.setup(index).unwrap().practice;
+        assert_eq!(practice.balls.len(), 2);
+        assert_eq!(
+            practice
+                .balls
+                .iter()
+                .filter(|b| b.role == BallRole::Cue)
+                .count(),
+            1
+        );
+        assert!((practice.aim.length() - 1.0).abs() < 1e-5);
+    }
+}
+
+fn cross(a: Point, b: Point) -> f32 {
+    a.x * b.z - a.z * b.x
+}
+
+fn assert_simple_ccw(points: &[Point]) {
+    let edges: Vec<_> = points
+        .iter()
+        .copied()
+        .zip(points.iter().copied().cycle().skip(1))
+        .collect();
+    let double_area: f32 = edges.iter().map(|&(a, b)| cross(a, b)).sum();
+    assert!(double_area > 0.0);
+    for (i, &(a, b)) in edges.iter().enumerate() {
+        assert!((a - b).length() > 1e-6);
+        for &(c, d) in &edges[i + 1..] {
+            let ab = b - a;
+            let cd = d - c;
+            let intersects = cross(ab, c - a) * cross(ab, d - a) < 0.0
+                && cross(cd, a - c) * cross(cd, b - c) < 0.0;
+            assert!(
+                !intersects,
+                "polygon edges {a:?}–{b:?} and {c:?}–{d:?} cross"
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_geometry_has_open_mouths_rounded_shoulders_and_deeper_capture() {
+    let table = Catalog::load(assets().join("catalog.ron"))
+        .unwrap()
+        .setup(0)
+        .unwrap()
+        .table;
+    let geo = table.geometry();
+    assert_eq!((geo.rails.len(), geo.pockets.len()), (6, 6));
+    assert_simple_ccw(&geo.bed_outline);
+    for (i, pocket) in geo.pockets.iter().enumerate() {
+        let width = if i == 1 || i == 4 {
+            table.side_mouth_m
+        } else {
+            table.corner_mouth_m
+        };
+        assert!(((pocket.mouth[1] - pocket.mouth[0]).length() - width).abs() < 1e-5);
+        assert!((pocket.outward.length() - 1.0).abs() < 1e-6);
+        for j in 0..2 {
+            let tunnel = pocket.capture[j] - pocket.mouth[j];
+            assert!(tunnel.dot(pocket.outward) > table.ball_radius_m);
+            assert!(cross(tunnel, pocket.outward).abs() < 1e-6);
+        }
+        let rail = &geo.rails[i];
+        assert_simple_ccw(&rail.outline);
+        assert_eq!(rail.face[0], pocket.capture[1]);
+        assert_eq!(
+            *geo.rails[(i + 5) % 6].face.last().unwrap(),
+            pocket.capture[0]
+        );
+        assert!(rail.face.len() > 6);
+    }
+}
+
+// A private copy allows exercising invalid content through the public loader.
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("billiards-domain-{}-{id}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let fixture = Self(path);
+        fixture.set(
+            "catalog.ron",
+            r#"(tables:["t"],cloths:["c"],practices:["p"])"#,
+        );
+        for (src, dest) in [
+            ("tables/chinese-nine-foot.ron", "t"),
+            ("cloths/chinese-cloth.ron", "c"),
+            ("practices/straight.ron", "p"),
+        ] {
+            fs::copy(assets().join(src), fixture.0.join(dest)).unwrap();
+        }
+        fixture
+    }
+
+    fn set(&self, name: &str, contents: &str) {
+        fs::write(self.0.join(name), contents).unwrap();
+    }
+
+    fn replace(&self, name: &str, from: &str, to: &str) {
+        let text = fs::read_to_string(self.0.join(name)).unwrap();
+        assert!(text.contains(from));
+        self.set(name, &text.replace(from, to));
+    }
+
+    fn load(&self) -> Result<Catalog, String> {
+        Catalog::load(self.0.join("catalog.ron")).map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        for name in ["catalog.ron", "t", "c", "p", "t2", "c2", "p2"] {
+            let _ = fs::remove_file(self.0.join(name));
+        }
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+#[test]
+fn accepts_frozen_balls_and_valid_mouth_positions_but_rejects_jaw_penetration() {
+    let original = "(x: -0.64, z: 0.0)";
+    for (position, valid) in [
+        ("(x: -0.64, z: 0.606425)", true), // Tangent to the straight rail.
+        ("(x: 0.0, z: 0.625)", true),      // Resting in front of the side pocket.
+        ("(x: 0.18285, z: 0.0)", true),    // Tangent to the object ball.
+        ("(x: -0.64, z: 0.607)", false),
+        ("(x: 0.050, z: 0.624)", false), // Would penetrate the rounded jaw.
+        ("(x: 1.265, z: 0.630)", false), // Centre is beyond the corner cutout.
+    ] {
+        let fixture = Fixture::new();
+        fixture.replace("p", original, position);
+        assert_eq!(fixture.load().is_ok(), valid, "{position}");
+    }
+}
+
+#[test]
+fn ordered_practices_resolve_their_own_equipment_and_allow_single_cue() {
+    let fixture = Fixture::new();
+    for (src, dst) in [("t", "t2"), ("c", "c2"), ("p", "p2")] {
+        fs::copy(fixture.0.join(src), fixture.0.join(dst)).unwrap();
+    }
+    fixture.replace("t2", "chinese-nine-foot", "second-table");
+    fixture.replace("t2", "2.540", "2.600");
+    fixture.replace("c2", "chinese-cloth", "second-cloth");
+    fixture.replace("c2", "0.85", "0.75");
+    fixture.replace("p2", "chinese-nine-foot", "second-table");
+    fixture.replace("p2", "chinese-cloth", "second-cloth");
+    fixture.replace("p2", r#""straight""#, r#""one-ball""#);
+    fixture.replace(
+        "p2",
+        r#"(id: "object", role: Object, position: (x: 0.24, z: 0.0)),"#,
+        "",
+    );
+    fixture.set(
+        "catalog.ron",
+        r#"(tables:["t","t2"],cloths:["c","c2"],practices:["p2","p"])"#,
+    );
+    let catalog = fixture.load().unwrap();
+    let one = catalog.setup(0).unwrap();
+    assert_eq!(one.practice.balls.len(), 1);
+    assert_eq!(
+        (one.table.length_m, one.cloth.rail_restitution),
+        (2.6, 0.75)
+    );
+    let two = catalog.setup(1).unwrap();
+    assert_eq!(two.practice.balls.len(), 2);
+    assert_eq!(
+        (two.table.length_m, two.cloth.rail_restitution),
+        (2.54, 0.85)
+    );
+}
+
+#[test]
+fn rejects_ambiguous_or_missing_content_with_context() {
+    for (field, id, error) in [
+        ("tables", "t", "duplicate table"),
+        ("cloths", "c", "duplicate cloth"),
+        ("practices", "p", "duplicate practice"),
+    ] {
+        let fixture = Fixture::new();
+        fixture.replace(
+            "catalog.ron",
+            &format!(r#"{field}:["{id}"]"#),
+            &format!(r#"{field}:["{id}","{id}"]"#),
+        );
+        assert!(fixture.load().unwrap_err().contains(error));
+    }
+    for (file, from, to, expected) in [
+        ("p", "chinese-nine-foot", "unknown", "unknown table"),
+        ("p", "chinese-cloth", "unknown", "unknown cloth"),
+        ("p", r#""object""#, r#""cue""#, "duplicate ball"),
+        ("p", "role: Object", "role: Cue", "exactly one cue"),
+        ("p", "x: 0.24", "x: -0.64", "overlap"),
+        ("p", "x: -0.64", "x: 3.0", "on the cloth"),
+        ("p", "x: 1.0", "x: 0.0", "aim"),
+        ("t", "0.084", "0.05", "pocket mouths"),
+        ("c", "0.85", "1.2", "restitution"),
+        ("c", "0.20", "NaN", "finite"),
+        ("catalog.ron", r#"["p"]"#, "[]", "include a practice"),
+        (
+            "catalog.ron",
+            r#"["p"]"#,
+            r#"["missing.ron"]"#,
+            "missing.ron",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        fixture.replace(file, from, to);
+        let error = fixture.load().unwrap_err();
+        assert!(error.contains(expected), "{error}");
+    }
+}

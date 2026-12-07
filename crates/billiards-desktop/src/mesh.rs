@@ -1,0 +1,320 @@
+use std::collections::HashMap;
+
+use bevy::{asset::RenderAssetUsages, prelude::*, render::render_resource::PrimitiveTopology};
+
+const SMOOTH_ANGLE_DEG: f32 = 52.0;
+
+/// Each material uses one batched mesh. UV distances are metres; the material
+/// chooses a physical repeat distance for each finish.
+#[derive(Default)]
+pub struct SurfaceMesh {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    colors: Option<Vec<[f32; 4]>>,
+}
+
+impl SurfaceMesh {
+    /// Bake the drop-off in light from the mouth down into a stationary cavity.
+    pub fn shade_well(&mut self, bed: f32) {
+        self.colors = Some(
+            self.positions
+                .iter()
+                .map(|p| {
+                    let depth = ((bed + 0.018 - p[1]) / 0.12).clamp(0.0, 1.0);
+                    let light = (1.0 - depth * 0.7).powi(2);
+                    [light, light, light, 1.0]
+                })
+                .collect(),
+        );
+    }
+
+    /// An uncapped length of cord. Adjacent strands hide the tiny open ends.
+    pub fn cord(&mut self, start: Vec3, end: Vec3, radius: f32) {
+        let axis = (end - start).normalize();
+        let u = axis.any_orthonormal_vector() * radius;
+        let v = axis.cross(u);
+        const SIDES: usize = 8;
+        for i in 0..SIDES {
+            let radial = |j: usize| {
+                let t = std::f32::consts::TAU * (j % SIDES) as f32 / SIDES as f32;
+                u * t.cos() + v * t.sin()
+            };
+            let a = radial(i);
+            let b = radial(i + 1);
+            self.quad(
+                [start + a, end + a, end + b, start + b],
+                [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y],
+                a + b,
+            );
+        }
+    }
+
+    fn triangle(&mut self, mut p: [Vec3; 3], mut uv: [Vec2; 3], outward: Vec3) {
+        let mut n = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
+        if n == Vec3::ZERO {
+            return;
+        }
+        if n.dot(outward) < 0.0 {
+            p.swap(1, 2);
+            uv.swap(1, 2);
+            n = -n;
+        }
+        self.positions.extend(p.map(|v| v.to_array()));
+        self.normals.extend([n.to_array(); 3]);
+        self.uvs.extend(uv.map(|v| v.to_array()));
+    }
+
+    fn triangle_colored(
+        &mut self,
+        mut p: [Vec3; 3],
+        mut uv: [Vec2; 3],
+        mut colors: [[f32; 4]; 3],
+        outward: Vec3,
+    ) {
+        let mut n = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
+        if n == Vec3::ZERO {
+            return;
+        }
+        if n.dot(outward) < 0.0 {
+            p.swap(1, 2);
+            uv.swap(1, 2);
+            colors.swap(1, 2);
+            n = -n;
+        }
+        self.positions.extend(p.map(|v| v.to_array()));
+        self.normals.extend([n.to_array(); 3]);
+        self.uvs.extend(uv.map(|v| v.to_array()));
+        self.colors.get_or_insert_with(Vec::new).extend(colors);
+    }
+
+    pub fn quad(&mut self, p: [Vec3; 4], uv: [Vec2; 4], outward: Vec3) {
+        for indices in [[0, 1, 2], [0, 2, 3]] {
+            self.triangle(indices.map(|i| p[i]), indices.map(|i| uv[i]), outward);
+        }
+    }
+
+    pub fn quad_colored(
+        &mut self,
+        p: [Vec3; 4],
+        uv: [Vec2; 4],
+        colors: [[f32; 4]; 4],
+        outward: Vec3,
+    ) {
+        for indices in [[0, 1, 2], [0, 2, 3]] {
+            self.triangle_colored(
+                indices.map(|i| p[i]),
+                indices.map(|i| uv[i]),
+                indices.map(|i| colors[i]),
+                outward,
+            );
+        }
+    }
+
+    /// Join successive profiles without closing the ends. The accumulated U
+    /// coordinate and the profile distance V are valid on vertical walls too.
+    pub fn band(&mut self, a: &[Vec3], b: &[Vec3], facing: impl Fn(Vec3, Vec3) -> Vec3) {
+        let mut u = 0.0;
+        for (a, b) in a.windows(2).zip(b.windows(2)) {
+            let length = a[0].distance(a[1]);
+            let uv = [
+                Vec2::new(u, 0.0),
+                Vec2::new(u + length, 0.0),
+                Vec2::new(u + length, b[1].distance(a[1])),
+                Vec2::new(u, b[0].distance(a[0])),
+            ];
+            self.quad([a[0], a[1], b[1], b[0]], uv, facing(a[0], a[1]));
+            u += length;
+        }
+    }
+
+    /// Ear clipping keeps the concave cuts at each pocket mouth.
+    pub fn cap(&mut self, ring: &[Vec3], uv: impl Fn(Vec3) -> Vec2) {
+        let coords: Vec<_> = ring.iter().flat_map(|p| [p.x as f64, p.z as f64]).collect();
+        let indices = earcutr::earcut(&coords, &[], 2).expect("valid table polygon");
+        for &[a, b, c] in indices.as_chunks::<3>().0 {
+            let positions = [a, b, c].map(|i| ring[i]);
+            self.triangle(positions, positions.map(&uv), Vec3::Y);
+        }
+    }
+
+    /// Angle-weighted smooth normals across coincident vertices whose face
+    /// normals meet within `max_angle_rad`, preserving crisp hard creases.
+    fn smooth_normals(&mut self, max_angle_rad: f32) {
+        let n = self.positions.len();
+        if n == 0 {
+            return;
+        }
+        let cos_limit = max_angle_rad.cos();
+        let mut weights = vec![0.0_f32; n];
+        for t in 0..(n / 3) {
+            let i0 = t * 3;
+            let p0 = Vec3::from(self.positions[i0]);
+            let p1 = Vec3::from(self.positions[i0 + 1]);
+            let p2 = Vec3::from(self.positions[i0 + 2]);
+            let angle = |a: Vec3, b: Vec3, c: Vec3| {
+                let u = (b - a).normalize_or_zero();
+                let v = (c - a).normalize_or_zero();
+                u.dot(v).clamp(-1.0, 1.0).acos()
+            };
+            weights[i0] = angle(p0, p1, p2);
+            weights[i0 + 1] = angle(p1, p2, p0);
+            weights[i0 + 2] = angle(p2, p0, p1);
+        }
+
+        const CELL: f32 = 1e-3;
+        const EPS: f32 = 1e-5;
+        const EPS_SQ: f32 = EPS * EPS;
+        let cell_of = |x: f32| (x / CELL).floor() as i32;
+
+        let mut grid: HashMap<[i32; 3], Vec<usize>> = HashMap::with_capacity(n / 3);
+        for (i, p) in self.positions.iter().enumerate() {
+            grid.entry([cell_of(p[0]), cell_of(p[1]), cell_of(p[2])])
+                .or_default()
+                .push(i);
+        }
+
+        let mut smoothed = Vec::with_capacity(n);
+        for i in 0..n {
+            let pi = Vec3::from(self.positions[i]);
+            let ni = Vec3::from(self.normals[i]);
+            let mut acc = Vec3::ZERO;
+            for cx in cell_of(pi.x - EPS)..=cell_of(pi.x + EPS) {
+                for cy in cell_of(pi.y - EPS)..=cell_of(pi.y + EPS) {
+                    for cz in cell_of(pi.z - EPS)..=cell_of(pi.z + EPS) {
+                        if let Some(bucket) = grid.get(&[cx, cy, cz]) {
+                            for &j in bucket {
+                                let pj = Vec3::from(self.positions[j]);
+                                if pi.distance_squared(pj) <= EPS_SQ {
+                                    let nj = Vec3::from(self.normals[j]);
+                                    if ni.dot(nj) >= cos_limit {
+                                        acc += nj * weights[j];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            smoothed.push(acc.try_normalize().unwrap_or(ni).to_array());
+        }
+        self.normals = smoothed;
+    }
+
+    pub fn finish(mut self) -> Mesh {
+        self.smooth_normals(SMOOTH_ANGLE_DEG.to_radians());
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs);
+        if let Some(colors) = self.colors {
+            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+        }
+        mesh.with_generated_tangents()
+            .expect("surface mesh has triangle positions, normals and UVs")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::mesh::VertexAttributeValues;
+
+    #[test]
+    fn the_cloth_top_preserves_a_concave_cutout_and_faces_up() {
+        let ring = [[0., 0.], [2., 0.], [2., 1.], [1., 1.], [1., 2.], [0., 2.]]
+            .map(|[x, z]| Vec3::new(x, 1., z));
+        let mut mesh = SurfaceMesh::default();
+        mesh.cap(&ring, |p| p.xz());
+        let mesh = mesh.finish();
+        let Some(VertexAttributeValues::Float32x3(vertices)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("slab has no positions")
+        };
+        let mut area = 0.;
+        for [a, b, c] in vertices.as_chunks::<3>().0 {
+            let normal = (Vec3::from(*b) - Vec3::from(*a)).cross(Vec3::from(*c) - Vec3::from(*a));
+            assert!(normal.y > 0.);
+            area += normal.length() * 0.5;
+        }
+        assert!((area - 3.).abs() < 1e-6);
+        assert!(mesh.contains_attribute(Mesh::ATTRIBUTE_TANGENT));
+    }
+
+    #[test]
+    fn smooth_normals_blend_shallow_bevels_and_keep_hard_creases() {
+        let mut mesh = SurfaceMesh::default();
+        let uv = [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y];
+        // Horizontal quad on X in [0, 1], Z in [0, 1].
+        mesh.quad(
+            [
+                Vec3::new(0., 0., 0.),
+                Vec3::new(1., 0., 0.),
+                Vec3::new(1., 0., 1.),
+                Vec3::new(0., 0., 1.),
+            ],
+            uv,
+            Vec3::Y,
+        );
+        // 30-degree bevel attached along X = 1.
+        let tilt = 30_f32.to_radians();
+        mesh.quad(
+            [
+                Vec3::new(1., 0., 0.),
+                Vec3::new(1. + tilt.cos(), -tilt.sin(), 0.),
+                Vec3::new(1. + tilt.cos(), -tilt.sin(), 1.),
+                Vec3::new(1., 0., 1.),
+            ],
+            uv,
+            Vec3::new(tilt.sin(), tilt.cos(), 0.),
+        );
+        // 90-degree hard wall attached along X = 0.
+        mesh.quad(
+            [
+                Vec3::new(0., 0., 0.),
+                Vec3::new(0., 0., 1.),
+                Vec3::new(0., -1., 1.),
+                Vec3::new(0., -1., 0.),
+            ],
+            uv,
+            -Vec3::X,
+        );
+        let built = mesh.finish();
+        let Some(VertexAttributeValues::Float32x3(positions)) =
+            built.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("missing positions");
+        };
+        let Some(VertexAttributeValues::Float32x3(normals)) =
+            built.attribute(Mesh::ATTRIBUTE_NORMAL)
+        else {
+            panic!("missing normals");
+        };
+        let bevel_normals: Vec<Vec3> = positions
+            .iter()
+            .zip(normals)
+            .filter(|(p, _)| (p[0] - 1.0).abs() < 1e-5 && p[1].abs() < 1e-5)
+            .map(|(_, &n)| Vec3::from(n))
+            .collect();
+        assert!(!bevel_normals.is_empty());
+        for n in &bevel_normals {
+            assert!(
+                n.x > 0.1 && n.y > 0.9,
+                "expected blended bevel normal, got {n}"
+            );
+        }
+        let crease_normals: Vec<Vec3> = positions
+            .iter()
+            .zip(normals)
+            .filter(|(p, _)| p[0].abs() < 1e-5 && p[1].abs() < 1e-5)
+            .map(|(_, &n)| Vec3::from(n))
+            .collect();
+        assert!(crease_normals.iter().any(|n| n.dot(Vec3::Y) > 0.999));
+        assert!(crease_normals.iter().any(|n| n.dot(-Vec3::X) > 0.999));
+        assert!(built.contains_attribute(Mesh::ATTRIBUTE_TANGENT));
+    }
+}

@@ -1,0 +1,11 @@
+(
+    id: "cut",
+    name: "薄切碰撞",
+    table: "chinese-nine-foot",
+    cloth: "chinese-cloth",
+    balls: [
+        (id: "cue", role: Cue, position: (x: -0.64, z: 0.0)),
+        (id: "object", role: Object, position: (x: 0.24, z: 0.033)),
+    ],
+    aim: (x: 1.0, z: 0.0),
+)

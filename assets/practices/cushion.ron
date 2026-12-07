@@ -1,0 +1,11 @@
+(
+    id: "cushion",
+    name: "库边反弹",
+    table: "chinese-nine-foot",
+    cloth: "chinese-cloth",
+    balls: [
+        (id: "cue", role: Cue, position: (x: -0.56, z: -0.14)),
+        (id: "object", role: Object, position: (x: 0.56, z: -0.30)),
+    ],
+    aim: (x: 0.8, z: 0.6),
+)

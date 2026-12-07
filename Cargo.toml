@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/billiards-domain", "crates/billiards-sim", "crates/billiards-game", "crates/billiards-desktop"]
+default-members = ["crates/billiards-desktop"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+rust-version = "1.97.1"
+
+[workspace.dependencies]
+bevy = { version = "=0.20.1", default-features = false, features = ["std"] }
+bevy_rapier3d = { version = "=0.37.0", default-features = false, features = ["dim3"] }
+billiards-domain = { path = "crates/billiards-domain" }
+billiards-sim = { path = "crates/billiards-sim" }
+billiards-game = { path = "crates/billiards-game" }
+serde = { version = "1", features = ["derive"] }
+ron = "0.12"
+
+# Keep the renderer build practical on development machines.
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = 2
+

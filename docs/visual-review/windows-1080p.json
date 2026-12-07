@@ -1,0 +1,28 @@
+{
+  "platform": "Windows",
+  "backend": "Vulkan",
+  "driver": "595.97",
+  "threshold_p95_ms": 16.7,
+  "before": {
+    "width": 1920,
+    "height": 1080,
+    "adapter": "NVIDIA GeForce RTX 3050 Laptop GPU",
+    "samples": 9385,
+    "p50_ms": 3.1408,
+    "p95_ms": 3.933,
+    "p99_ms": 4.724,
+    "average_fps": 312.8155455986933,
+    "method": "Uncapped update-to-update wall time, 8s warmup plus 30s pan/stroke/rolling. No screenshot readbacks during measurement."
+  },
+  "after": {
+    "width": 1920,
+    "height": 1080,
+    "adapter": "NVIDIA GeForce RTX 3050 Laptop GPU",
+    "samples": 2213,
+    "p50_ms": 13.4166,
+    "p95_ms": 15.5176,
+    "p99_ms": 16.1795,
+    "average_fps": 73.72128335315921,
+    "method": "Uncapped update-to-update wall time, 8s warmup plus 30s pan/stroke/rolling. No screenshot readbacks during measurement."
+  }
+}
