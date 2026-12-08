@@ -4,7 +4,7 @@ use bevy::{
     image::{ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor},
     light::NotShadowCaster,
     math::Affine2,
-    pbr::{ExtendedMaterial, ParallaxMappingMethod},
+    pbr::ExtendedMaterial,
     prelude::*,
 };
 use billiards_domain::{Pocket, Point, RailProfile, TableSpec};
@@ -56,7 +56,9 @@ pub struct Palette {
     pub leather: Handle<StandardMaterial>,
     pub maple: Handle<StandardMaterial>,
     pub walnut: Handle<StandardMaterial>,
+    pub wrap: Handle<StandardMaterial>,
     pub brass: Handle<StandardMaterial>,
+    pub chrome: Handle<StandardMaterial>,
     pub ivory: Handle<StandardMaterial>,
     pub cue_ball: Handle<ResinBallMaterial>,
     pub object_ball: Handle<ResinBallMaterial>,
@@ -71,6 +73,8 @@ impl Palette {
         ball_materials: &mut Assets<ResinBallMaterial>,
     ) -> Self {
         let baize_orm = texture(server, "materials/baize-orm.ktx2", false);
+        // Liber Win 8848 100% Australian Merino directional napped wool baize:
+        // ultra-matte wool reflectance (0.13) with fine 88 mm sheared fleece tiling.
         let cloth_base = StandardMaterial {
             base_color_texture: Some(texture(server, "materials/baize-color.ktx2", true)),
             normal_map_texture: Some(texture(server, "materials/baize-normal.ktx2", false)),
@@ -78,8 +82,8 @@ impl Palette {
             occlusion_texture: Some(baize_orm),
             perceptual_roughness: 1.0,
             metallic: 0.0,
-            reflectance: 0.30,
-            uv_transform: Affine2::from_scale(Vec2::splat(1.0 / 0.096)),
+            reflectance: 0.13,
+            uv_transform: Affine2::from_scale(Vec2::splat(1.0 / 0.088)),
             ..default()
         };
         let timber_orm = texture(server, "materials/timber-orm.ktx2", false);
@@ -87,15 +91,14 @@ impl Palette {
         let hide_color = texture(server, "materials/pocket-hide-color.ktx2", true);
         let hide_normal = texture(server, "materials/pocket-hide-normal.ktx2", false);
         let hide_orm = texture(server, "materials/pocket-hide-orm.ktx2", false);
-        let hide_depth = texture(server, "materials/pocket-hide-depth.ktx2", false);
         let resin = |image| ExtendedMaterial {
             base: StandardMaterial {
                 base_color_texture: Some(texture(server, image, true)),
-                perceptual_roughness: 0.032,
+                perceptual_roughness: 0.022,
                 metallic: 0.0,
-                reflectance: 0.62,
+                reflectance: 0.68,
                 clearcoat: 1.0,
-                clearcoat_perceptual_roughness: 0.012,
+                clearcoat_perceptual_roughness: 0.008,
                 ..default()
             },
             extension: ResinBallExtension::default(),
@@ -103,7 +106,7 @@ impl Palette {
         Self {
             cushion: baize_materials.add(ExtendedMaterial {
                 base: StandardMaterial {
-                    base_color: Color::srgb(0.95, 0.99, 0.97),
+                    base_color: Color::srgb(0.98, 1.0, 0.97),
                     ..cloth_base.clone()
                 },
                 extension: BaizeExtension::cushion(),
@@ -119,28 +122,27 @@ impl Palette {
                 ..default()
             }),
             markings: materials.add(StandardMaterial {
-                base_color: Color::srgba(0.90, 0.95, 0.92, 0.44),
-                perceptual_roughness: 0.94,
+                base_color: Color::srgba(0.94, 0.96, 0.91, 0.19),
+                perceptual_roughness: 0.95,
                 metallic: 0.0,
-                reflectance: 0.22,
+                reflectance: 0.14,
                 alpha_mode: AlphaMode::Blend,
                 ..default()
             }),
+            // JOY Q8 deep dark mahogany / oxblood-rosewood satin rails:
+            // low reflectance & calm satin coat prevent milky window reflections!
             walnut: materials.add(StandardMaterial {
-                base_color: Color::srgb(0.66, 0.54, 0.46),
+                base_color: Color::WHITE,
                 base_color_texture: Some(texture(server, "materials/timber-color.ktx2", true)),
                 normal_map_texture: Some(texture(server, "materials/timber-normal.ktx2", false)),
                 metallic_roughness_texture: Some(timber_orm.clone()),
                 occlusion_texture: Some(timber_orm),
-                depth_map: Some(texture(server, "materials/timber-depth.ktx2", false)),
-                parallax_depth_scale: 0.0020,
-                parallax_mapping_method: ParallaxMappingMethod::Relief { max_steps: 4 },
                 perceptual_roughness: 1.0,
                 metallic: 0.0,
-                reflectance: 0.46,
-                clearcoat: 0.90,
-                clearcoat_perceptual_roughness: 0.065,
-                uv_transform: Affine2::from_scale(Vec2::new(1.0 / 0.68, 1.0 / 0.15)),
+                reflectance: 0.17,
+                clearcoat: 0.08,
+                clearcoat_perceptual_roughness: 0.36,
+                uv_transform: Affine2::from_scale(Vec2::new(1.0 / 0.78, 1.0 / 0.18)),
                 ..default()
             }),
             maple: materials.add(StandardMaterial {
@@ -150,80 +152,102 @@ impl Palette {
                 occlusion_texture: Some(maple_orm),
                 perceptual_roughness: 1.0,
                 metallic: 0.0,
-                reflectance: 0.48,
-                clearcoat: 0.52,
-                clearcoat_perceptual_roughness: 0.16,
+                reflectance: 0.34,
+                clearcoat: 0.24,
+                clearcoat_perceptual_roughness: 0.24,
                 ..default()
             }),
+            wrap: materials.add(StandardMaterial {
+                base_color: Color::srgb_u8(26, 26, 28),
+                perceptual_roughness: 0.78,
+                metallic: 0.0,
+                reflectance: 0.24,
+                ..default()
+            }),
+            // JOY Q8 warm champagne-tan / light-camel mechanically molded calfskin cowhide.
             hide: materials.add(StandardMaterial {
-                base_color: Color::srgb(0.72, 0.62, 0.56),
+                base_color: Color::WHITE,
                 base_color_texture: Some(hide_color.clone()),
                 normal_map_texture: Some(hide_normal.clone()),
                 metallic_roughness_texture: Some(hide_orm.clone()),
                 occlusion_texture: Some(hide_orm.clone()),
-                depth_map: Some(hide_depth),
-                parallax_depth_scale: 0.0042,
-                parallax_mapping_method: ParallaxMappingMethod::Relief { max_steps: 4 },
                 perceptual_roughness: 1.0,
                 metallic: 0.0,
-                reflectance: 0.38,
-                clearcoat: 0.22,
-                clearcoat_perceptual_roughness: 0.24,
-                uv_transform: Affine2::from_scale(Vec2::splat(1.0 / 0.068)),
+                reflectance: 0.20,
+                clearcoat: 0.0,
+                uv_transform: Affine2::from_scale(Vec2::splat(1.0 / 0.078)),
                 ..default()
             }),
+            // Inner pocket cheek lining matching hide seamlessly at the upper rim,
+            // smoothly shaded downward into the well by shade_well().
             lining: materials.add(StandardMaterial {
-                base_color: Color::srgb(0.36, 0.34, 0.33),
+                base_color: Color::srgb(0.98, 0.97, 0.95),
                 base_color_texture: Some(hide_color),
                 normal_map_texture: Some(hide_normal),
                 metallic_roughness_texture: Some(hide_orm.clone()),
                 occlusion_texture: Some(hide_orm),
                 perceptual_roughness: 1.0,
                 metallic: 0.0,
-                uv_transform: Affine2::from_scale(Vec2::splat(1.0 / 0.068)),
+                reflectance: 0.16,
+                uv_transform: Affine2::from_scale(Vec2::splat(1.0 / 0.078)),
                 ..default()
             }),
-            shadow: materials.add(finish([14, 12, 11], 0.96, 0.0)),
-            thread: materials.add(finish([226, 188, 130], 0.72, 0.0)),
-            cord: materials.add(finish([164, 136, 100], 0.86, 0.0)),
+            shadow: materials.add(finish([12, 11, 10], 0.96, 0.0)),
+            thread: materials.add(finish([226, 212, 186], 0.80, 0.0)),
+            // JOY Q8 crisp white braided cotton drop pocket net (白色棉线网兜).
+            cord: materials.add(StandardMaterial {
+                base_color: Color::srgb_u8(244, 240, 232),
+                perceptual_roughness: 0.88,
+                metallic: 0.0,
+                reflectance: 0.18,
+                ..default()
+            }),
+            // Warm rose-champagne gold matching the JOY Q8 legs & upper trim band.
             brass: materials.add(StandardMaterial {
-                base_color: Color::srgb_u8(218, 178, 110),
-                perceptual_roughness: 0.16,
-                metallic: 0.94,
-                anisotropy_strength: 0.55,
+                base_color: Color::srgb_u8(232, 186, 126),
+                perceptual_roughness: 0.22,
+                metallic: 0.90,
+                anisotropy_strength: 0.30,
+                ..default()
+            }),
+            chrome: materials.add(StandardMaterial {
+                base_color: Color::srgb_u8(214, 218, 224),
+                perceptual_roughness: 0.14,
+                metallic: 0.96,
+                anisotropy_strength: 0.38,
                 ..default()
             }),
             ivory: materials.add(StandardMaterial {
-                base_color: Color::srgb_u8(242, 236, 212),
-                perceptual_roughness: 0.14,
+                base_color: Color::srgb_u8(242, 236, 214),
+                perceptual_roughness: 0.16,
                 metallic: 0.0,
-                reflectance: 0.56,
-                clearcoat: 0.78,
-                clearcoat_perceptual_roughness: 0.09,
+                reflectance: 0.48,
+                clearcoat: 0.50,
+                clearcoat_perceptual_roughness: 0.14,
                 ..default()
             }),
-            chalk: materials.add(finish([52, 108, 124], 0.96, 0.0)),
-            leather: materials.add(finish([68, 42, 28], 0.64, 0.0)),
+            chalk: materials.add(finish([42, 96, 128], 0.96, 0.0)),
+            leather: materials.add(finish([56, 34, 22], 0.62, 0.0)),
             cue_ball: ball_materials.add(resin("materials/cue-ball.ktx2")),
             object_ball: ball_materials.add(resin("materials/one-ball.ktx2")),
             extra_balls: [
-                [35, 78, 166],
-                [177, 46, 47],
-                [111, 67, 142],
-                [229, 110, 34],
-                [37, 113, 73],
-                [127, 48, 59],
-                [33, 36, 40],
+                [28, 70, 162],
+                [172, 38, 38],
+                [104, 58, 138],
+                [226, 102, 26],
+                [30, 106, 66],
+                [122, 42, 52],
+                [24, 26, 30],
             ]
             .map(|rgb| {
                 ball_materials.add(ExtendedMaterial {
                     base: StandardMaterial {
                         base_color: Color::srgb_u8(rgb[0], rgb[1], rgb[2]),
-                        perceptual_roughness: 0.032,
+                        perceptual_roughness: 0.022,
                         metallic: 0.0,
-                        reflectance: 0.62,
+                        reflectance: 0.68,
                         clearcoat: 1.0,
-                        clearcoat_perceptual_roughness: 0.012,
+                        clearcoat_perceptual_roughness: 0.008,
                         ..default()
                     },
                     extension: ResinBallExtension::default(),
@@ -349,9 +373,7 @@ impl Surface {
                 .quad(v, v.map(|p| Vec2::new(p.dot(outward), p.y)), facing);
         }
 
-        // Sweep this milled cross-section down each rail. Support loops keep
-        // the wide flat top and vertical skirt optically flat under clearcoat
-        // while letting the milled chamfers smooth seamlessly.
+        // Sweep the milled dark-mahogany Chinese 8-ball rail cross-section down each rail.
         let rail_point =
             |origin: Vec3, distance, height| origin + outward * distance + Vec3::Y * height;
         let profile: [(f32, f32); 14] = [
@@ -391,23 +413,27 @@ impl Surface {
                 .quad(points, uv, outward * (h0 - h1) + Vec3::Y * (d1 - d0));
             v0 = v1;
         }
+        // Subtle rose-champagne gold lower edge fillet bridging the rail to the cabinet gold trim band.
         let accent = [
-            rail_point(start, WOOD_WIDTH + 0.0002, -0.005),
-            rail_point(end, WOOD_WIDTH + 0.0002, -0.005),
-            rail_point(end, WOOD_WIDTH + 0.0002, -0.0065),
-            rail_point(start, WOOD_WIDTH + 0.0002, -0.0065),
+            rail_point(start, WOOD_WIDTH + 0.0002, -0.004),
+            rail_point(end, WOOD_WIDTH + 0.0002, -0.004),
+            rail_point(end, WOOD_WIDTH + 0.0002, -0.0075),
+            rail_point(start, WOOD_WIDTH + 0.0002, -0.0075),
         ];
         self.brass
             .quad(accent, accent.map(|p| Vec2::new(p.dot(axis), p.y)), outward);
+        // Subtle flush satin-brass aiming dots (restrained to preserve the clean Q8 mahogany rail look).
         for ratio in [0.25, 0.50, 0.75] {
-            let p = rail_point(start.lerp(end, ratio), 0.036, 0.0427);
-            let diamond = [
-                p + axis * 0.005,
-                p + outward * 0.007,
-                p - axis * 0.005,
-                p - outward * 0.007,
-            ];
-            self.sights.quad(diamond, diamond.map(|p| p.xz()), Vec3::Y);
+            let p = rail_point(start.lerp(end, ratio), 0.038, 0.04272);
+            const DOT_SIDES: usize = 12;
+            let r = 0.0032;
+            let ring: Vec<Vec3> = (0..DOT_SIDES)
+                .map(|i| {
+                    let ang = std::f32::consts::TAU * i as f32 / DOT_SIDES as f32;
+                    p + axis * (r * ang.cos()) + outward * (r * ang.sin())
+                })
+                .collect();
+            self.sights.cap(&ring, |q| q.xz());
         }
     }
 
@@ -417,8 +443,8 @@ impl Surface {
         if rail.face.len() < 4 {
             return;
         }
-        const TINT: [f32; 3] = [0.004, 0.028, 0.016];
-        const MAX_INWARD: f32 = 0.032;
+        const TINT: [f32; 3] = [0.004, 0.022, 0.006];
+        const MAX_INWARD: f32 = 0.034;
         const MAX_UNDER: f32 = 0.011;
         let y = bed + 0.00018;
         let path: Vec<_> = rail.face.iter().map(|&p| point(p, y)).collect();
@@ -447,9 +473,9 @@ impl Surface {
                 _ => 1.0,
             };
             let samples = [
-                (p + outward_dir * reach_out, 0.34 * fade),
-                (p + inward_dir * (reach_in * 0.06), 0.28 * fade),
-                (p + inward_dir * (reach_in * 0.42), 0.10 * fade),
+                (p + outward_dir * reach_out, 0.42 * fade),
+                (p + inward_dir * (reach_in * 0.06), 0.32 * fade),
+                (p + inward_dir * (reach_in * 0.42), 0.11 * fade),
                 (p + inward_dir * reach_in, 0.0),
             ];
             for (row, (pos, alpha)) in rows.iter_mut().zip(samples) {
@@ -466,14 +492,14 @@ impl Surface {
         }
     }
 
-    /// Authentic Chinese 8-ball chalk markings: straight baulk line and head,
-    /// center, and foot spots sitting cleanly on the cloth without overlap.
+    /// Authentic Chinese 8-ball chalk markings: crisp unbroken baulk line and
+    /// head, center, and foot spots sitting cleanly on the cloth without overlap.
     fn markings(&mut self, table: &TableSpec) {
         let y = table.height_m + 0.00012;
         let baulk_x = -table.length_m * 0.25;
-        let half_w = 0.00075;
+        let half_w = 0.00125;
         let half_z = table.width_m * 0.5 - 0.004;
-        let head_r = 0.0045;
+        let head_r = 0.0046;
         for (z0, z1) in [(-half_z, -head_r), (head_r, half_z)] {
             let seg = [
                 Vec3::new(baulk_x - half_w, y, z0),
@@ -486,8 +512,8 @@ impl Surface {
         const SPOT_STEPS: usize = 24;
         for (x, radius) in [
             (baulk_x, head_r),
-            (0.0, 0.0045),
-            (table.length_m * 0.25, 0.0055),
+            (0.0, 0.0046),
+            (table.length_m * 0.25, 0.0056),
         ] {
             let ring: Vec<Vec3> = (0..SPOT_STEPS)
                 .map(|i| {
@@ -577,10 +603,50 @@ impl Surface {
         self.hide.band(outer, &shoulder, |a, b| {
             ((a + b) * 0.5 - center).with_y(0.) + Vec3::Y * radius
         });
-        let lowered: Vec<_> = shoulder.iter().map(|&p| p.with_y(bed - 0.013)).collect();
+        // Extend the outer light-tan molded leather pocket shield cleanly down to meet the Q8 upper gold trim.
+        let lowered: Vec<_> = shoulder.iter().map(|&p| p.with_y(bed - 0.052)).collect();
         self.hide.band(&shoulder, &lowered, |a, b| {
             ((a + b) * 0.5 - center).with_y(0.)
         });
+        // Crisp champagne-brass lower rim band wrapping the outer bottom of the molded cowhide shield.
+        let collar_top: Vec<_> = shoulder
+            .iter()
+            .map(|&p| {
+                let dir = (p - center).with_y(0.).normalize_or_zero();
+                p.with_y(bed - 0.046) + dir * 0.0008
+            })
+            .collect();
+        let collar_bot: Vec<_> = shoulder
+            .iter()
+            .map(|&p| {
+                let dir = (p - center).with_y(0.).normalize_or_zero();
+                p.with_y(bed - 0.055) + dir * 0.0008
+            })
+            .collect();
+        self.brass.band(&collar_top, &collar_bot, |a, b| {
+            ((a + b) * 0.5 - center).with_y(0.)
+        });
+        // Crisp tailored dark seam reveal where each molded leather pocket hood meets the mahogany rail.
+        for (inner_pt, outer_pt, rail_dir) in [
+            (
+                point(next.backing[0], bed + 0.04265),
+                start.with_y(bed + 0.04265),
+                next_axis,
+            ),
+            (
+                point(previous.backing[1], bed + 0.04265),
+                end.with_y(bed + 0.04265),
+                -prev_axis,
+            ),
+        ] {
+            let strip = [
+                inner_pt - rail_dir * 0.0007,
+                outer_pt - rail_dir * 0.0007,
+                outer_pt + rail_dir * 0.0007,
+                inner_pt + rail_dir * 0.0007,
+            ];
+            self.shadow.quad(strip, strip.map(|p| p.xz()), Vec3::Y);
+        }
         self.hide.cap(&rim, |p| p.xz());
         // Saddle stitching follows the turned edge, with each thread sitting on the hide.
         let stitch_count = (PI * (radius + 0.01) / 0.0055) as usize;
@@ -606,13 +672,15 @@ impl Surface {
         let back = arc(0., -0.008);
         self.lining.band(&inner, &back, toward_well);
         // The jaw rolls back above and below its contact nose. Cover its
-        // underside right through to the throat so no exterior net shows through.
+        // underside cleanly inside the throat so no gap or cheek pokes out.
         for (mouth, throat, side) in [
             (pocket.mouth[0], a, tangent),
             (pocket.mouth[1], b, -tangent),
         ] {
-            let lip = [point(mouth, bed - 0.008), throat.with_y(bed - 0.008)];
-            let folded = lip.map(|p| p.with_y(bed + 0.028) + side * 0.0005);
+            let m = point(mouth, bed - 0.008);
+            let t = throat.with_y(bed - 0.008);
+            let lip = [m.lerp(t, 0.14), t];
+            let folded = lip.map(|p| p.with_y(bed + 0.021) + side * 0.0012);
             self.lining.band(&lip, &folded, |_, _| -side);
         }
         let [left, right] = pocket.mouth;
@@ -639,7 +707,7 @@ impl Surface {
             throat
                 .iter()
                 .map(|&p| well_center.lerp(p, scale).with_y(bed + height))
-                .collect::<Vec<_>>()
+                .collect::<Vec<Vec3>>()
         };
         let middle = depth_layer(1.02, -0.063);
         let deep = depth_layer(0.82, -0.119);
@@ -656,21 +724,21 @@ impl Surface {
         self.basket(well_center, radius, tangent, outward);
     }
 
-    /// The recessed lining is visible from above. From beside the cabinet the
-    /// laced drop net is visible through the opening under each leather pocket.
+    /// Signature JOY Q8 plush white braided cotton drop net ("白色棉线网兜")
+    /// visible cleanly beneath each light-tan molded cowhide pocket hood.
     fn basket(&mut self, center: Vec3, radius: f32, tangent: Vec3, outward: Vec3) {
         let profile = [
-            (1.44, -0.024),
-            (1.42, -0.052),
-            (1.38, -0.080),
-            (1.26, -0.109),
-            (1.10, -0.137),
-            (0.91, -0.164),
-            (0.64, -0.19),
-            (0.35, -0.207),
-            (0.09, -0.213),
+            (1.48, -0.048),
+            (1.52, -0.070),
+            (1.46, -0.094),
+            (1.34, -0.118),
+            (1.16, -0.144),
+            (0.94, -0.168),
+            (0.68, -0.190),
+            (0.38, -0.205),
+            (0.12, -0.212),
         ];
-        const STRANDS: usize = 12;
+        const STRANDS: usize = 18;
         let delta = 2.0 * PI / STRANDS as f32;
         let point = |angle: f32, (scale, height)| {
             center
@@ -684,11 +752,11 @@ impl Surface {
                 let start = point(angle, pair[0]);
                 for offset in [-0.5, 0.5] {
                     self.basket
-                        .cord(start, point(angle + delta * offset, pair[1]), 0.0010);
+                        .cord(start, point(angle + delta * offset, pair[1]), 0.00185);
                 }
                 if row == 0 {
                     self.basket
-                        .cord(start, point(angle + delta, pair[0]), 0.0017);
+                        .cord(start, point(angle + delta, pair[0]), 0.0026);
                 }
             }
         }
@@ -738,7 +806,7 @@ pub fn build_surface(
         (s.hide, &palette.hide, "Turned pocket hides"),
         (s.lining, &palette.lining, "Pocket linings"),
         (s.shadow, &palette.shadow, "Recessed pocket wells"),
-        (s.sights, &palette.ivory, "Rail sights"),
+        (s.sights, &palette.brass, "Rail sights"),
         (s.thread, &palette.thread, "Saddle stitching"),
         (s.basket, &palette.cord, "Laced drop pockets"),
         (s.brass, &palette.brass, "Rail pinstripe"),

@@ -98,16 +98,27 @@ pub fn equipment(
     );
     commands.insert_resource(ContactPatches::new(&mut meshes, &mut materials));
     // Local +Y runs from the butt to the tip. The cue origin is the chalked face.
+    // Tournament pro cue construction: chalked layered leather tip, ivory ferrule,
+    // pro-taper maple shaft, black/chrome joint collar rings, walnut forearm,
+    // black Irish-linen grip wrap, walnut butt sleeve, and rubber bumper.
     let cue = commands
         .spawn((Cue, Transform::default(), Visibility::Hidden))
         .id();
     for (start, end, top, bottom, material) in [
-        (0.000, 0.0015, 0.0044, 0.0054, &palette.chalk),
-        (0.0015, 0.0050, 0.0054, 0.0055, &palette.leather),
-        (0.0050, 0.023, 0.0055, 0.0058, &palette.ivory),
-        (0.023, 0.82, 0.0058, 0.0108, &palette.maple),
-        (0.82, 0.83, 0.0108, 0.0109, &palette.brass),
-        (0.83, 1.43, 0.0109, 0.0152, &palette.walnut),
+        (0.000, 0.0016, 0.0044, 0.0054, &palette.chalk),
+        (0.0016, 0.0052, 0.0054, 0.0055, &palette.leather),
+        (0.0052, 0.024, 0.0055, 0.0058, &palette.ivory),
+        (0.024, 0.745, 0.0058, 0.0104, &palette.maple),
+        (0.745, 0.751, 0.0104, 0.0105, &palette.wrap),
+        (0.751, 0.756, 0.0105, 0.0106, &palette.chrome),
+        (0.756, 0.768, 0.0106, 0.0108, &palette.brass),
+        (0.768, 0.773, 0.0108, 0.0109, &palette.chrome),
+        (0.773, 0.779, 0.0109, 0.0110, &palette.wrap),
+        (0.779, 1.02, 0.0110, 0.0128, &palette.walnut),
+        (1.02, 1.32, 0.0128, 0.0146, &palette.wrap),
+        (1.32, 1.326, 0.0146, 0.0147, &palette.brass),
+        (1.326, 1.425, 0.0147, 0.0153, &palette.walnut),
+        (1.425, 1.445, 0.0153, 0.0148, &palette.wrap),
     ] {
         let piece = ConicalFrustum {
             radius_top: top,
@@ -129,8 +140,9 @@ pub fn equipment(
     commands.insert_resource(palette);
 }
 
-/// Enhances brushed metallic GLB materials from the Q8 cabinet and overhead
-/// luminaire with directional GGX anisotropy once they finish loading.
+/// Refines brushed metallic and satin-lacquered mahogany GLB materials from the
+/// JOY Q8 cabinet and overhead luminaire once they finish loading, preserving
+/// calm, low-glare hardwood depth and silky anisotropic champagne-gold finish.
 pub fn enhance_cabinet_materials(
     mut events: MessageReader<AssetEvent<StandardMaterial>>,
     server: Res<AssetServer>,
@@ -151,15 +163,14 @@ pub fn enhance_cabinet_materials(
             continue;
         };
         if mat.metallic >= 0.72 {
-            // Brushed champagne gold, burnished gold edge, antique bronze, and steel hardware.
-            mat.anisotropy_strength = if mat.perceptual_roughness <= 0.25 {
-                0.60
-            } else {
-                0.45
-            };
-        } else if mat.clearcoat > 0.4 {
-            // Boost toned maple lacquer sheen on the cabinet apron blocks.
-            mat.reflectance = mat.reflectance.max(0.52);
+            // Silky brushed rose-champagne gold legs/trim and antique bronze ball-return hardware.
+            mat.anisotropy_strength = 0.28;
+        } else if mat.metallic < 0.25 {
+            // Deep dark mahogany satin cabinet aprons, graphite chassis, and isolation feet:
+            // low dielectric reflectance (0.15) and zero clearcoat eliminate milky window glare
+            // on window-facing panels so the rich oxblood-rosewood tone holds from every angle.
+            mat.reflectance = mat.reflectance.min(0.15);
+            mat.clearcoat = 0.0;
         }
     }
 }
@@ -228,9 +239,9 @@ pub fn update_table(
                 ChildOf(parent),
                 art.patches.patch(),
                 Transform::from_xyz(x * scale.x, 0.0005, z * scale.z).with_scale(Vec3::new(
-                    0.21 * scale.x,
+                    0.18 * scale.x,
                     1.0,
-                    0.21 * scale.z,
+                    0.18 * scale.z,
                 )),
             ));
         }

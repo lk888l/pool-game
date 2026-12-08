@@ -62,43 +62,45 @@ fn fragment(
     let sss_strength = resin.ball_metrics.z;
     let lamp_y = resin.ball_metrics.w;
 
-    // 1. Smooth continuous micro-polish variation on the phenolic resin under-layer
-    // (preserves liquid-smooth mirror reflections of the overhead twin luminaire).
+    // 1. Ultra-smooth cast phenolic resin polish variation (preserves razor-sharp
+    // ShootersPool reflections of the twin overhead tournament luminaire).
     let polish_wave = sin(in.uv.x * 37.7 + in.uv.y * 25.1) * cos(in.uv.x * 18.8 - in.uv.y * 44.0);
     pbr_input.material.perceptual_roughness = clamp(
-        pbr_input.material.perceptual_roughness + polish_wave * 0.0025,
-        0.025,
-        0.065,
+        pbr_input.material.perceptual_roughness + polish_wave * 0.0020,
+        0.018,
+        0.055,
     );
 
-    // 2. Near-field emerald baize bounce on the lower hemisphere of the ball
-    // Fades smoothly to zero as a pocketed ball drops below the cloth bed.
+    // 2. Near-field emerald baize bounce on the lower hemisphere of the ball,
+    // darkening cleanly into the contact cavity directly beneath the ball so it
+    // sits solidly grounded on the worsted cloth.
     let height_above_bed = wp.y - bed_y;
     let above_bed_mask = smoothstep(-0.016, 0.005, height_above_bed);
-    let proximity = exp(-max(height_above_bed, 0.0) / (radius * 2.35));
-    // Cloth reflects strongly onto downward- and equator-facing surface normals,
-    // with slight darkening right at the immediate contact point underneath.
-    let cloth_hemi = saturate(-N.y * 0.88 + 0.24);
-    let contact_cavity = smoothstep(0.0, radius * 0.32, height_above_bed);
+    let proximity = exp(-max(height_above_bed, 0.0) / (radius * 2.15));
+    let cloth_hemi = saturate(-N.y * 0.92 + 0.18);
+    let contact_cavity = smoothstep(0.0, radius * 0.36, height_above_bed);
     let lamp_irr = overhead_lamp_factor(wp, lamp_y);
 
+    // Deepen base occlusion slightly right inside the bottom contact crevice
+    let bed_ao = mix(0.55, 1.0, smoothstep(0.0, radius * 0.42, height_above_bed) * above_bed_mask + (1.0 - above_bed_mask));
+    pbr_input.diffuse_occlusion *= bed_ao;
+
     let albedo = pbr_input.material.base_color.rgb;
-    let bounce_color = resin.cloth_bounce_and_strength.rgb * mix(albedo, vec3<f32>(0.55), 0.12);
+    let bounce_color = resin.cloth_bounce_and_strength.rgb * mix(albedo, vec3<f32>(0.50), 0.14);
     let bounce_radiance = bounce_color
         * (cloth_hemi * proximity * contact_cavity * above_bed_mask * lamp_irr * resin.cloth_bounce_and_strength.w);
 
-    // 3. Subtle phenolic resin subsurface translucency around the grazing terminator
-    // Warm-tinted forward scatter driven by overhead lamp direction
+    // 3. Subtle phenolic resin subsurface warmth around the grazing terminator
     let to_lamp = normalize(vec3<f32>(clamp(wp.x, -0.96, 0.96), lamp_y, 0.0) - wp);
-    let wrap_lit = saturate((dot(N, to_lamp) + 0.35) / 1.35);
-    let rim = pow(1.0 - ndotv, 3.0);
-    let sss_tint = albedo * vec3<f32>(1.14, 0.96, 0.80);
+    let wrap_lit = saturate((dot(N, to_lamp) + 0.30) / 1.30);
+    let rim = pow(1.0 - ndotv, 3.2);
+    let sss_tint = albedo * vec3<f32>(1.12, 0.95, 0.78);
     let sss_radiance = sss_tint * (wrap_lit * rim * lamp_irr * sss_strength * above_bed_mask);
 
     let extra_radiance = bounce_radiance + sss_radiance;
 
-    // Bevy automatically attenuates emissive by (1.0 - clearcoat * clearcoat_fresnel),
-    // which physically places cloth bounce and subsurface scatter beneath the glossy lacquer.
+    // Bevy attenuates emissive by (1.0 - clearcoat * clearcoat_fresnel),
+    // keeping cloth bounce and subsurface scatter physically beneath the glossy lacquer.
     @if(PREPASS_PIPELINE) {
         pbr_input.material.emissive = vec4<f32>(
             pbr_input.material.emissive.rgb + extra_radiance * view.exposure,

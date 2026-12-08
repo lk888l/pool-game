@@ -1,7 +1,7 @@
 """Bake original, seamless PBR billiards & studio finishes.
 
 Run with Python 3.10+, numpy, scipy, and zstandard:
-    python art/materials/bake.py
+    python art/materials/bake.py [subset...]
 
 Outputs full-mip-pyramid Zstandard-compressed KTX2 RGBA8 textures into
 `assets/materials/`. Naming convention (enforced by Rust unit tests):
@@ -15,6 +15,7 @@ Outputs full-mip-pyramid Zstandard-compressed KTX2 RGBA8 textures into
 import math
 from pathlib import Path
 import struct
+import sys
 import time
 
 import numpy as np
@@ -131,142 +132,154 @@ def bake(name: str, rgb: np.ndarray, kind: str) -> None:
     for encoded, length in reversed(levels):
         indices.append(struct.pack("<3Q", offset + len(data), len(encoded), length))
         data.extend(encoded)
-    (OUTPUT / f"{name}.ktx2").write_bytes(header + b"".join(reversed(indices)) + dfd + data)
+    target = OUTPUT / f"{name}.ktx2"
+    tmp = OUTPUT / f"{name}.ktx2.tmp"
+    tmp.write_bytes(header + b"".join(reversed(indices)) + dfd + data)
+    for attempt in range(8):
+        try:
+            tmp.replace(target)
+            break
+        except PermissionError:
+            if attempt == 7:
+                raise
+            time.sleep(0.06 * (attempt + 1))
 
 
 def cloth() -> None:
-    """1024x1024 tournament worsted wool baize cloth (tiled at ~96 mm)."""
-    rng = make_rng(1001)
+    """1024x1024 Liber Win 8848 (利百文8848) 100% Merino directional napped Chinese 8-ball wool baize.
+
+    Unlike worsted American diagonal-twill cloth, Liber Win 8848 / 900 Chinese pool cloth
+    is a fulled, raised, sheared, and pressed 100% Australian Merino wool napped cloth
+    (缩绒起毛压延顺毛纯羊毛呢):
+    - Dense, velvety, finely sheared directional wool fibers lying smoothly along +U (+X)
+    - Barely perceptible underlying high-density wool weave buried beneath the sheared fleece
+    - Pure luminous championship green (赛事标准翠绿, calibrated to Joy Q8 + Liber Win 8848)
+    - Deep matte wool micro-roughness (0.89..0.97) with zero waxy or canvas-rib glare
+    """
+    rng = make_rng(108848)
     shape = (1024, 1024)
     y, x = np.indices(shape, dtype=np.float32)
     u = x * (2.0 * math.pi / shape[1])
     v = y * (2.0 * math.pi / shape[0])
 
-    # Subtle periodic loom tension drift so yarn lines feel organically woven.
-    wu = 0.012 * noise(shape, 34, rng)
-    wv = 0.012 * noise(shape, 34, rng)
+    # Multi-scale directional combed Merino wool nap lying smoothly along table length (+U).
+    nap_micro = noise(shape, (0.55, 5.2), rng)
+    nap_fine = noise(shape, (1.15, 14.5), rng)
+    nap_med = noise(shape, (2.4, 34.0), rng)
+    # Ultra-fine isotropic sheared Merino wool tips / plush velvety fleece grain.
+    wool_fuzz = noise(shape, (0.48, 0.92), rng)
+    fleece_tuft = noise(shape, (1.45, 2.8), rng)
 
-    # Crisp worsted 2/1 diagonal twill weave (144 yarns / 96 mm -> ~0.67 mm pitch).
-    k = 144.0
-    px = k * (u + wu)
-    py = k * (v + wv)
-    warp = np.cos(px)
-    weft = np.cos(py)
+    # Whisper-subtle high-density base weave almost completely veiled by the fulled wool nap.
+    wu = 0.015 * noise(shape, 28, rng)
+    wv = 0.015 * noise(shape, 28, rng)
+    base_weave = 0.5 * (np.cos(216.0 * (u + wu)) + np.cos(216.0 * (v + wv)))
 
-    # Per-yarn subtle thickness irregularity (1D seamless along each yarn family).
-    warp_var = gaussian_filter(rng.standard_normal(shape[1], dtype=np.float32), 2.2, mode="wrap")
-    warp_var = (warp_var / max(float(warp_var.std()), 1e-4))[None, :]
-    weft_var = gaussian_filter(rng.standard_normal(shape[0], dtype=np.float32), 2.2, mode="wrap")
-    weft_var = (weft_var / max(float(weft_var.std()), 1e-4))[:, None]
-
-    # Diagonal twill wale selector (72 ribs / tile -> authentic Strachan/Andy worsted twill).
-    twill_phase = 72.0 * (u + wu) + 72.0 * (v + wv)
-    twill_sel = 0.5 + 0.5 * np.tanh(1.85 * np.cos(twill_phase))
-    twill_rib = np.cos(twill_phase)
-
-    yarn_body = (
-        twill_sel * (0.50 + 0.50 * warp * (1.0 + 0.11 * warp_var))
-        + (1.0 - twill_sel) * (0.50 + 0.50 * weft * (1.0 + 0.11 * weft_var))
+    # Soft, velvety tactile wool fleece height (no harsh diagonal corduroy ridges!).
+    fleece_h = norm_field(
+        0.38 * nap_micro
+        + 0.24 * nap_fine
+        + 0.24 * wool_fuzz
+        + 0.14 * fleece_tuft
+        + 0.09 * nap_med
+        + 0.07 * base_weave
     )
-    interlock = np.cos(px) * np.cos(py)
+    height = 0.52 * fleece_h
+    micro_pore = np.clip(-fleece_h, 0.0, 2.2) / 2.2
 
-    # Directional brushed wool nap along table length (+U) + fine wool fuzz fibers.
-    nap_fine = noise(shape, (0.85, 6.4), rng)
-    nap_med = noise(shape, (2.2, 22.0), rng)
-    micro_fuzz = noise(shape, (0.65, 2.0), rng)
-
-    # Combined tactile weave & nap relief calibrated for crisp close-up & grazing light.
-    weave_h = norm_field(yarn_body + 0.34 * twill_rib + 0.20 * interlock)
-    height = 0.68 * norm_field(0.56 * weave_h + 0.30 * nap_fine + 0.15 * micro_fuzz + 0.14 * nap_med)
-    crevice = np.clip(-weave_h, 0.0, 2.3) / 2.3
-
-    # Zero low-frequency luminance drift inside the 96 mm tile so tiling is invisible at distance;
-    # non-repeating macro tonal variation is layered in world space by baize.wesl.
-    sheen_mod = 0.56 * weave_h + 0.28 * nap_fine + 0.14 * micro_fuzz
-
-    # Deep rich tournament emerald-teal worsted wool baize.
-    base = np.array([12.0, 91.0, 62.0], dtype=np.float32)
+    # Authentic Liber Win 8848 (利百文8848) luminous Chinese 8-ball championship green:
+    # Balanced emerald-grass hue (R:G:B ~ 0.22:1.00:0.39) — pure, bright, eye-friendly green
+    # without the dark blue-teal cast of worsted blue-spruce cloth.
+    base = np.array([35.0, 120.0, 54.0], dtype=np.float32)
+    nap_sheen = 0.44 * nap_micro + 0.30 * nap_fine + 0.26 * wool_fuzz
     color = (
         base
-        + sheen_mod[:, :, None] * np.array([3.6, 7.6, 5.4], dtype=np.float32)
-        - crevice[:, :, None] * np.array([4.4, 13.8, 9.4], dtype=np.float32)
-        + (0.04 * warp_var + 0.04 * weft_var)[:, :, None] * np.array([1.8, 3.6, 2.6], dtype=np.float32)
+        + nap_sheen[:, :, None] * np.array([2.0, 4.6, 2.1], dtype=np.float32)
+        + nap_med[:, :, None] * np.array([0.7, 1.8, 0.8], dtype=np.float32)
+        - micro_pore[:, :, None] * np.array([1.8, 5.2, 2.4], dtype=np.float32)
     )
 
-    ao = np.clip(252.0 - 54.0 * crevice + 6.0 * nap_fine, 190.0, 255.0)
-    # Brushed wool nap sheen crowns (~0.81) vs deep inter-yarn crevices (~0.95).
-    roughness = np.clip(222.0 + 20.0 * crevice - 11.0 * nap_med - 6.0 * nap_fine, 204.0, 244.0)
+    # Soft wool inter-fiber micro-occlusion and ultra-matte Merino wool roughness (0.90..0.97).
+    ao = np.clip(252.0 - 18.0 * micro_pore + 3.0 * nap_micro, 228.0, 255.0)
+    roughness = np.clip(
+        238.0 + 9.0 * micro_pore - 4.0 * nap_med - 3.0 * nap_fine,
+        228.0,
+        249.0,
+    )
 
     bake("baize-color", color, "color")
-    bake("baize-normal", normals(height, 0.72), "normal")
+    bake("baize-normal", normals(height, 0.19), "normal")
     bake("baize-orm", orm_map(ao, roughness, 0.0), "data")
 
 
 def timber() -> None:
-    """1024x2048 milled hardwood American black walnut / rosewood rail timber (grain along U)."""
-    rng = make_rng(2002)
+    """1024x2048 JOY Q8 deep dark mahogany / oxblood-rosewood satin-lacquered maple rail timber.
+
+    Calibrated to joy147.com/newsinfo/106285.html:
+    - Deep, rich oxblood-mahogany / dark rosewood tone (no noisy grey/pale streaks)
+    - Smooth satin-rubbed hardwood lacquer roughness (0.43..0.53) so grazing studio
+      window light never turns the rails into milky grey plastic!
+    """
+    rng = make_rng(208848)
     shape = (1024, 2048)
     y, x = np.indices(shape, dtype=np.float32)
     u = x * (2.0 * math.pi / shape[1])
     v = y * (2.0 * math.pi / shape[0])
 
-    # Flowing cathedral growth-ring arches along U with rich organic grain distortion.
+    # Refined, gentle mahogany cathedral grain arches along U.
     arch = (
-        0.26 * np.sin(u + 0.58 * np.sin(v))
-        + 0.13 * np.sin(2.0 * u - 0.68 * v + 0.4)
-        + 0.06 * np.cos(3.0 * u + v)
+        0.18 * np.sin(u + 0.45 * np.sin(v))
+        + 0.09 * np.sin(2.0 * u - 0.52 * v + 0.4)
+        + 0.04 * np.cos(3.0 * u + v)
     )
-    organic_warp = 0.22 * noise(shape, (38, 136), rng) + 0.06 * noise(shape, (12, 46), rng)
-    ring_phase = 12.0 * v + 12.0 * (arch + organic_warp)
+    organic_warp = 0.14 * noise(shape, (48, 168), rng) + 0.04 * noise(shape, (16, 56), rng)
+    ring_phase = 8.0 * v + 8.0 * (arch + organic_warp)
 
-    # Asymmetric latewood/earlywood bands (crisp dark latewood veins, warm figured earlywood).
     ring_s = 0.5 + 0.5 * np.sin(ring_phase)
-    latewood = np.power(ring_s, 2.9)
+    latewood = np.power(ring_s, 3.0)
     fine_ring = np.power(0.5 + 0.5 * np.sin(2.0 * ring_phase + 0.8), 3.6)
     ring_pattern = 0.78 * latewood + 0.22 * fine_ring
 
-    # Long axial wood fibers, figured chatoyancy curl, and subtle heartwood warmth variation.
-    long_grain = noise(shape, (4.2, 136), rng)
-    fine_fibers = noise(shape, (1.2, 34), rng)
-    chatoyancy = noise(shape, (84, 32), rng)
-    heartwood = noise(shape, (52, 200), rng)
+    long_grain = noise(shape, (5.5, 164), rng)
+    fine_fibers = noise(shape, (1.5, 44), rng)
+    chatoyancy = noise(shape, (96, 40), rng)
+    heartwood = noise(shape, (64, 240), rng)
 
-    # Open walnut vessel pores: crisp recessed dark slits aligned with U.
-    pore_field = noise(shape, (1.0, 14.5), rng) + 0.28 * noise(shape, (0.75, 5.8), rng)
-    pores = np.clip(-(pore_field + 1.48) / 1.25, 0.0, 1.0)
-    pores *= 0.42 + 0.58 * (1.0 - latewood)
+    # Subtle filled hardwood pores beneath smooth hand-rubbed satin lacquer.
+    pore_field = noise(shape, (1.1, 16.0), rng) + 0.22 * noise(shape, (0.85, 6.5), rng)
+    pores = np.clip(-(pore_field + 1.65) / 1.30, 0.0, 1.0)
+    pores *= 0.35 + 0.65 * (1.0 - latewood)
 
-    # Tactile micro-relief beneath high-gloss clearcoat lacquer.
     height = norm_field(
-        -0.44 * ring_pattern
-        + 0.28 * fine_fibers
-        + 0.16 * long_grain
-        - 1.85 * pores
+        -0.28 * ring_pattern
+        + 0.18 * fine_fibers
+        + 0.12 * long_grain
+        - 0.85 * pores
     )
 
-    # Deep luxury oiled American black walnut / rosewood palette.
-    base = np.array([66.0, 38.0, 23.0], dtype=np.float32)
+    # Rich deep oxblood-mahogany / dark rosewood rail finish (matches Q8 official photos).
+    base = np.array([62.0, 21.0, 19.0], dtype=np.float32)
     color = (
         base
-        - ring_pattern[:, :, None] * np.array([38.0, 24.0, 15.5], dtype=np.float32)
-        + long_grain[:, :, None] * np.array([9.5, 6.0, 3.8], dtype=np.float32)
-        + fine_fibers[:, :, None] * np.array([5.5, 3.6, 2.2], dtype=np.float32)
-        + chatoyancy[:, :, None] * np.array([6.5, 4.0, 2.0], dtype=np.float32)
-        + heartwood[:, :, None] * np.array([8.5, 4.2, 2.0], dtype=np.float32)
-        - pores[:, :, None] * np.array([32.0, 20.0, 13.0], dtype=np.float32)
+        - ring_pattern[:, :, None] * np.array([18.0, 7.5, 6.8], dtype=np.float32)
+        + long_grain[:, :, None] * np.array([3.2, 1.3, 1.1], dtype=np.float32)
+        + fine_fibers[:, :, None] * np.array([1.7, 0.72, 0.62], dtype=np.float32)
+        + chatoyancy[:, :, None] * np.array([2.5, 1.0, 0.85], dtype=np.float32)
+        + heartwood[:, :, None] * np.array([3.6, 1.4, 1.1], dtype=np.float32)
+        - pores[:, :, None] * np.array([8.5, 3.5, 3.1], dtype=np.float32)
     )
 
-    ao = np.clip(252.0 - 74.0 * pores - 16.0 * ring_pattern + 5.0 * fine_fibers, 165.0, 255.0)
-    # Glossy rubbed base beneath clearcoat (~0.30) with rougher open vessel pores (~0.56).
+    ao = np.clip(253.0 - 20.0 * pores - 8.0 * ring_pattern + 2.0 * fine_fibers, 226.0, 255.0)
+    # Satin-rubbed hardwood lacquer roughness (0.46..0.56) — deep tone, zero harsh glare.
     roughness = np.clip(
-        82.0 + 58.0 * pores + 13.0 * ring_pattern - 8.0 * fine_fibers + 4.0 * long_grain,
-        70.0, 148.0,
+        126.0 + 15.0 * pores + 6.0 * ring_pattern - 4.0 * fine_fibers + 2.0 * long_grain,
+        116.0, 144.0,
     )
 
     bake("timber-color", color, "color")
-    bake("timber-normal", normals(height, 0.52), "normal")
+    bake("timber-normal", normals(height, 0.08), "normal")
     bake("timber-orm", orm_map(ao, roughness, 0.0), "data")
-    bake("timber-depth", depth_map(height, 1.0, 98.5), "data")
+    bake("timber-depth", depth_map(height, 1.5, 98.5), "data")
 
 
 def maple() -> None:
@@ -366,66 +379,67 @@ def periodic_voronoi(shape, grid_n: int, jitter: float, warp_amp: float, rng: np
 
 
 def leather() -> None:
-    """1024x1024 hand-burnished dark saddle-chestnut full-grain pebbled cowhide + depth map."""
-    rng = make_rng(4004)
+    """1024x1024 JOY Q8 warm champagne-tan / light-camel mechanically molded calfskin cowhide.
+
+    Matches joy147.com/newsinfo/106285.html (机械一体模压袋口):
+    - Warm light tan / sand-beige molded calfskin leather with fine supple grain
+    - Calm matte-satin roughness (0.58..0.76) with zero dusty specular glare
+    """
+    rng = make_rng(408848)
     shape = (1024, 1024)
 
-    # Primary cellular leather pebbles (~40x40 cells -> ~1.7 mm full-grain milled cowhide pebbles).
-    d1, edge, cell_id, n_cells = periodic_voronoi(shape, grid_n=40, jitter=0.44, warp_amp=0.0048, rng=rng)
+    # Fine supple calfskin pebble grain (~72x72 cells -> delicate molded cowhide texture).
+    d1, edge, cell_id, n_cells = periodic_voronoi(shape, grid_n=72, jitter=0.42, warp_amp=0.0032, rng=rng)
     cell_var = rng.normal(0.0, 1.0, size=n_cells).astype(np.float32)[cell_id]
-    cell_var = gaussian_filter(cell_var, 2.6, mode="wrap")
+    cell_var = gaussian_filter(cell_var, 2.2, mode="wrap")
 
-    # Plump, rounded pebble domes with crisp, deep inter-pebble creases.
-    pebble_body = 1.0 - np.exp(-np.power(np.maximum(edge, 0.0) / 0.145, 1.32))
-    pebble_body = gaussian_filter(pebble_body, 0.85, mode="wrap")
-    crown_dome = np.clip(1.0 - np.power(d1 * 0.72, 2.0), 0.0, 1.0)
+    pebble_body = 1.0 - np.exp(-np.power(np.maximum(edge, 0.0) / 0.16, 1.28))
+    pebble_body = gaussian_filter(pebble_body, 0.95, mode="wrap")
+    crown_dome = np.clip(1.0 - np.power(d1 * 0.68, 2.0), 0.0, 1.0)
     crease = np.clip(1.0 - pebble_body, 0.0, 1.0)
 
-    # Secondary sub-grain texture, supple flexing folds, and hair-follicle pores.
-    micro_grain = noise(shape, 1.35, rng)
-    hide_fold = noise(shape, (32.0, 10.5), rng) * 0.55 + noise(shape, (10.5, 32.0), rng) * 0.45
-    pores = np.clip(-(noise(shape, 1.5, rng) + 1.62) / 1.15, 0.0, 1.0)
-    pores *= 0.40 + 0.60 * np.clip(crease * 1.4, 0.0, 1.0)
+    micro_grain = noise(shape, 1.25, rng)
+    hide_fold = noise(shape, (36.0, 12.0), rng) * 0.55 + noise(shape, (12.0, 36.0), rng) * 0.45
+    pores = np.clip(-(noise(shape, 1.4, rng) + 1.72) / 1.10, 0.0, 1.0)
+    pores *= 0.35 + 0.65 * np.clip(crease * 1.4, 0.0, 1.0)
+    burnish = 0.60 * noise(shape, 64, rng) + 0.40 * noise(shape, 24, rng)
 
-    # Broad warm oil-tanned pull-up burnishing across the hide.
-    burnish = 0.60 * noise(shape, 56, rng) + 0.40 * noise(shape, 20, rng)
-
-    relief = 0.96 * norm_field(
-        1.35 * pebble_body
-        + 0.44 * crown_dome
-        + 0.14 * cell_var
-        + 0.18 * hide_fold
-        + 0.11 * micro_grain
-        - 0.46 * pores
+    relief = 0.72 * norm_field(
+        1.10 * pebble_body
+        + 0.38 * crown_dome
+        + 0.12 * cell_var
+        + 0.14 * hide_fold
+        + 0.10 * micro_grain
+        - 0.32 * pores
     )
 
-    # Deep rich oil-tanned saddle-chestnut / espresso-cognac cowhide (never pale cardboard).
-    base = np.array([86.0, 48.0, 26.0], dtype=np.float32)
+    # Authentic JOY Q8 warm light-tan / champagne-sand molded cowhide pocket leather.
+    base = np.array([196.0, 170.0, 134.0], dtype=np.float32)
     color = (
         base
-        + crown_dome[:, :, None] * np.array([24.0, 14.5, 7.2], dtype=np.float32)
-        + burnish[:, :, None] * np.array([11.0, 6.4, 3.0], dtype=np.float32)
-        + cell_var[:, :, None] * np.array([4.8, 2.8, 1.5], dtype=np.float32)
-        + hide_fold[:, :, None] * np.array([4.2, 2.5, 1.3], dtype=np.float32)
-        + micro_grain[:, :, None] * np.array([2.2, 1.4, 0.8], dtype=np.float32)
-        - np.power(crease, 0.95)[:, :, None] * np.array([44.0, 27.0, 15.5], dtype=np.float32)
-        - pores[:, :, None] * np.array([18.0, 11.0, 6.5], dtype=np.float32)
+        + crown_dome[:, :, None] * np.array([7.0, 6.0, 4.6], dtype=np.float32)
+        + burnish[:, :, None] * np.array([4.2, 3.5, 2.6], dtype=np.float32)
+        + cell_var[:, :, None] * np.array([2.0, 1.7, 1.3], dtype=np.float32)
+        + hide_fold[:, :, None] * np.array([1.8, 1.5, 1.1], dtype=np.float32)
+        + micro_grain[:, :, None] * np.array([1.2, 1.0, 0.8], dtype=np.float32)
+        - np.power(crease, 0.95)[:, :, None] * np.array([14.0, 12.0, 9.5], dtype=np.float32)
+        - pores[:, :, None] * np.array([6.5, 5.5, 4.2], dtype=np.float32)
     )
 
-    ao = np.clip(253.0 - 112.0 * np.power(crease, 0.92) - 24.0 * pores, 132.0, 255.0)
-    # Oil-rubbed glossy pebble crowns (~0.34) vs deeply matte creases (~0.84).
+    ao = np.clip(253.0 - 44.0 * np.power(crease, 0.92) - 12.0 * pores, 198.0, 255.0)
+    # Supple matte-satin calfskin (0.58..0.76) — completely eliminates dusty grey glare!
     roughness = np.clip(
-        104.0
-        - 18.0 * crown_dome
-        - 9.0 * burnish
-        + 108.0 * np.power(crease, 0.85)
-        + 18.0 * pores
-        + 4.0 * micro_grain,
-        84.0, 218.0,
+        162.0
+        - 10.0 * crown_dome
+        - 6.0 * burnish
+        + 32.0 * np.power(crease, 0.85)
+        + 10.0 * pores
+        + 3.0 * micro_grain,
+        146.0, 196.0,
     )
 
     bake("pocket-hide-color", color, "color")
-    bake("pocket-hide-normal", normals(relief, 0.82), "normal")
+    bake("pocket-hide-normal", normals(relief, 0.28), "normal")
     bake("pocket-hide-orm", orm_map(ao, roughness, 0.0), "data")
     bake("pocket-hide-depth", depth_map(relief, 1.5, 98.0), "data")
 
@@ -565,14 +579,14 @@ def balls() -> None:
 
 
 def carpet() -> None:
-    """1024x1024 deep charcoal woven commercial loop-pile billiard-hall carpet tiles + depth."""
+    """1024x1024 medium dove-grey woven commercial loop-pile billiard-gallery carpet tiles + depth."""
     rng = make_rng(6006)
     shape = (1024, 1024)
     y, x = np.indices(shape, dtype=np.float32)
     u = x * (2.0 * math.pi / shape[1])
     v = y * (2.0 * math.pi / shape[0])
 
-    # Crisp modular 50 cm carpet tile seams.
+    # Crisp modular 58 cm carpet tile seams.
     edge_x = np.minimum(x, shape[1] - 1.0 - x)
     edge_y = np.minimum(y, shape[0] - 1.0 - y)
     edge = np.minimum(edge_x, edge_y)
@@ -595,29 +609,29 @@ def carpet() -> None:
     loop_valley = np.clip(-pile_h, 0.0, 2.2) / 2.2
     loop_crown = np.clip(pile_h, 0.0, 2.2) / 2.2
 
-    # Deep moody slate-charcoal club carpet.
-    base = np.array([38.0, 41.5, 42.5], dtype=np.float32)
+    # Refined medium architectural dove-grey / heathered slate carpet.
+    base = np.array([124.0, 127.0, 132.0], dtype=np.float32)
     color = (
         base
-        + pile_h[:, :, None] * np.array([2.8, 3.0, 3.0], dtype=np.float32)
-        + tuft_grain[:, :, None] * np.array([1.5, 1.6, 1.6], dtype=np.float32)
-        + heather_subtle[:, :, None] * np.array([1.2, 1.3, 1.3], dtype=np.float32)
-        + tile_tone[:, :, None] * np.array([1.1, 1.2, 1.2], dtype=np.float32)
-        - seam[:, :, None] * np.array([12.0, 13.0, 13.5], dtype=np.float32)
-        - seam_core[:, :, None] * np.array([5.5, 6.0, 6.0], dtype=np.float32)
+        + pile_h[:, :, None] * np.array([5.6, 5.8, 6.0], dtype=np.float32)
+        + tuft_grain[:, :, None] * np.array([3.4, 3.5, 3.6], dtype=np.float32)
+        + heather_subtle[:, :, None] * np.array([2.6, 2.7, 2.8], dtype=np.float32)
+        + tile_tone[:, :, None] * np.array([2.0, 2.1, 2.2], dtype=np.float32)
+        - seam[:, :, None] * np.array([26.0, 27.0, 28.0], dtype=np.float32)
+        - seam_core[:, :, None] * np.array([11.0, 11.5, 12.0], dtype=np.float32)
     )
 
-    ao = np.clip(248.0 - 38.0 * loop_valley - 66.0 * seam, 155.0, 255.0)
+    ao = np.clip(248.0 - 38.0 * loop_valley - 62.0 * seam, 160.0, 255.0)
     roughness = np.clip(236.0 + 12.0 * loop_valley + 10.0 * seam - 8.0 * loop_crown, 222.0, 252.0)
 
     bake("carpet", color, "color")
-    bake("carpet-normal", normals(height, 0.62), "normal")
+    bake("carpet-normal", normals(height, 0.60), "normal")
     bake("carpet-orm", orm_map(ao, roughness, 0.0), "data")
     bake("carpet-depth", depth_map(height, 1.5, 98.5), "data")
 
 
 def plaster() -> None:
-    """512x512 moody architectural Venetian mineral plaster walls."""
+    """512x512 light off-white / pale mineral-grey Venetian architectural plaster walls."""
     rng = make_rng(7007)
     shape = (512, 512)
 
@@ -640,88 +654,120 @@ def plaster() -> None:
         - 0.52 * pits
     )
 
-    # Deeper moody tournament-hall muted sage-charcoal mineral plaster.
-    base = np.array([72.0, 80.0, 78.0], dtype=np.float32)
+    # Refined architectural white-grey / gallery alabaster lime plaster (never clipped pure white).
+    base = np.array([224.0, 226.0, 229.0], dtype=np.float32)
     color = (
         base
-        + cloud_broad[:, :, None] * np.array([2.8, 3.0, 2.8], dtype=np.float32)
-        + cloud_med[:, :, None] * np.array([1.9, 2.0, 1.9], dtype=np.float32)
-        + trowel[:, :, None] * np.array([1.7, 1.8, 1.7], dtype=np.float32)
-        + mineral_grit[:, :, None] * np.array([1.4, 1.4, 1.3], dtype=np.float32)
-        - pits[:, :, None] * np.array([4.5, 4.8, 4.5], dtype=np.float32)
+        + cloud_broad[:, :, None] * np.array([3.8, 3.9, 4.1], dtype=np.float32)
+        + cloud_med[:, :, None] * np.array([2.4, 2.5, 2.6], dtype=np.float32)
+        + trowel[:, :, None] * np.array([2.2, 2.3, 2.4], dtype=np.float32)
+        + mineral_grit[:, :, None] * np.array([1.7, 1.8, 1.9], dtype=np.float32)
+        - pits[:, :, None] * np.array([5.5, 5.8, 6.0], dtype=np.float32)
     )
 
-    ao = np.clip(248.0 + 5.0 * mineral_grit - 18.0 * pits - 5.0 * np.clip(-trowel, 0.0, 2.0), 218.0, 255.0)
+    ao = np.clip(250.0 + 3.5 * mineral_grit - 12.0 * pits - 3.5 * np.clip(-trowel, 0.0, 2.0), 226.0, 255.0)
     roughness = np.clip(
-        228.0 - 12.0 * trowel_burnish + 6.5 * mineral_grit + 7.0 * pits,
-        208.0, 246.0,
+        228.0 - 10.0 * trowel_burnish + 5.0 * mineral_grit + 5.5 * pits,
+        210.0, 246.0,
     )
 
     bake("plaster-color", color, "color")
-    bake("plaster-normal", normals(height, 0.28), "normal")
+    bake("plaster-normal", normals(height, 0.21), "normal")
     bake("plaster-orm", orm_map(ao, roughness, 0.0), "data")
 
 
 def oak() -> None:
-    """512x512 rich smoked architectural oak (grain along U)."""
+    """1024x1024 staggered pale weathered grey-ash architectural planks (grain along U)."""
     rng = make_rng(8008)
-    shape = (512, 512)
+    shape = (1024, 1024)
+    h, w = shape
     y, x = np.indices(shape, dtype=np.float32)
-    u = x * (2.0 * math.pi / shape[1])
-    v = y * (2.0 * math.pi / shape[0])
+
+    # 6 staggered hardwood planks across V (~14 cm plank width at 0.84 m tile),
+    # with staggered cross-grain butt joints along U.
+    n_rows = 6
+    row_f = y * (n_rows / h)
+    row_idx = np.floor(row_f).astype(np.int32) % n_rows
+    row_local = row_f - np.floor(row_f)
+
+    butt_offsets = np.array([0.14, 0.58, 0.31, 0.79, 0.45, 0.88], dtype=np.float32)
+    u_norm = x / w
+    u_shifted = (u_norm - butt_offsets[row_idx]) % 1.0
+    col_idx = (u_norm >= butt_offsets[row_idx]).astype(np.int32)
+    plank_id = row_idx * 2 + col_idx
+
+    # Subtle v-groove seams between planks (longitudinal + staggered butt joints).
+    dist_row_edge = np.minimum(row_local, 1.0 - row_local) * (h / n_rows)
+    dist_butt_edge = np.minimum(u_shifted, 1.0 - u_shifted) * w
+    seam_long = np.exp(-np.power(dist_row_edge / 2.2, 2.0))
+    seam_butt = np.exp(-np.power(dist_butt_edge / 1.9, 2.0))
+    seam = np.maximum(seam_long, 0.85 * seam_butt)
+
+    # Per-plank random grain shift and natural tonal variation.
+    plank_shift_u = rng.uniform(0.0, 2.0 * math.pi, size=n_rows * 2).astype(np.float32)[plank_id]
+    plank_shift_v = rng.uniform(0.0, 2.0 * math.pi, size=n_rows * 2).astype(np.float32)[plank_id]
+    plank_tone_val = rng.uniform(-1.0, 1.0, size=n_rows * 2).astype(np.float32)[plank_id]
+    plank_warmth = rng.uniform(-1.0, 1.0, size=n_rows * 2).astype(np.float32)[plank_id]
+
+    u = x * (2.0 * math.pi / w) + plank_shift_u
+    v = y * (2.0 * math.pi / h) + plank_shift_v
 
     drift = (
-        0.16 * np.sin(u + 0.5 * np.sin(v))
-        + 0.07 * np.sin(2.0 * u - 0.6 * v)
-        + 0.14 * noise(shape, (14, 52), rng)
+        0.15 * np.sin(u + 0.5 * np.sin(v))
+        + 0.06 * np.sin(2.0 * u - 0.6 * v)
+        + 0.13 * noise(shape, (24, 96), rng)
     )
-    ring_phase = 12.0 * (v + drift)
+    ring_phase = 14.0 * (v + drift)
     latewood = np.power(0.5 + 0.5 * np.sin(ring_phase), 2.9)
     secondary = np.power(0.5 + 0.5 * np.sin(2.0 * ring_phase + 0.6), 3.4)
     rings = 0.76 * latewood + 0.24 * secondary
 
-    fibers_long = noise(shape, (1.8, 42), rng)
-    fibers_fine = noise(shape, (0.65, 12), rng)
-    plank_tone = noise(shape, (26, 68), rng)
+    fibers_long = noise(shape, (3.2, 76), rng)
+    fibers_fine = noise(shape, (1.1, 22), rng)
+    board_flow = noise(shape, (44, 120), rng)
 
-    pore_raw = noise(shape, (0.55, 5.5), rng) + 0.25 * noise(shape, (0.45, 2.4), rng)
-    pores = np.clip(-(pore_raw + 1.44) / 1.25, 0.0, 1.0)
-    pores *= 0.40 + 0.60 * (1.0 - latewood)
+    pore_raw = noise(shape, (0.95, 10.5), rng) + 0.25 * noise(shape, (0.75, 4.4), rng)
+    pores = np.clip(-(pore_raw + 1.48) / 1.25, 0.0, 1.0)
+    pores *= 0.38 + 0.62 * (1.0 - latewood)
 
-    rays = np.clip(noise(shape, (1.4, 14.0), rng) - 1.50, 0.0, 1.5)
+    rays = np.clip(noise(shape, (2.4, 24.0), rng) - 1.55, 0.0, 1.4)
 
     height = norm_field(
-        -0.40 * rings
-        + 0.30 * fibers_fine
+        -0.38 * rings
+        + 0.26 * fibers_fine
         + 0.16 * fibers_long
-        - 1.85 * pores
+        - 1.55 * pores
+        - 2.60 * seam
     )
 
-    # Deeper warm smoked architectural oak.
-    base = np.array([94.0, 65.0, 44.0], dtype=np.float32)
+    # Modern Nordic/architectural pale weathered grey-ash timber planks.
+    base = np.array([164.0, 165.0, 166.0], dtype=np.float32)
     color = (
         base
-        - rings[:, :, None] * np.array([28.0, 21.0, 15.0], dtype=np.float32)
-        + fibers_long[:, :, None] * np.array([7.5, 5.4, 3.8], dtype=np.float32)
-        + fibers_fine[:, :, None] * np.array([4.0, 3.0, 2.1], dtype=np.float32)
-        + plank_tone[:, :, None] * np.array([5.5, 4.0, 2.7], dtype=np.float32)
-        + rays[:, :, None] * np.array([12.0, 9.2, 6.2], dtype=np.float32)
-        - pores[:, :, None] * np.array([34.0, 24.0, 17.0], dtype=np.float32)
+        + plank_tone_val[:, :, None] * np.array([10.5, 10.6, 10.8], dtype=np.float32)
+        + plank_warmth[:, :, None] * np.array([2.6, 1.2, -1.6], dtype=np.float32)
+        - rings[:, :, None] * np.array([24.0, 24.5, 25.0], dtype=np.float32)
+        + fibers_long[:, :, None] * np.array([7.0, 7.1, 7.2], dtype=np.float32)
+        + fibers_fine[:, :, None] * np.array([3.8, 3.9, 4.0], dtype=np.float32)
+        + board_flow[:, :, None] * np.array([5.2, 5.3, 5.4], dtype=np.float32)
+        + rays[:, :, None] * np.array([9.5, 9.6, 9.6], dtype=np.float32)
+        - pores[:, :, None] * np.array([28.0, 28.5, 29.0], dtype=np.float32)
+        - seam[:, :, None] * np.array([66.0, 67.0, 68.0], dtype=np.float32)
     )
 
-    ao = np.clip(248.0 - 62.0 * pores - 15.0 * rings + 4.0 * fibers_fine, 178.0, 255.0)
+    ao = np.clip(250.0 - 52.0 * pores - 14.0 * rings - 96.0 * seam + 4.0 * fibers_fine, 132.0, 255.0)
     roughness = np.clip(
-        134.0 + 34.0 * pores + 13.0 * rings - 10.0 * fibers_fine + 5.0 * fibers_long,
-        116.0, 172.0,
+        128.0 + 28.0 * pores + 12.0 * rings + 52.0 * seam - 8.0 * fibers_fine + 4.0 * fibers_long,
+        108.0, 204.0,
     )
 
     bake("oak-color", color, "color")
-    bake("oak-normal", normals(height, 0.50), "normal")
+    bake("oak-normal", normals(height, 0.44), "normal")
     bake("oak-orm", orm_map(ao, roughness, 0.0), "data")
 
 
 def upholstery() -> None:
-    """512x512 deep slate-emerald woven architectural upholstery fabric."""
+    """512x512 light-to-mid heathered grey architectural wool banquette upholstery."""
     rng = make_rng(9009)
     shape = (512, 512)
     y, x = np.indices(shape, dtype=np.float32)
@@ -754,25 +800,26 @@ def upholstery() -> None:
     crevice = np.clip(1.0 - yarn_h, 0.0, 1.0)
     crown = np.clip(yarn_h - 0.5, 0.0, 0.5) * 2.0
 
-    base = np.array([50.0, 64.0, 60.0], dtype=np.float32)
-    warp_tint = (warp_top - 0.5)[:, :, None] * np.array([8.0, 9.5, 8.5], dtype=np.float32)
+    # Refined heathered cool dove-grey woven architectural fabric.
+    base = np.array([150.0, 153.0, 158.0], dtype=np.float32)
+    warp_tint = (warp_top - 0.5)[:, :, None] * np.array([12.0, 12.2, 12.6], dtype=np.float32)
     color = (
         base
         + warp_tint
-        + crown[:, :, None] * np.array([6.5, 7.5, 7.0], dtype=np.float32)
-        + slub[:, :, None] * np.array([2.6, 3.0, 2.8], dtype=np.float32)
-        + macro[:, :, None] * np.array([2.4, 2.8, 2.5], dtype=np.float32)
-        - np.power(crevice, 0.9)[:, :, None] * np.array([22.0, 26.0, 24.0], dtype=np.float32)
+        + crown[:, :, None] * np.array([10.0, 10.2, 10.5], dtype=np.float32)
+        + slub[:, :, None] * np.array([4.0, 4.1, 4.2], dtype=np.float32)
+        + macro[:, :, None] * np.array([3.6, 3.7, 3.8], dtype=np.float32)
+        - np.power(crevice, 0.9)[:, :, None] * np.array([34.0, 35.0, 36.0], dtype=np.float32)
     )
 
     ao = np.clip(250.0 - 58.0 * np.power(crevice, 0.9), 186.0, 255.0)
     roughness = np.clip(
-        212.0 + 26.0 * np.power(crevice, 0.9) - 9.0 * crown + 4.0 * slub,
+        214.0 + 26.0 * np.power(crevice, 0.9) - 9.0 * crown + 4.0 * slub,
         200.0, 240.0,
     )
 
     bake("upholstery-color", color, "color")
-    bake("upholstery-normal", normals(height, 0.48), "normal")
+    bake("upholstery-normal", normals(height, 0.46), "normal")
     bake("upholstery-orm", orm_map(ao, roughness, 0.0), "data")
 
 
@@ -790,7 +837,10 @@ def main() -> None:
         ("oak", oak),
         ("upholstery", upholstery),
     ]
+    requested = set(sys.argv[1:])
     for label, fn in steps:
+        if requested and label not in requested:
+            continue
         ts = time.perf_counter()
         fn()
         print(f"baked {label:10s} in {time.perf_counter() - ts:.2f}s")

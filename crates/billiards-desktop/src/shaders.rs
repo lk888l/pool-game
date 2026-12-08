@@ -10,8 +10,8 @@ pub const FIXTURE_HEIGHT_M: f32 = 2.38;
 pub type BaizeMaterial = ExtendedMaterial<StandardMaterial, BaizeExtension>;
 pub type ResinBallMaterial = ExtendedMaterial<StandardMaterial, ResinBallExtension>;
 
-/// Registers the custom deferred-compatible material extensions for worsted
-/// wool baize cloth and Aramith phenolic resin billiard balls.
+/// Registers the custom deferred-compatible material extensions for napped
+/// Merino wool baize cloth and Aramith phenolic resin billiard balls.
 pub struct BilliardsMaterialsPlugin;
 
 impl Plugin for BilliardsMaterialsPlugin {
@@ -43,9 +43,10 @@ impl BaizeExtension {
     pub fn bed() -> Self {
         Self {
             params: BaizeParams {
-                sheen_tint_and_strength: Vec4::new(0.06, 0.36, 0.19, 9.5),
-                table_metrics: Vec4::new(0.82, 1.27, 0.635, 0.70),
-                nap_and_lamp: Vec4::new(1.0, 1.0, 0.0, FIXTURE_HEIGHT_M),
+                // Soft velvety Liber Win 8848 sheared Merino wool grazing sheen.
+                sheen_tint_and_strength: Vec4::new(0.145, 0.41, 0.185, 8.8),
+                table_metrics: Vec4::new(0.798, 1.27, 0.635, 0.68),
+                nap_and_lamp: Vec4::new(1.0, 0.90, 0.0, FIXTURE_HEIGHT_M),
             },
         }
     }
@@ -53,9 +54,9 @@ impl BaizeExtension {
     pub fn cushion() -> Self {
         Self {
             params: BaizeParams {
-                sheen_tint_and_strength: Vec4::new(0.07, 0.38, 0.21, 11.5),
-                table_metrics: Vec4::new(0.82, 1.27, 0.635, 0.20),
-                nap_and_lamp: Vec4::new(1.0, 0.65, 1.0, FIXTURE_HEIGHT_M),
+                sheen_tint_and_strength: Vec4::new(0.155, 0.43, 0.195, 10.2),
+                table_metrics: Vec4::new(0.798, 1.27, 0.635, 0.14),
+                nap_and_lamp: Vec4::new(1.0, 0.55, 1.0, FIXTURE_HEIGHT_M),
             },
         }
     }
@@ -89,8 +90,9 @@ impl Default for ResinBallExtension {
     fn default() -> Self {
         Self {
             params: ResinBallParams {
-                cloth_bounce_and_strength: Vec4::new(0.06, 0.38, 0.21, 52.0),
-                ball_metrics: Vec4::new(0.82, 0.028575, 5.5, FIXTURE_HEIGHT_M),
+                // Match Liber Win 8848 natural championship green bounce onto ball undersides.
+                cloth_bounce_and_strength: Vec4::new(0.115, 0.38, 0.155, 32.0),
+                ball_metrics: Vec4::new(0.798, 0.028575, 3.2, FIXTURE_HEIGHT_M),
             },
         }
     }

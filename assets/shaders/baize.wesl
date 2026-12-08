@@ -52,7 +52,7 @@ fn fbm2(p: vec2<f32>) -> f32 {
 }
 
 // Jimenez et al. (2016) multi-bounce colored AO approximation:
-// preserves rich emerald inter-reflection inside wool fibers and crevices.
+// preserves rich luminous Liber Win 8848 wool inter-reflection inside micro-fibers.
 fn multi_bounce_ao(ao: f32, albedo: vec3<f32>) -> vec3<f32> {
     let a = 2.0404 * albedo - 0.3324;
     let b = -4.7951 * albedo + 0.6417;
@@ -77,9 +77,9 @@ fn overhead_lamp_irradiance(world_pos: vec3<f32>, normal: vec3<f32>, lamp_y: f32
     return irr;
 }
 
-// Charlie-inspired grazing micro-fiber sheen (Estevez & Kulla 2017)
+// Charlie-inspired grazing micro-fiber sheen (Estevez & Kulla 2017) for sheared Merino wool.
 fn wool_sheen_lobe(ndotv: f32, roughness: f32) -> f32 {
-    let inv_r = 1.0 / max(roughness, 0.16);
+    let inv_r = 1.0 / max(roughness, 0.18);
     let sin2h = max(1.0 - ndotv * ndotv, 0.0);
     let graz = pow(sin2h, 0.5 * inv_r);
     return (2.0 + inv_r) * graz / 6.2831853;
@@ -111,54 +111,65 @@ fn fragment(
     let is_cushion = baize.nap_and_lamp.z;
     let lamp_y = baize.nap_and_lamp.w;
 
-    // 1. World-space non-repeating macro cloth variation (ironed wool pile)
-    let macro_n = fbm2(wp.xz * 2.15 + vec2<f32>(3.1, 7.7)) - 0.5;
-    let fine_n = value_noise(wp.xz * 8.5 + vec2<f32>(wp.x * 1.8, 0.0)) - 0.5;
-    // Directional brushed nap: slightly deeper/richer looking against the nap
+    // 1. World-space non-repeating ironed & brushed Merino wool nap variation
+    //    (Liber Win 8848 顺毛台呢: gentle elongated brushing flow along X)
+    let macro_n = fbm2(wp.xz * 1.85 + vec2<f32>(3.1, 7.7)) - 0.5;
+    let brush_lane = fbm2(vec2<f32>(wp.x * 0.55, wp.z * 4.2) + vec2<f32>(5.2, 2.8)) - 0.5;
+    let fine_n = value_noise(vec2<f32>(wp.x * 3.8, wp.z * 14.0) + vec2<f32>(9.3, 1.7)) - 0.5;
+
+    // Directional napped Merino wool optical anisotropy (顺毛亮泽、逆毛深沉):
+    // Subtle, photorealistic directional luster without crushing dark angles into neon saturation.
     let v_horiz = normalize(vec2<f32>(V.x, V.z) + vec2<f32>(1e-5, 0.0));
     let nap_align = v_horiz.x * nap_dir_x;
-    let nap_shade = 1.0 + nap_align * 0.042 * (1.0 - ndotv * 0.45);
-    let macro_shade = 1.0 + (macro_n * 0.065 + fine_n * 0.022) * macro_amp;
+    let grazing_weight = 1.0 - ndotv * 0.45;
+    let nap_shade = 1.0 + nap_align * 0.048 * grazing_weight;
+    let nap_chroma = vec3<f32>(
+        1.0 + nap_align * 0.016 * grazing_weight,
+        1.0 + nap_align * 0.006 * grazing_weight,
+        1.0 - nap_align * 0.008 * grazing_weight,
+    );
+    let macro_shade = 1.0 + (macro_n * 0.036 + brush_lane * 0.024 + fine_n * 0.012) * macro_amp;
 
-    // 2. Subtle play-lane & break/foot-spot chalk micro-dusting (bed only, linear space)
+    // 2. Subtle championship play-lane, break-spot & foot-spot chalk micro-dusting
     let bed_mask = 1.0 - is_cushion;
     let baulk_x = -half_len * 0.5;
     let foot_x = half_len * 0.5;
     let d_break = length((wp.xz - vec2<f32>(baulk_x, 0.0)) * vec2<f32>(1.0, 1.35));
     let d_foot = length((wp.xz - vec2<f32>(foot_x, 0.0)) * vec2<f32>(1.0, 1.25));
-    let d_lane = abs(wp.z) / max(half_wid * 0.55, 0.2);
-    let wear_noise = fbm2(wp.xz * 4.8 + vec2<f32>(11.3, 4.1));
+    let d_lane = abs(wp.z) / max(half_wid * 0.50, 0.2);
+    let wear_noise = fbm2(wp.xz * 4.6 + vec2<f32>(11.3, 4.1));
+    let speck_noise = smoothstep(0.86, 0.99, value_noise(wp.xz * 44.0 + vec2<f32>(4.7, 19.3)));
     let chalk_zone = (
-        exp(-d_break * d_break * 9.5) * 0.55
-        + exp(-d_foot * d_foot * 12.0) * 0.40
-        + exp(-d_lane * d_lane * 1.6) * 0.22
-    ) * smoothstep(0.32, 0.85, wear_noise) * baize.table_metrics.w * bed_mask;
+        exp(-d_break * d_break * 9.5) * 0.52
+        + exp(-d_foot * d_foot * 12.0) * 0.38
+        + exp(-d_lane * d_lane * 1.9) * 0.18
+    ) * (smoothstep(0.32, 0.86, wear_noise) + speck_noise * 0.28) * baize.table_metrics.w * bed_mask;
 
-    // Subtle cool cyan-blue chalk dusting in linear space (refined tournament clean look)
-    let chalk_tint = vec3<f32>(0.032, 0.145, 0.135);
-    var albedo = pbr_input.material.base_color.rgb * (nap_shade * macro_shade);
-    albedo = mix(albedo, chalk_tint, clamp(chalk_zone * 0.08, 0.0, 0.045));
+    // Subtle powdery light-chalk micro-dusting (restrained so fresh 8848 green stays clean)
+    let chalk_tint = vec3<f32>(0.095, 0.175, 0.145);
+    var albedo = pbr_input.material.base_color.rgb * (nap_shade * macro_shade) * nap_chroma;
+    albedo = mix(albedo, chalk_tint, clamp(chalk_zone * 0.064, 0.0, 0.034));
 
-    // Gentle chromatic multi-bounce AO shift (preserves emerald richness in micro-crevices)
-    let scalar_ao = clamp(pbr_input.diffuse_occlusion.r, 0.05, 1.0);
+    // Gentle chromatic multi-bounce AO shift (preserves natural wool tone inside micro-fibers)
+    let scalar_ao = clamp(pbr_input.diffuse_occlusion.r, 0.08, 1.0);
     let mb_ao = multi_bounce_ao(scalar_ao, albedo);
-    let chroma_lift = clamp(mb_ao / vec3<f32>(scalar_ao), vec3<f32>(0.94), vec3<f32>(1.28));
+    let chroma_lift = clamp(mb_ao / vec3<f32>(scalar_ao), vec3<f32>(0.97), vec3<f32>(1.16));
     albedo *= chroma_lift;
 
     pbr_input.material.base_color = vec4<f32>(albedo, pbr_input.material.base_color.a);
+    // Keep Merino wool baize authentically matte velvet (0.86..0.97) — zero waxy plastic sheen.
     pbr_input.material.perceptual_roughness = clamp(
-        pbr_input.material.perceptual_roughness + macro_n * 0.030 + chalk_zone * 0.04,
-        0.64,
-        0.96,
+        pbr_input.material.perceptual_roughness + macro_n * 0.018 + chalk_zone * 0.030,
+        0.86,
+        0.97,
     );
 
-    // 3. Worsted wool micro-fiber grazing velvet sheen (physical cd/m^2)
+    // 3. Sheared Merino wool grazing velvet halo (soft velvety microfiber scatter)
     let lamp_irr = overhead_lamp_irradiance(wp, N, lamp_y);
-    let grazing = min(wool_sheen_lobe(ndotv, 0.62), 0.72);
-    // Cushions catch slightly crisper grazing highlight along the curved nose
-    let cushion_boost = mix(1.0, 1.28, is_cushion);
+    let grazing = min(wool_sheen_lobe(ndotv, 0.72), 0.65);
+    let cushion_boost = mix(1.0, 1.12, is_cushion);
     let nap_sheen_mod = 1.0 + nap_align * 0.16;
-    let sheen_color = mix(albedo * 1.25, baize.sheen_tint_and_strength.rgb, 0.38);
+    let sheen_color = mix(albedo * 1.22, baize.sheen_tint_and_strength.rgb, 0.42);
     let sheen_radiance = sheen_color
         * (grazing * lamp_irr * baize.sheen_tint_and_strength.w * cushion_boost * nap_sheen_mod * scalar_ao);
 

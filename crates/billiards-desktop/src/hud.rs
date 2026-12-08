@@ -56,77 +56,83 @@ pub fn spawn(mut commands: Commands, mut fonts: ResMut<FontCx>) {
         weight,
         ..default()
     };
-    let panel = Color::srgba(0.036, 0.062, 0.058, 0.91);
+    // Sleek dark translucent simulator broadcast panels inspired by ShootersPool.
+    let panel = Color::srgba(0.055, 0.066, 0.082, 0.78);
+    let panel_border = BorderColor::all(Color::srgba(0.76, 0.65, 0.44, 0.28));
     let panel_node = Node {
         position_type: PositionType::Absolute,
         flex_direction: FlexDirection::Column,
         row_gap: px(2),
-        padding: UiRect::axes(px(16), px(10)),
-        border_radius: BorderRadius::all(px(7)),
+        padding: UiRect::axes(px(15), px(9)),
+        border: UiRect::all(px(1)),
+        border_radius: BorderRadius::all(px(5)),
         ..default()
     };
     commands
         .spawn((
             Node {
-                top: px(22),
-                left: px(24),
+                top: px(20),
+                left: px(22),
                 ..panel_node.clone()
             },
             BackgroundColor(panel),
+            panel_border,
         ))
         .with_children(|p| {
             p.spawn((
                 Text::new(lang.text("中式台球训练", "CHINESE POOL  /  PRACTICE")),
-                font(13.0, FontWeight::MEDIUM),
-                TextColor(ink(166, 205, 179)),
+                font(12.0, FontWeight::MEDIUM),
+                TextColor(ink(122, 198, 158)),
             ));
             p.spawn((
                 Label::Practice,
                 Text::default(),
-                font(24.0, FontWeight::SEMIBOLD),
-                TextColor(ink(248, 241, 215)),
+                font(22.0, FontWeight::SEMIBOLD),
+                TextColor(ink(238, 236, 228)),
             ));
         });
     commands
         .spawn((
             Node {
-                top: px(22),
-                right: px(24),
+                top: px(20),
+                right: px(22),
                 align_items: AlignItems::End,
                 ..panel_node.clone()
             },
             BackgroundColor(panel),
+            panel_border,
         ))
         .with_children(|p| {
             p.spawn((
                 Label::Phase,
                 Text::default(),
-                font(17.0, FontWeight::SEMIBOLD),
-                TextColor(ink(245, 218, 159)),
+                font(16.0, FontWeight::SEMIBOLD),
+                TextColor(ink(222, 184, 114)),
             ));
             p.spawn((
                 Label::Readout,
                 Text::default(),
-                font(13.0, FontWeight::NORMAL),
-                TextColor(ink(207, 219, 210)),
+                font(12.5, FontWeight::NORMAL),
+                TextColor(ink(178, 184, 190)),
             ));
         });
     commands
         .spawn((
             Node {
-                bottom: px(20),
-                left: px(24),
+                bottom: px(18),
+                left: px(22),
                 max_width: percent(91),
                 ..panel_node
             },
             BackgroundColor(panel),
+            panel_border,
         ))
         .with_children(|p| {
             p.spawn((
                 Label::Hint,
                 Text::default(),
-                font(15.0, FontWeight::NORMAL),
-                TextColor(ink(232, 236, 219)),
+                font(13.5, FontWeight::NORMAL),
+                TextColor(ink(204, 208, 212)),
             ));
         });
     commands.insert_resource(lang);

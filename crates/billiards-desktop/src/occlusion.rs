@@ -8,10 +8,10 @@ use billiards_domain::Point;
 use billiards_game::Session;
 use billiards_sim::SimState;
 
-/// Near-field occlusion of the overhead strips, which do not support shadow
-/// maps. Only the tiny region where a ball or a levelling foot meets its
-/// receiver needs this extra attenuation; the spotlight, screen-space contact
-/// shadows, and GTAO handle broader shading.
+/// Near-field occlusion of the overhead luminaire strips, which do not cast
+/// shadow maps. Provides the unmistakable tight contact shadow right at the
+/// ball-to-cloth tangent point plus a soft broadcast multi-light penumbra,
+/// complementing the spotlight shadow map, GTAO, and screen-space contact shadows.
 #[derive(Resource)]
 pub struct ContactPatches {
     disc: Handle<Mesh>,
@@ -21,18 +21,18 @@ pub struct ContactPatches {
 impl ContactPatches {
     pub fn new(meshes: &mut Assets<Mesh>, materials: &mut Assets<StandardMaterial>) -> Self {
         const SEGMENTS: u32 = 40;
-        // Deep emerald-tinted near-field contact shadow to blend cleanly with
-        // real GTAO and screen-space contact shadows without looking inked-on.
-        const TINT: [f32; 3] = [0.004, 0.026, 0.015];
+        // Deep forest-emerald contact tint that anchors each ball firmly into
+        // the Liber Win 8848 napped Merino wool cloth without looking harsh.
+        const TINT: [f32; 3] = [0.003, 0.019, 0.006];
         let mut positions = vec![[0.0, 0.0, 0.0]];
-        let mut colors = vec![[TINT[0], TINT[1], TINT[2], 0.58]];
+        let mut colors = vec![[TINT[0], TINT[1], TINT[2], 0.78]];
         let mut indices = Vec::new();
         for (i, (radius, opacity)) in [
-            (0.18, 0.54),
-            (0.36, 0.40),
-            (0.55, 0.22),
-            (0.74, 0.085),
-            (0.89, 0.020),
+            (0.16, 0.72),
+            (0.32, 0.52),
+            (0.50, 0.28),
+            (0.70, 0.11),
+            (0.88, 0.028),
             (1.0, 0.0),
         ]
         .into_iter()
@@ -105,7 +105,7 @@ pub fn update_ball_shades(
             .iter()
             .map(|&center| (center - p).length())
             .fold(f32::INFINITY, f32::min);
-        let radius = (gap - table.ball_radius_m * 1.95).clamp(0.0, table.ball_radius_m * 1.85);
+        let radius = (gap - table.ball_radius_m * 1.95).clamp(0.0, table.ball_radius_m * 1.90);
         *visibility = if ball.pocketed || radius < 0.001 {
             Visibility::Hidden
         } else {

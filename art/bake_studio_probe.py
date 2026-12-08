@@ -1,10 +1,16 @@
-"""Bake the training room's high-contrast HDR reflected light. Run with Python, NumPy and zstandard.
+"""Bake the ShootersPool-style modern white-grey & grey billiards gallery HDR cubemaps.
 
-Linear RGB is relative to the EnvironmentMapLight intensity in cd/m². A deeply
-grounded architectural ceiling, crisp twin overhead luminaire specular bars,
-warm architectural wall washers, a walnut/oak dado horizon, a subtle green baize
-table bounce band, and a dark slate lower hemisphere form rich reflections for
-phenolic resin balls, lacquered walnut rails, and brushed champagne-gold legs.
+Run with Python, NumPy and zstandard:
+    python art/bake_studio_probe.py
+
+Linear RGB is relative to the EnvironmentMapLight intensity in cd/m².
+Both diffuse irradiance and specular reflections model a bright, refined
+modern architectural billiards studio finished in off-white mineral plaster,
+cool mid-grey acoustic panels, weathered grey-ash timber, dove-grey carpet,
+and soft overcast daylight gallery windows, paired with blazing twin overhead
+tournament LED light bars so phenolic balls, satin-gloss walnut rails, dark
+saddle leather, and brushed champagne-gold Q8 legs gleam with photorealistic
+contrast.
 """
 
 import math
@@ -30,8 +36,8 @@ def smoothstep(low, high, value):
     return t * t * (3.0 - 2.0 * t)
 
 
-def wall_bounce(directions, axis, half_width, half_height):
-    """A feathered rectangle in the tangent plane of the upward-lit plaster."""
+def wall_panel(directions, axis, half_width, half_height, softness=0.25):
+    """A feathered rectangular architectural window or light-washed wall bay."""
     axis = unit(np.array(axis, dtype=np.float32))
     right = unit(np.cross(np.array([0.0, 1.0, 0.0], dtype=np.float32), axis))
     up = np.cross(axis, right)
@@ -39,94 +45,152 @@ def wall_bounce(directions, axis, half_width, half_height):
     depth = np.maximum(proj, np.float32(0.001))
     u = np.abs(directions @ right) / (depth * half_width)
     v = np.abs(directions @ up) / (depth * half_height)
-    edge = np.power(u ** 4 + v ** 4, np.float32(0.25))
-    return (1.0 - smoothstep(0.48, 1.32, edge)) * (proj > 0)
+    edge = np.power(u ** 6 + v ** 6, np.float32(1.0 / 6.0))
+    return (1.0 - smoothstep(1.0 - softness, 1.0 + softness, edge)) * (proj > 0.05)
 
 
-def overhead_strip(directions, z_offset, half_x, half_z, softness=0.22):
-    """Crisp overhead tournament luminaire reflection strip on the ceiling plane."""
+def overhead_strip(directions, z_offset, half_x, half_z, softness=0.18):
+    """Crisp overhead tournament luminaire diffuser strip on the ceiling plane."""
     y = directions[..., 1]
     depth = np.maximum(y, np.float32(0.001))
-    # Luminaire sits ~1.58m above the playing bed; normalize angular projection.
     u = np.abs(directions[..., 0]) / (depth * half_x)
     v = np.abs(directions[..., 2] / depth - z_offset) / half_z
-    edge = np.power(u ** 6 + v ** 6, np.float32(1.0 / 6.0))
+    edge = np.power(u ** 8 + v ** 8, np.float32(0.125))
     return (1.0 - smoothstep(1.0 - softness, 1.0 + softness, edge)) * (y > 0.12)
 
 
 def overhead_canopy(directions, half_x, half_z):
-    """Soft studio canopy bounce elongated along the tournament luminaire axis."""
+    """Soft coffered ceiling light pool directly above the billiard table."""
     y = directions[..., 1]
     depth = np.maximum(y, np.float32(0.001))
     u = np.abs(directions[..., 0]) / (depth * half_x)
     v = np.abs(directions[..., 2]) / (depth * half_z)
     edge = np.power(u ** 4 + v ** 4, np.float32(0.25))
-    return (1.0 - smoothstep(0.45, 1.45, edge)) * (y > 0)
+    return (1.0 - smoothstep(0.42, 1.45, edge)) * (y > 0)
 
 
-def room(directions, include_fixture_bars=True):
+def room(directions, is_specular=True):
     x = directions[..., 0]
     height = directions[..., 1]
 
-    # High-contrast dark billiard-club architectural envelope: deep blacks make
-    # clearcoat walnut, phenolic resin balls, and champagne gold truly gleam.
-    ceiling = smoothstep(0.02, 0.72, height)[..., None]
-    floor = smoothstep(0.02, 0.52, -height)[..., None]
-    floor_deep = smoothstep(0.32, 0.88, -height)[..., None]
+    ceiling = smoothstep(0.06, 0.68, height)[..., None]
+    floor = smoothstep(0.02, 0.48, -height)[..., None]
+    floor_deep = smoothstep(0.30, 0.86, -height)[..., None]
 
-    mid = np.array([0.095, 0.106, 0.104], dtype=np.float32)
-    dark_ceiling = np.array([0.042, 0.048, 0.054], dtype=np.float32)
-    carpet_low = np.array([0.028, 0.031, 0.032], dtype=np.float32)
-    carpet_deep = np.array([0.018, 0.020, 0.021], dtype=np.float32)
+    if is_specular:
+        # Clean architectural white-grey & slate-grey gallery specular envelope:
+        # preserves dark-to-bright specular contrast on phenolic balls, walnut
+        # rails, and champagne-gold Q8 legs while reflecting a bright grey room.
+        mid_wall = np.array([0.34, 0.35, 0.37], dtype=np.float32)
+        upper_ceiling = np.array([0.24, 0.25, 0.27], dtype=np.float32)
+        floor_mid = np.array([0.20, 0.205, 0.215], dtype=np.float32)
+        floor_low = np.array([0.11, 0.115, 0.12], dtype=np.float32)
+    else:
+        # Bright, airy architectural off-white & cool stone-grey diffuse bounce
+        # so plaster walls, grey dado panels, grey-ash planks, and dove-grey rug
+        # stay crisp and luminous without washing out table contrast.
+        mid_wall = np.array([0.58, 0.595, 0.62], dtype=np.float32)
+        upper_ceiling = np.array([0.54, 0.555, 0.58], dtype=np.float32)
+        floor_mid = np.array([0.36, 0.37, 0.39], dtype=np.float32)
+        floor_low = np.array([0.24, 0.25, 0.265], dtype=np.float32)
 
-    light = mid + ceiling * (dark_ceiling - mid)
-    light = light + floor * (carpet_low - mid)
-    light = light + floor_deep * (carpet_deep - carpet_low)
+    light = mid_wall + ceiling * (upper_ceiling - mid_wall)
+    light = light + floor * (floor_mid - mid_wall)
+    light = light + floor_deep * (floor_low - floor_mid)
 
-    # Rich warm walnut/oak dado horizon band, strongest toward the +X fluted oak wall.
-    wood = np.exp(-((height + 0.035) / 0.085) ** 2)[..., None]
-    oak_bias = (1.0 + 0.52 * smoothstep(0.05, 0.85, x))[..., None]
-    light = light + wood * oak_bias * np.array([0.46, 0.185, 0.048], dtype=np.float32)
+    # Subtle cool-grey stone dado & weathered grey-ash horizon band.
+    dado = np.exp(-((height + 0.05) / 0.13) ** 2)[..., None]
+    east_bias = (0.70 + 0.30 * smoothstep(-0.1, 0.85, x))[..., None]
+    dado_gain = (
+        np.array([0.10, 0.105, 0.112], dtype=np.float32)
+        if is_specular
+        else np.array([0.12, 0.125, 0.132], dtype=np.float32)
+    )
+    light = light + dado * east_bias * dado_gain
 
-    # Subtle rich emerald table-cloth bounce band in the shallow lower hemisphere
-    # so curved rails and specular underside rims stay organically grounded.
-    baize_band = np.exp(-((height + 0.30) / 0.22) ** 2)[..., None]
-    light = light + baize_band * np.array([0.018, 0.115, 0.068], dtype=np.float32)
+    # Saturated tournament emerald baize bounce band in the shallow lower hemisphere.
+    baize_band = np.exp(-((height + 0.30) / 0.21) ** 2)[..., None]
+    baize_gain = (
+        np.array([0.022, 0.165, 0.098], dtype=np.float32)
+        if is_specular
+        else np.array([0.032, 0.180, 0.110], dtype=np.float32)
+    )
+    light = light + baize_band * baize_gain
 
-    # Architectural warm cove wash around the upper perimeter.
-    cove = np.exp(-((height - 0.36) / 0.13) ** 2)[..., None]
-    light = light + cove * np.array([0.11, 0.082, 0.056], dtype=np.float32)
+    # Clean architectural warm-neutral ceiling cove ring around the coffer lip.
+    cove = np.exp(-((height - 0.36) / 0.11) ** 2)[..., None]
+    cove_gain = (
+        np.array([0.28, 0.27, 0.25], dtype=np.float32)
+        if is_specular
+        else np.array([0.26, 0.255, 0.245], dtype=np.float32)
+    )
+    light = light + cove * cove_gain
 
-    # Soft studio canopy spill around the overhead luminaire.
-    canopy_wide = overhead_canopy(directions, 1.35, 0.72)[..., None]
-    canopy_core = overhead_canopy(directions, 0.92, 0.34)[..., None]
-    light = light + canopy_wide * np.array([0.28, 0.265, 0.235], dtype=np.float32)
-    light = light + canopy_core * np.array([0.52, 0.49, 0.43], dtype=np.float32)
+    # Overhead luminaire canopy bounce directly above the table.
+    canopy_wide = overhead_canopy(directions, 1.42, 0.82)[..., None]
+    canopy_core = overhead_canopy(directions, 0.92, 0.38)[..., None]
+    if is_specular:
+        light = light + canopy_wide * np.array([0.18, 0.185, 0.19], dtype=np.float32)
+        light = light + canopy_core * np.array([0.36, 0.36, 0.35], dtype=np.float32)
+    else:
+        light = light + canopy_wide * np.array([0.34, 0.345, 0.35], dtype=np.float32)
+        light = light + canopy_core * np.array([0.48, 0.48, 0.47], dtype=np.float32)
 
-    # Crisp twin overhead tournament light-bar highlights for sharp glossy specular
-    # catches on balls, lacquered rails, and diamond-cut champagne gold facets.
-    if include_fixture_bars:
-        bar_a = overhead_strip(directions, -0.115, 0.62, 0.036, 0.28)[..., None]
-        bar_b = overhead_strip(directions, 0.115, 0.62, 0.036, 0.28)[..., None]
-        bar_glow = (
-            overhead_strip(directions, -0.115, 0.68, 0.075, 0.65)
-            + overhead_strip(directions, 0.115, 0.68, 0.075, 0.65)
+    # Blazing twin overhead tournament LED light bars in the specular probe:
+    # creates ShootersPool's unmistakable razor-sharp reflections on phenolic balls,
+    # satin-gloss walnut rail chamfers, and brushed gold cabinet trim.
+    if is_specular:
+        housing = overhead_strip(directions, 0.0, 0.68, 0.20, 0.14)[..., None]
+        light = light * (1.0 - 0.56 * housing)
+
+        bar_a = overhead_strip(directions, -0.115, 0.62, 0.033, 0.20)[..., None]
+        bar_b = overhead_strip(directions, 0.115, 0.62, 0.033, 0.20)[..., None]
+        bar_halo = (
+            overhead_strip(directions, -0.115, 0.67, 0.068, 0.58)
+            + overhead_strip(directions, 0.115, 0.67, 0.068, 0.58)
         )[..., None]
-        light = light + (bar_a + bar_b) * np.array([5.8, 5.45, 4.85], dtype=np.float32)
-        light = light + bar_glow * np.array([0.85, 0.80, 0.72], dtype=np.float32)
+        light = light + (bar_a + bar_b) * np.array([15.5, 15.2, 14.5], dtype=np.float32)
+        light = light + bar_halo * np.array([0.92, 0.90, 0.86], dtype=np.float32)
 
-    # Architectural wall-washer bounce patches for dramatic warm/cool metallic separation.
-    main = wall_bounce(directions, [-0.18, 0.34, -0.92], 0.78, 0.30)[..., None]
-    oak_bench = wall_bounce(directions, [0.88, 0.24, -0.38], 0.42, 0.32)[..., None]
-    oak_rack = wall_bounce(directions, [0.88, 0.24, 0.38], 0.38, 0.32)[..., None]
-    cool_fill = wall_bounce(directions, [-0.52, 0.30, 0.79], 0.68, 0.40)[..., None]
-    player_rim = wall_bounce(directions, [-0.90, 0.18, -0.22], 0.58, 0.24)[..., None]
+    # Soft overcast daylight architectural window bays along -Z (airy cool white-grey fill).
+    win_c = wall_panel(directions, [0.0, 0.16, -0.98], 0.22, 0.30, 0.14)[..., None]
+    win_l = wall_panel(directions, [-0.52, 0.16, -0.83], 0.20, 0.30, 0.14)[..., None]
+    win_r = wall_panel(directions, [0.52, 0.16, -0.83], 0.20, 0.30, 0.14)[..., None]
+    daylight = (
+        np.array([2.25, 2.38, 2.58], dtype=np.float32)
+        if is_specular
+        else np.array([0.52, 0.55, 0.60], dtype=np.float32)
+    )
+    light = light + (win_c + win_l + win_r) * daylight
 
-    light = light + main * np.array([3.10, 2.86, 2.45], dtype=np.float32)
-    light = light + oak_bench * np.array([2.25, 1.48, 0.80], dtype=np.float32)
-    light = light + oak_rack * np.array([1.95, 1.28, 0.70], dtype=np.float32)
-    light = light + cool_fill * np.array([0.68, 0.84, 0.98], dtype=np.float32)
-    light = light + player_rim * np.array([1.25, 1.04, 0.82], dtype=np.float32)
+    # Clean architectural vertical wall-washer pools around the gallery perimeter
+    # so metallic Q8 legs show realistic bright-dark-bright brushed specular bands.
+    sconce_specs = [
+        ([0.94, 0.12, -0.34], 0.085, 0.24),
+        ([0.94, 0.12, 0.34], 0.085, 0.24),
+        ([-0.94, 0.14, -0.36], 0.085, 0.24),
+        ([-0.94, 0.14, 0.36], 0.085, 0.24),
+        ([-0.38, 0.14, 0.92], 0.090, 0.24),
+        ([0.38, 0.14, 0.92], 0.090, 0.24),
+    ]
+    sconce_col = (
+        np.array([1.55, 1.48, 1.38], dtype=np.float32)
+        if is_specular
+        else np.array([0.28, 0.275, 0.27], dtype=np.float32)
+    )
+    for axis, hw, hh in sconce_specs:
+        light = light + wall_panel(directions, axis, hw, hh, 0.36)[..., None] * sconce_col
+
+    # Broad soft bounce from the light off-white/grey east & south gallery walls.
+    east_bounce = wall_panel(directions, [0.95, 0.10, 0.0], 0.68, 0.32, 0.55)[..., None]
+    south_bounce = wall_panel(directions, [0.0, 0.12, 0.96], 0.72, 0.34, 0.55)[..., None]
+    if is_specular:
+        light = light + east_bounce * np.array([0.24, 0.245, 0.255], dtype=np.float32)
+        light = light + south_bounce * np.array([0.22, 0.225, 0.235], dtype=np.float32)
+    else:
+        light = light + east_bounce * np.array([0.26, 0.265, 0.275], dtype=np.float32)
+        light = light + south_bounce * np.array([0.24, 0.245, 0.255], dtype=np.float32)
+
     return light
 
 
@@ -165,11 +229,9 @@ def hemisphere_samples(count, perceptual_roughness):
 
 def filtered(size, roughness):
     normals = face_directions(size)
-    # Keep diffuse irradiance free of double-counted direct luminaire bar energy
-    # (RectLights already supply direct diffuse lighting on the table).
-    include_bars = roughness is not None
+    is_specular = roughness is not None
     if roughness == 0:
-        return room(normals, include_fixture_bars=True)
+        return room(normals, is_specular=True)
     samples, weights = hemisphere_samples(1024 if roughness is None else 256, roughness)
     flat = normals.reshape(-1, 3)
     radiance = np.empty_like(flat)
@@ -183,7 +245,7 @@ def filtered(size, roughness):
         ty = np.stack((b, sign + n[:, 1] ** 2 * a, -n[:, 1]), axis=-1)
         frame = np.stack((tx, ty, n), axis=-2)
         incoming = samples @ frame
-        radiance[start:start + len(n)] = (room(incoming, include_fixture_bars=include_bars) * weights[:, None]).sum(axis=1)
+        radiance[start:start + len(n)] = (room(incoming, is_specular=is_specular) * weights[:, None]).sum(axis=1)
     return radiance.reshape(normals.shape)
 
 
@@ -217,4 +279,4 @@ if __name__ == '__main__':
     levels = [filtered(SPECULAR_SIZE >> mip, mip / last) for mip in range(last + 1)]
     write_cubemap(OUTPUT / 'training-room-specular.ktx2', levels)
     write_cubemap(OUTPUT / 'training-room-diffuse.ktx2', [filtered(DIFFUSE_SIZE, None)])
-    print('baked 512px specular and 32px diffuse studio cubemaps')
+    print('baked modern white-grey & grey architectural gallery cubemaps')
