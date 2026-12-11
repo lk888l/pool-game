@@ -3,7 +3,7 @@
 Run with Python 3.10+, numpy, scipy, and zstandard:
     python art/materials/bake.py [subset...]
 
-Outputs full-mip-pyramid Zstandard-compressed KTX2 RGBA8 textures into
+Outputs full-mip-pyramid Zstandard-compressed KTX2 RGBA8 (ball normals: RGBA16F) into
 `assets/materials/`. Naming convention (enforced by Rust unit tests):
 - Color maps (sRGB): filenames MUST NOT contain "orm", "normal", or "depth".
 - Normal maps (linear tangent-space OpenGL +Y): filenames contain "normal".
@@ -19,7 +19,7 @@ import sys
 import time
 
 import numpy as np
-from scipy.ndimage import gaussian_filter
+from scipy.ndimage import gaussian_filter, zoom
 from scipy.spatial import cKDTree
 import zstandard
 
@@ -79,31 +79,51 @@ def orm_map(ao: np.ndarray, roughness: np.ndarray, metallic=0.0) -> np.ndarray:
 
 
 def bake(name: str, rgb: np.ndarray, kind: str) -> None:
-    """Write KTX2 RGBA8 with independently Zstandard-compressed levels and full mip pyramid."""
-    rgb = np.clip(np.asarray(rgb, dtype=np.float32) / 255.0, 0.0, 1.0)
+    """Write a full KTX2 mip chain; legacy inputs are 0..255, normal16 is 0..1.
+
+    normal16 stores linear, unsigned-encoded tangent normals in RGBA16F.
+    ball-orm alone averages G in perceptual-roughness^4 space: an RMS GGX
+    width proxy that retains subpixel scuffs, not an exact GGX mixture fit.
+    The existing color/normal/data paths retain their original filtering.
+    """
+    normal16 = kind == "normal16"
+    rgb = np.clip(np.asarray(rgb, dtype=np.float32) / (1.0 if normal16 else 255.0), 0.0, 1.0)
+    if normal16:
+        n = 2.0 * rgb - 1.0
+        rgb = 0.5 + 0.5 * n / np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-8)
     h, w, _ = rgb.shape
     srgb = kind == "color"
     dfd = struct.pack(
         "<IIHH4B4B8B",
         92, 0, 2, 88, 1, 1, 2 if srgb else 1, 0,
-        0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 8 if normal16 else 4, 0, 0, 0, 0, 0, 0, 0,
     )
     for i, channel in enumerate((0, 1, 2, 15)):
-        dfd += struct.pack("<HBBIII", i * 8, 7, channel | (16 if srgb and i == 3 else 0), 0, 0, 255)
+        if normal16:
+            dfd += struct.pack("<HBBIff", i * 16, 15, 0xC0 | channel, 0, -1.0, 1.0)
+        else:
+            dfd += struct.pack("<HBBIII", i * 8, 7, channel | (16 if srgb and i == 3 else 0), 0, 0, 255)
 
     levels = []
     compressor = zstandard.ZstdCompressor(level=9)
     while True:
         lh, lw = rgb.shape[:2]
-        rgba = np.empty((lh, lw, 4), dtype=np.uint8)
-        rgba[:, :, :3] = np.rint(rgb * 255.0).astype(np.uint8)
-        rgba[:, :, 3] = 255
+        if normal16:
+            rgba = np.ones((lh, lw, 4), dtype="<f2")
+            rgba[:, :, :3] = rgb
+        else:
+            rgba = np.empty((lh, lw, 4), dtype=np.uint8)
+            rgba[:, :, :3] = np.rint(rgb * 255.0).astype(np.uint8)
+            rgba[:, :, 3] = 255
         raw = rgba.tobytes()
         levels.append((compressor.compress(raw), len(raw)))
         if lh == 1 and lw == 1:
             break
         if srgb:
             linear = np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+        elif kind == "ball-orm":
+            linear = rgb.copy()
+            linear[:, :, 1] **= 4
         else:
             linear = rgb
         reduced = linear.reshape(
@@ -115,16 +135,20 @@ def bake(name: str, rgb: np.ndarray, kind: str) -> None:
                 12.92 * reduced,
                 1.055 * np.power(np.maximum(reduced, 0.0), 1.0 / 2.4) - 0.055,
             )
-        elif kind == "normal":
+        elif kind in ("normal", "normal16"):
             n = 2.0 * reduced - 1.0
             rgb = 0.5 + 0.5 * n / np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-3)
+        elif kind == "ball-orm":
+            rgb = reduced
+            rgb[:, :, 1] = np.maximum(rgb[:, :, 1], 0.0) ** 0.25
         else:
             rgb = reduced
 
     index_end = 80 + len(levels) * 24
     header = b"\xabKTX 20\xbb\r\n\x1a\n" + struct.pack(
         "<13I2Q",
-        43 if srgb else 37, 1, w, h, 0, 0, 1, len(levels), 2,
+        97 if normal16 else (43 if srgb else 37), 2 if normal16 else 1,
+        w, h, 0, 0, 1, len(levels), 2,
         index_end, len(dfd), 0, 0, 0, 0,
     )
     offset = index_end + len(dfd)
@@ -146,70 +170,34 @@ def bake(name: str, rgb: np.ndarray, kind: str) -> None:
 
 
 def cloth() -> None:
-    """1024x1024 Liber Win 8848 (利百文8848) 100% Merino directional napped Chinese 8-ball wool baize.
-
-    Unlike worsted American diagonal-twill cloth, Liber Win 8848 / 900 Chinese pool cloth
-    is a fulled, raised, sheared, and pressed 100% Australian Merino wool napped cloth
-    (缩绒起毛压延顺毛纯羊毛呢):
-    - Dense, velvety, finely sheared directional wool fibers lying smoothly along +U (+X)
-    - Barely perceptible underlying high-density wool weave buried beneath the sheared fleece
-    - Pure luminous championship green (赛事标准翠绿, calibrated to Joy Q8 + Liber Win 8848)
-    - Deep matte wool micro-roughness (0.89..0.97) with zero waxy or canvas-rib glare
-    """
+    """A 96 mm swatch of fulled and cropped, directional wool (Liber Win 8848)."""
     rng = make_rng(108848)
-    shape = (1024, 1024)
-    y, x = np.indices(shape, dtype=np.float32)
-    u = x * (2.0 * math.pi / shape[1])
-    v = y * (2.0 * math.pi / shape[0])
-
-    # Multi-scale directional combed Merino wool nap lying smoothly along table length (+U).
-    nap_micro = noise(shape, (0.55, 5.2), rng)
-    nap_fine = noise(shape, (1.15, 14.5), rng)
-    nap_med = noise(shape, (2.4, 34.0), rng)
-    # Ultra-fine isotropic sheared Merino wool tips / plush velvety fleece grain.
-    wool_fuzz = noise(shape, (0.48, 0.92), rng)
-    fleece_tuft = noise(shape, (1.45, 2.8), rng)
-
-    # Whisper-subtle high-density base weave almost completely veiled by the fulled wool nap.
-    wu = 0.015 * noise(shape, 28, rng)
-    wv = 0.015 * noise(shape, 28, rng)
-    base_weave = 0.5 * (np.cos(216.0 * (u + wu)) + np.cos(216.0 * (v + wv)))
-
-    # Soft, velvety tactile wool fleece height (no harsh diagonal corduroy ridges!).
-    fleece_h = norm_field(
-        0.38 * nap_micro
-        + 0.24 * nap_fine
-        + 0.24 * wool_fuzz
-        + 0.14 * fleece_tuft
-        + 0.09 * nap_med
-        + 0.07 * base_weave
-    )
-    height = 0.52 * fleece_h
-    micro_pore = np.clip(-fleece_h, 0.0, 2.2) / 2.2
-
-    # Authentic Liber Win 8848 (利百文8848) luminous Chinese 8-ball championship green:
-    # Balanced emerald-grass hue (R:G:B ~ 0.22:1.00:0.39) — pure, bright, eye-friendly green
-    # without the dark blue-teal cast of worsted blue-spruce cloth.
-    base = np.array([35.0, 120.0, 54.0], dtype=np.float32)
-    nap_sheen = 0.44 * nap_micro + 0.30 * nap_fine + 0.26 * wool_fuzz
-    color = (
-        base
-        + nap_sheen[:, :, None] * np.array([2.0, 4.6, 2.1], dtype=np.float32)
-        + nap_med[:, :, None] * np.array([0.7, 1.8, 0.8], dtype=np.float32)
-        - micro_pore[:, :, None] * np.array([1.8, 5.2, 2.4], dtype=np.float32)
-    )
-
-    # Soft wool inter-fiber micro-occlusion and ultra-matte Merino wool roughness (0.90..0.97).
-    ao = np.clip(252.0 - 18.0 * micro_pore + 3.0 * nap_micro, 228.0, 255.0)
-    roughness = np.clip(
-        238.0 + 9.0 * micro_pore - 4.0 * nap_med - 3.0 * nap_fine,
-        228.0,
-        249.0,
-    )
-
+    shape = (2048, 2048)
+    # Approximately 47 microns per texel. The visible features are little
+    # bundles and cut fibre ends; the backing yarn is buried under the nap.
+    fibres = noise(shape, (0.85, 8.0), rng)
+    bundles = noise(shape, (2.4, 21.0), rng)
+    ends = noise(shape, (0.65, 1.45), rng)
+    # Deflect neighbouring bundles together without introducing a weave grid.
+    # Periodic interpolation keeps the swatch seamless through the mip chain.
+    row, column = np.ogrid[:shape[0], :shape[1]]
+    drift = 3.2 * noise((128, 128), (2.0, 3.5), rng)
+    drift = zoom(drift, 16, order=1, mode="grid-wrap", grid_mode=True)
+    coord = row + drift
+    i = np.floor(coord).astype(np.int32)
+    frac = (coord - i).astype(np.float32)
+    pile = fibres * 0.56 + bundles * 0.44
+    pile = pile[i % shape[0], column] * (1-frac) + pile[(i+1) % shape[0], column] * frac
+    pile = norm_field(pile)
+    hollows = np.clip((-pile - 0.25) * 0.42, 0, 1)
+    tips = np.clip((ends + 0.3 * pile - 0.72) * 0.55, 0, 1)
+    tone = pile * 0.47 + ends * 0.25 + tips * 0.9 - hollows * 0.42
+    color = (np.array([20, 112, 42], dtype=np.float32)
+             + tone[:, :, None] * np.array([4.8, 8.2, 4.7], dtype=np.float32))
+    relief = 0.48 * pile + 0.24 * ends + 0.35 * tips
     bake("baize-color", color, "color")
-    bake("baize-normal", normals(height, 0.19), "normal")
-    bake("baize-orm", orm_map(ao, roughness, 0.0), "data")
+    bake("baize-normal", normals(relief, 0.17), "normal")
+    bake("baize-orm", orm_map(252 - 13*hollows, 226 + 12*hollows - 9*tips), "data")
 
 
 def timber() -> None:
@@ -257,27 +245,28 @@ def timber() -> None:
         - 0.85 * pores
     )
 
-    # Rich deep oxblood-mahogany / dark rosewood rail finish (matches Q8 official photos).
-    base = np.array([62.0, 21.0, 19.0], dtype=np.float32)
+    # Rich deep burgundy-mahogany / rosewood rail finish (matches Joy Q8 official photos)
+    # with clear visible grain modulation under TonyMcMapface tonemapping.
+    base = np.array([82.0, 34.0, 35.0], dtype=np.float32)
     color = (
         base
-        - ring_pattern[:, :, None] * np.array([18.0, 7.5, 6.8], dtype=np.float32)
-        + long_grain[:, :, None] * np.array([3.2, 1.3, 1.1], dtype=np.float32)
-        + fine_fibers[:, :, None] * np.array([1.7, 0.72, 0.62], dtype=np.float32)
-        + chatoyancy[:, :, None] * np.array([2.5, 1.0, 0.85], dtype=np.float32)
-        + heartwood[:, :, None] * np.array([3.6, 1.4, 1.1], dtype=np.float32)
-        - pores[:, :, None] * np.array([8.5, 3.5, 3.1], dtype=np.float32)
+        - ring_pattern[:, :, None] * np.array([18.5, 8.0, 7.8], dtype=np.float32)
+        + long_grain[:, :, None] * np.array([4.8, 2.0, 1.8], dtype=np.float32)
+        + fine_fibers[:, :, None] * np.array([2.5, 1.05, 0.92], dtype=np.float32)
+        + chatoyancy[:, :, None] * np.array([3.8, 1.5, 1.3], dtype=np.float32)
+        + heartwood[:, :, None] * np.array([5.5, 2.2, 1.8], dtype=np.float32)
+        - pores[:, :, None] * np.array([12.0, 5.0, 4.5], dtype=np.float32)
     )
 
     ao = np.clip(253.0 - 20.0 * pores - 8.0 * ring_pattern + 2.0 * fine_fibers, 226.0, 255.0)
     # Satin-rubbed hardwood lacquer roughness (0.46..0.56) — deep tone, zero harsh glare.
     roughness = np.clip(
-        126.0 + 15.0 * pores + 6.0 * ring_pattern - 4.0 * fine_fibers + 2.0 * long_grain,
-        116.0, 144.0,
+        98.0 + 14.0 * pores + 6.0 * ring_pattern - 4.0 * fine_fibers + 2.0 * long_grain,
+        88.0, 118.0,
     )
 
     bake("timber-color", color, "color")
-    bake("timber-normal", normals(height, 0.08), "normal")
+    bake("timber-normal", normals(height, 0.055), "normal")
     bake("timber-orm", orm_map(ao, roughness, 0.0), "data")
     bake("timber-depth", depth_map(height, 1.5, 98.5), "data")
 
@@ -414,11 +403,11 @@ def leather() -> None:
     )
 
     # Authentic JOY Q8 warm light-tan / champagne-sand molded cowhide pocket leather.
-    base = np.array([196.0, 170.0, 134.0], dtype=np.float32)
+    base = np.array([210.0, 189.0, 163.0], dtype=np.float32)
     color = (
         base
         + crown_dome[:, :, None] * np.array([7.0, 6.0, 4.6], dtype=np.float32)
-        + burnish[:, :, None] * np.array([4.2, 3.5, 2.6], dtype=np.float32)
+        + burnish[:, :, None] * np.array([2.2, 1.9, 1.5], dtype=np.float32)
         + cell_var[:, :, None] * np.array([2.0, 1.7, 1.3], dtype=np.float32)
         + hide_fold[:, :, None] * np.array([1.8, 1.5, 1.1], dtype=np.float32)
         + micro_grain[:, :, None] * np.array([1.2, 1.0, 0.8], dtype=np.float32)
@@ -439,7 +428,7 @@ def leather() -> None:
     )
 
     bake("pocket-hide-color", color, "color")
-    bake("pocket-hide-normal", normals(relief, 0.28), "normal")
+    bake("pocket-hide-normal", normals(relief, 0.23), "normal")
     bake("pocket-hide-orm", orm_map(ao, roughness, 0.0), "data")
     bake("pocket-hide-depth", depth_map(relief, 1.5, 98.0), "data")
 
@@ -457,36 +446,157 @@ def _smin(a: np.ndarray, b: np.ndarray, k: float) -> np.ndarray:
 
 
 def _sd_serif_one(dx: np.ndarray, dy: np.ndarray) -> np.ndarray:
-    """Analytic signed distance field for a classic tournament billiard serif '1'."""
-    cx = 0.018
-    top_y = 0.214
-    bot_y = -0.204
+    """Analytic SDF for the crisp Aramith Tournament TV Pro-Cup (Duramith) '1'."""
+    cx = 0.014
+    top_y = 0.194
+    bot_y = -0.184
 
-    stem = _sd_box(dx, dy, cx, 0.005, 0.040, 0.205) - 0.004
-    foot = _sd_box(dx, dy, 0.015, bot_y + 0.022, 0.114, 0.020) - 0.004
-    body = _smin(stem, foot, 0.048)
+    stem = _sd_box(dx, dy, cx, 0.005, 0.043, 0.186) - 0.004
+    foot = _sd_box(dx, dy, 0.012, bot_y + 0.022, 0.104, 0.021) - 0.004
+    body = _smin(stem, foot, 0.042)
     body = np.maximum(body, bot_y - dy)
 
-    x0 = -0.106
-    x1 = cx + 0.010
+    x0 = -0.102
+    x1 = cx + 0.012
     t = np.clip((dx - x0) / (x1 - x0), 0.0, 1.0)
-    upper_y = 0.140 + (top_y - 0.140) * (0.45 * t + 0.55 * t * t)
-    lower_y = 0.104 + (0.168 - 0.104) * (0.35 * t + 0.65 * t * t)
+    upper_y = 0.124 + (top_y - 0.124) * (0.42 * t + 0.58 * t * t)
+    lower_y = 0.086 + (0.148 - 0.086) * (0.35 * t + 0.65 * t * t)
 
     mid_y = 0.5 * (upper_y + lower_y)
     half_h = 0.5 * (upper_y - lower_y)
     flag_y = np.abs(dy - mid_y) - half_h
-    beak_left = (x0 - dx) - 0.26 * (dy - 0.122)
-    beak_right = dx - (cx + 0.036)
+    beak_left = (x0 - dx) - 0.28 * (dy - 0.106)
+    beak_right = dx - (cx + 0.038)
     flag = np.maximum.reduce((flag_y, beak_left, beak_right, dy - top_y))
 
     glyph = np.minimum(body, flag)
     return np.maximum(glyph, dy - top_y)
 
 
+def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
+    t = np.clip((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _ball_microfinish(h: int = 1024, w: int = 2048, seed: int = 5017) -> tuple[np.ndarray, np.ndarray]:
+    """Original lightly used phenolic finish, sampled on the ball's lat/long UVs.
+
+    Returns 0..1 encoded +Y tangent normals and absolute perceptual roughness.
+    Strokes live on the sphere, not a repeating UV tile. All dimensions below
+    are angular/art-directed, not measured or extracted from a reference game.
+    """
+    rng = make_rng(seed)
+    lon = (np.arange(w, dtype=np.float32)[None, :] + 0.5) * (2.0 * math.pi / w)
+    lat = (0.5 - (np.arange(h, dtype=np.float32)[:, None] + 0.5) / h) * math.pi
+    sl, cl, sp, cp = np.sin(lon), np.cos(lon), np.sin(lat), np.cos(lat)
+    xyz = np.stack((cp * cl, np.broadcast_to(sp, (h, w)), cp * sl), axis=-1)
+    du, dv = 2.0 * math.pi / w, math.pi / h
+    polar = _smoothstep(0.045, 0.14, cp)
+
+    clean = 0.065 + 0.006 * np.tanh(
+        np.sin(12.0 * xyz[..., 0] + 5.0 * xyz[..., 1] - 9.0 * xyz[..., 2])
+        + 0.5 * np.cos(8.0 * xyz[..., 0] - 11.0 * xyz[..., 1] + 14.0 * xyz[..., 2])
+    )
+    rough4 = clean ** 4
+    slope_u = np.zeros((h, w), dtype=np.float32)
+    slope_v = np.zeros_like(slope_u)
+
+    # Isotropic, band-limited micro-polish: no low-frequency dents or UV-axis
+    # brushing. Different 3D wave directions/frequencies do not repeat at U=1.
+    for _ in range(24):
+        direction = rng.standard_normal(3).astype(np.float32)
+        direction /= np.linalg.norm(direction)
+        frequency = rng.uniform(150.0, 420.0)
+        phase = rng.uniform(0.0, 2.0 * math.pi)
+        along_u = -direction[0] * sl + direction[2] * cl
+        along_v = -sp * (direction[0] * cl + direction[2] * sl) + direction[1] * cp
+        footprint = ((along_u * du * cp) ** 2 + (along_v * dv) ** 2) / 12.0
+        wave = (0.00125 * math.sqrt(2.0 / 24.0)
+                * np.cos(frequency * (xyz @ direction) + phase)
+                * np.exp(-0.5 * frequency ** 2 * footprint))
+        slope_u += wave * along_u
+        slope_v += wave * along_v
+
+    # Short, independent curved contacts. Uniform sphere centers and random
+    # tangent headings avoid a lat/long grid or a common polishing direction.
+    for _ in range(850):
+        center_lat = math.asin(rng.uniform(-1.0, 1.0))
+        center_lon = rng.uniform(0.0, 2.0 * math.pi)
+        heading = rng.uniform(0.0, 2.0 * math.pi)
+        half_length = rng.uniform(0.012, 0.040)
+        curvature = rng.uniform(-5.0, 5.0)
+        width = rng.uniform(0.0012, 0.0023)
+        rough_peak = rng.uniform(0.11, 0.155)
+        slope_peak = rng.uniform(0.0018, 0.0048)
+        east = np.array((-math.sin(center_lon), 0.0, math.cos(center_lon)), dtype=np.float32)
+        north = np.array((-math.sin(center_lat) * math.cos(center_lon), math.cos(center_lat),
+                          -math.sin(center_lat) * math.sin(center_lon)), dtype=np.float32)
+        tangent = math.cos(heading) * east + math.sin(heading) * north
+        across = -math.sin(heading) * east + math.cos(heading) * north
+
+        # Bound each stroke by a spherical cap; wrapped column indices let an
+        # arc cross the meridian without duplication or a truncated endpoint.
+        radius = half_length + abs(curvature) * half_length ** 2 + 5.0 * width + 3.0 * max(du, dv)
+        y0 = max(0, math.floor((0.5 - (center_lat + radius) / math.pi) * h - 0.5))
+        y1 = min(h, math.ceil((0.5 - (center_lat - radius) / math.pi) * h - 0.5) + 1)
+        rows = np.arange(y0, y1)
+        if abs(center_lat) + radius >= math.pi * 0.5:
+            columns = np.arange(w)
+        else:
+            reach = math.asin(min(1.0, math.sin(radius) / math.cos(center_lat)))
+            x0 = math.floor((center_lon - reach) / du - 0.5)
+            x1 = math.ceil((center_lon + reach) / du - 0.5) + 1
+            columns = np.arange(x0, x1) % w
+        ix = np.ix_(rows, columns)
+        points = xyz[ix]
+        x, y = points @ tangent, points @ across
+        bend = 2.0 * curvature * x
+        stretch = np.sqrt(1.0 + bend * bend)
+        distance = (y - curvature * x * x) / stretch
+        ddx = -bend / stretch - distance * (4.0 * curvature ** 2 * x) / (stretch * stretch)
+        ddy = 1.0 / stretch
+        local_sl, local_cl = sl[:, columns], cl[:, columns]
+        local_sp, local_cp = sp[rows], cp[rows]
+        tu = -tangent[0] * local_sl + tangent[2] * local_cl
+        tv = -local_sp * (tangent[0] * local_cl + tangent[2] * local_sl) + tangent[1] * local_cp
+        bu = -across[0] * local_sl + across[2] * local_cl
+        bv = -local_sp * (across[0] * local_cl + across[2] * local_sl) + across[1] * local_cp
+        grad_u, grad_v = ddx * tu + ddy * bu, ddx * tv + ddy * bv
+
+        # Approximate a pixel box by its Gaussian variance. Widening the
+        # profile AND reducing its amplitude preserves subpixel coverage.
+        footprint = ((grad_u * du * local_cp) ** 2 + (grad_v * dv) ** 2) / 12.0
+        sigma2 = width * width + footprint
+        profile = width / np.sqrt(sigma2) * np.exp(-0.5 * distance * distance / sigma2)
+        end_t = np.clip((np.abs(x) / half_length - 0.65) / 0.35, 0.0, 1.0)
+        end = 1.0 - end_t * end_t * (3.0 - 2.0 * end_t)
+        density = profile * end
+        rough4[ix] += density * (rough_peak ** 4 - clean[ix] ** 4)
+
+        # A very shallow groove, never pigment relief. Include the taper's
+        # derivative so its ends don't become discontinuous normal stamps.
+        depth = slope_peak * width * math.exp(0.5)
+        cross_slope = depth * density * distance / sigma2
+        end_derivative = -6.0 * end_t * (1.0 - end_t) * np.sign(x) / (0.35 * half_length)
+        end_slope = -depth * profile * end_derivative
+        slope_u[ix] += cross_slope * grad_u + end_slope * tu
+        slope_v[ix] += cross_slope * grad_v + end_slope * tv
+
+    # The UV tangent frame is singular at each pole; fade only these tiny
+    # caps to an exactly flat, clean finish, rather than stretching scratches.
+    roughness = (0.065 ** 4 + polar * (rough4 - 0.065 ** 4)) ** 0.25
+    roughness = np.clip(roughness, 0.055, 0.16)
+    slope_u *= polar
+    slope_v *= polar
+    # Preserve coherent lamp reflections: reduce both polish and groove slopes.
+    limit = 0.85 * np.minimum(1.0, 0.0055 / np.maximum(np.hypot(slope_u, slope_v), 1e-8))
+    n = np.stack((-slope_u * limit, -slope_v * limit, np.ones((h, w), dtype=np.float32)), axis=-1)
+    n /= np.linalg.norm(n, axis=-1, keepdims=True)
+    return 0.5 + 0.5 * n, roughness
+
+
 def balls() -> None:
-    """1024x2048 equirectangular phenolic resin billiard balls (4x4 supersampled edges)."""
-    rng = make_rng(5005)
+    """2048x1024 original pigment layout and lightly used polished phenolic finish."""
     h, w = 1024, 2048
     y_idx, x_idx = np.indices((h, w), dtype=np.float32)
 
@@ -495,26 +605,28 @@ def balls() -> None:
     cos_lat = np.cos(lat)
     xyz = np.stack((cos_lat * np.cos(lon), np.sin(lat), cos_lat * np.sin(lon)), axis=-1)
 
-    # Subtle full-res cast phenolic resin depth (smooth, spotless).
-    resin_cue = 0.65 * noise((h, w), 42, rng) + 0.35 * noise((h, w), 14, rng)
-    resin_one = 0.65 * noise((h, w), 42, rng) + 0.35 * noise((h, w), 14, rng)
+    # Sub-LSB resin tint stays uniform after RGBA8 quantization. The spherical
+    # field is continuous at the meridian/poles; no scuffs are drawn in albedo.
+    resin_cue = 0.5 * np.sin(5.0 * xyz[..., 0] + 3.0 * xyz[..., 2] + 2.0 * xyz[..., 1])
+    resin_one = 0.5 * np.sin(3.0 * xyz[..., 2] - 4.0 * xyz[..., 1] + 0.3)
 
     sub_offsets = (np.arange(4, dtype=np.float32) + 0.5) / 4.0 - 0.5
     ss_oy, ss_ox = np.meshgrid(sub_offsets, sub_offsets, indexing="ij")
     ss_oy = ss_oy.ravel()
     ss_ox = ss_ox.ravel()
 
-    # --- 1. Cue Ball: warm cast Aramith ivory + 6 pro-cup crimson dots ---
-    cue_ivory = np.array([247.0, 240.0, 222.0], dtype=np.float32)
-    cue_dot = np.array([174.0, 26.0, 24.0], dtype=np.float32)
-    cue = cue_ivory + resin_cue[:, :, None] * np.array([1.0, 0.9, 0.7], dtype=np.float32)
+    # --- 1. Six-red-dot cue ball: near-neutral ivory ---
+    cue_ivory = np.array([248.0, 246.0, 237.0], dtype=np.float32)
+    cue_dot = np.array([204.0, 16.0, 20.0], dtype=np.float32)
+    cue = cue_ivory + resin_cue[:, :, None] * np.array([0.30, 0.28, 0.24], dtype=np.float32)
 
-    dot_radius = 0.124
+    dot_radius = 0.136
+    dot_feather = 0.0045
     max_abs = np.max(np.abs(xyz), axis=-1)
     dot_theta = np.arccos(np.clip(max_abs, -1.0, 1.0))
 
-    cue[dot_theta < dot_radius - 0.012] = cue_dot
-    edge_mask = (dot_theta >= dot_radius - 0.012) & (dot_theta <= dot_radius + 0.012)
+    cue[dot_theta < dot_radius - 0.015] = cue_dot
+    edge_mask = (dot_theta >= dot_radius - 0.015) & (dot_theta <= dot_radius + 0.015)
     ey, ex = np.nonzero(edge_mask)
     if len(ey) > 0:
         cov = np.zeros(len(ey), dtype=np.float32)
@@ -523,27 +635,31 @@ def balls() -> None:
             slat = (0.5 - (ey + 0.5 + oy) / h) * math.pi
             scl = np.cos(slat)
             smax = np.maximum.reduce((np.abs(scl * np.cos(slon)), np.abs(np.sin(slat)), np.abs(scl * np.sin(slon))))
-            cov += (smax > math.cos(dot_radius)).astype(np.float32)
+            stheta = np.arccos(np.clip(smax, -1.0, 1.0))
+            # Soft sub-surface phenolic pigment inlay boundary under vitrified skin.
+            cov += 1.0 - _smoothstep(dot_radius - dot_feather, dot_radius + dot_feather, stheta)
         cov /= 16.0
         cue[ey, ex] = cue[ey, ex] * (1.0 - cov[:, None]) + cue_dot * cov[:, None]
 
     bake("cue-ball", cue, "color")
 
-    # --- 2. One Ball: rich tournament golden-amber phenolic resin + ivory rondels + serif '1' ---
-    gold_base = np.array([234.0, 150.0, 12.0], dtype=np.float32)
-    ivory_rondel = np.array([248.0, 241.0, 222.0], dtype=np.float32)
-    ink_dark = np.array([24.0, 20.0, 16.0], dtype=np.float32)
-    ring_dark = np.array([38.0, 31.0, 24.0], dtype=np.float32)
+    # --- 2. Original double-ring medallion and serif numeral layout, unchanged ---
+    gold_base = np.array([255.0, 195.0, 4.0], dtype=np.float32)
+    ivory_rondel = np.array([248.0, 246.0, 237.0], dtype=np.float32)
+    ink_dark = np.array([12.0, 11.0, 11.0], dtype=np.float32)
+    ring_dark = np.array([14.0, 13.0, 13.0], dtype=np.float32)
 
-    ball = gold_base + resin_one[:, :, None] * np.array([1.2, 0.9, 0.4], dtype=np.float32)
+    ball = gold_base + resin_one[:, :, None] * np.array([0.30, 0.28, 0.16], dtype=np.float32)
 
-    rondel_inner = 0.421
-    ring_outer = 0.434
+    inner_ivory_r = 0.336
+    black_ring_outer = 0.384
+    outer_ivory_r = 0.432
+    inlay_soft = 0.0028
 
     for axis in (1.0, -1.0):
         facing = xyz[:, :, 0] * axis
         theta = np.arccos(np.clip(facing, -1.0, 1.0))
-        active = theta <= ring_outer + 0.015
+        active = theta <= outer_ivory_r + 0.018
         ay, ax = np.nonzero(active)
         if len(ay) == 0:
             continue
@@ -560,22 +676,34 @@ def balls() -> None:
 
             sfacing = sx * axis
             stheta = np.arccos(np.clip(sfacing, -1.0, 1.0))
-            in_ring = (stheta >= rondel_inner) & (stheta <= ring_outer)
-            in_disk = stheta < rondel_inner
 
-            sdx = sz * axis
-            sdy = sy
-            in_num = in_disk & (_sd_serif_one(sdx, sdy) <= 0.0)
+            # Smooth embedded-resin transitions across outer ivory halo, black ring,
+            # inner ivory medallion, and crisp '1' numeral.
+            medallion_cov = 1.0 - _smoothstep(outer_ivory_r - inlay_soft, outer_ivory_r + inlay_soft, stheta)
+            ring_outer_cov = 1.0 - _smoothstep(black_ring_outer - inlay_soft, black_ring_outer + inlay_soft, stheta)
+            ring_inner_cov = _smoothstep(inner_ivory_r - inlay_soft, inner_ivory_r + inlay_soft, stheta)
+            ring_cov = ring_outer_cov * ring_inner_cov
 
-            sample = base_px.copy()
-            sample[in_disk] = ivory_rondel
-            sample[in_ring] = ring_dark
-            sample[in_num] = ink_dark
+            # Bevy Sphere::uv maps sin(lat) -> world Z and cos(lat)*sin(lon) -> world Y (up).
+            sdx = -sy * axis
+            sdy = sz
+            num_sd = _sd_serif_one(sdx, sdy)
+            num_cov = (1.0 - _smoothstep(-0.0022, 0.0022, num_sd)) * (1.0 - ring_inner_cov)
+
+            sample = base_px * (1.0 - medallion_cov[:, None]) + ivory_rondel * medallion_cov[:, None]
+            sample = sample * (1.0 - ring_cov[:, None]) + ring_dark * ring_cov[:, None]
+            sample = sample * (1.0 - num_cov[:, None]) + ink_dark * num_cov[:, None]
             accum += sample
 
         ball[ay, ax] = accum / 16.0
 
     bake("one-ball", ball, "color")
+
+    # Pigments never enter this shared finish. G is absolute roughness and
+    # expects StandardMaterial.perceptual_roughness = 1.0, not a multiplier.
+    ball_normal, ball_rough = _ball_microfinish(h, w)
+    bake("ball-normal", ball_normal, "normal16")
+    bake("ball-orm", orm_map(np.full((h, w), 255.0, dtype=np.float32), ball_rough * 255.0), "ball-orm")
 
 
 def carpet() -> None:

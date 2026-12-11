@@ -34,7 +34,7 @@ impl SurfaceMesh {
         let axis = (end - start).normalize();
         let u = axis.any_orthonormal_vector() * radius;
         let v = axis.cross(u);
-        const SIDES: usize = 8;
+        const SIDES: usize = 6;
         for i in 0..SIDES {
             let radial = |j: usize| {
                 let t = std::f32::consts::TAU * (j % SIDES) as f32 / SIDES as f32;
@@ -114,14 +114,18 @@ impl SurfaceMesh {
     /// Join successive profiles without closing the ends. The accumulated U
     /// coordinate and the profile distance V are valid on vertical walls too.
     pub fn band(&mut self, a: &[Vec3], b: &[Vec3], facing: impl Fn(Vec3, Vec3) -> Vec3) {
+        self.band_at(a, b, 0.0, facing);
+    }
+
+    pub fn band_at(&mut self, a: &[Vec3], b: &[Vec3], v: f32, facing: impl Fn(Vec3, Vec3) -> Vec3) {
         let mut u = 0.0;
         for (a, b) in a.windows(2).zip(b.windows(2)) {
             let length = a[0].distance(a[1]);
             let uv = [
-                Vec2::new(u, 0.0),
-                Vec2::new(u + length, 0.0),
-                Vec2::new(u + length, b[1].distance(a[1])),
-                Vec2::new(u, b[0].distance(a[0])),
+                Vec2::new(u, v),
+                Vec2::new(u + length, v),
+                Vec2::new(u + length, v + b[1].distance(a[1])),
+                Vec2::new(u, v + b[0].distance(a[0])),
             ];
             self.quad([a[0], a[1], b[1], b[0]], uv, facing(a[0], a[1]));
             u += length;
@@ -135,6 +139,43 @@ impl SurfaceMesh {
         for &[a, b, c] in indices.as_chunks::<3>().0 {
             let positions = [a, b, c].map(|i| ring[i]);
             self.triangle(positions, positions.map(&uv), Vec3::Y);
+        }
+    }
+
+    /// Gently crown the moulded leather between its rolled edges while staying
+    /// sleek and flush with the flat Chinese 8-ball mahogany rail top.
+    pub fn leather_cap(&mut self, ring: &[Vec3]) {
+        let coords: Vec<_> = ring.iter().flat_map(|p| [p.x as f64, p.z as f64]).collect();
+        let indices = earcutr::earcut(&coords, &[], 2).expect("valid leather cap");
+        let crown = |p: Vec3| {
+            let mut distance = f32::INFINITY;
+            for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                let edge = b.xz() - a.xz();
+                let delta = p.xz() - a.xz();
+                let t = (delta.dot(edge) / edge.length_squared().max(1e-10)).clamp(0., 1.);
+                distance = distance.min((delta - edge * t).length());
+            }
+            let t = (distance / 0.022).min(1.0);
+            p + Vec3::Y * (0.0011 * t * (2.0 - t))
+        };
+        const N: usize = 5;
+        for &[a, b, c] in indices.as_chunks::<3>().0 {
+            let point = |u: usize, v: usize| {
+                crown(
+                    ring[a]
+                        + ((ring[b] - ring[a]) * u as f32 + (ring[c] - ring[a]) * v as f32)
+                            / N as f32,
+                )
+            };
+            let mut triangle = |p: [Vec3; 3]| self.triangle(p, p.map(|v| v.xz()), Vec3::Y);
+            for u in 0..N {
+                for v in 0..N - u {
+                    triangle([point(u, v), point(u + 1, v), point(u, v + 1)]);
+                    if u + v + 1 < N {
+                        triangle([point(u + 1, v), point(u + 1, v + 1), point(u, v + 1)]);
+                    }
+                }
+            }
         }
     }
 

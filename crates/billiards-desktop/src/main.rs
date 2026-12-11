@@ -46,6 +46,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let skins = scene::TableSkins::load(&visuals_file)?;
     let art_root =
         std::fs::canonicalize(visuals_file.parent().expect("asset file has a directory"))?;
+    let mut window = Window {
+        title: "中式台球训练".into(),
+        resolution: (1280, 800).into(),
+        present_mode: bevy::window::PresentMode::AutoVsync,
+        ..default()
+    };
+    window.set_maximized(true);
     App::new()
         .insert_resource(skins)
         .add_plugins(
@@ -56,16 +63,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .set(ImagePlugin {
                     default_sampler: ImageSamplerDescriptor {
-                        anisotropy_clamp: 16,
+                        anisotropy_clamp: 8,
                         ..ImageSamplerDescriptor::linear()
                     },
                 })
                 .set(WindowPlugin {
-                    primary_window: Some(Window {
-                        title: "中式台球训练".into(),
-                        resolution: (1280, 800).into(),
-                        ..default()
-                    }),
+                    primary_window: Some(window),
                     ..default()
                 }),
         )
@@ -76,12 +79,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Update,
             (
                 controls::read_input,
-                scene::enhance_cabinet_materials,
                 scene::update_table,
                 scene::spawn_balls,
                 scene::update_balls,
                 occlusion::update_ball_shades,
                 scene::update_view,
+                studio::disable_tree_shadows,
                 studio::fixture_visibility,
                 hud::refresh,
             )

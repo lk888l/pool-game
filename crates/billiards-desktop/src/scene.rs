@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, io, path::Path};
 
-use bevy::{ecs::system::SystemParam, prelude::*};
+use bevy::{ecs::system::SystemParam, light::NotShadowCaster, prelude::*};
 use billiards_domain::{BallRole, TableSpec};
 use billiards_game::{Session, SessionPhase};
 use billiards_sim::SimState;
@@ -10,6 +10,7 @@ use crate::{
     controls::Controls,
     occlusion::{BallShade, ContactPatches, PocketMouths},
     shaders::{BaizeMaterial, ResinBallMaterial},
+    studio::NoShadowTree,
     surface::{self, Palette},
 };
 
@@ -32,6 +33,14 @@ struct TableSkin {
     reference_m: [f32; 3],
     #[serde(default)]
     feet_xz_m: Vec<[f32; 2]>,
+    #[serde(default)]
+    floor_shadow: Option<FloorShadow>,
+}
+
+#[derive(Deserialize)]
+struct FloorShadow {
+    image: String,
+    size_xz_m: [f32; 2],
 }
 
 #[derive(Resource)]
@@ -42,7 +51,7 @@ pub struct TableArt<'w> {
     skins: Res<'w, TableSkins>,
     server: Res<'w, AssetServer>,
     patches: Res<'w, ContactPatches>,
-    baize_materials: ResMut<'w, Assets<BaizeMaterial>>,
+    materials: ResMut<'w, Assets<StandardMaterial>>,
     ball_materials: ResMut<'w, Assets<ResinBallMaterial>>,
 }
 
@@ -65,6 +74,33 @@ impl TableSkins {
                     io::ErrorKind::InvalidData,
                     format!("{}: invalid model dimensions for {id}", path.display()),
                 ));
+            }
+            if let Some(shadow) = &skin.floor_shadow {
+                if shadow
+                    .size_xz_m
+                    .iter()
+                    .any(|&size| !size.is_finite() || size <= 0.0)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{}: invalid floor shadow size for {id}", path.display()),
+                    ));
+                }
+                if !path
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .join(&shadow.image)
+                    .is_file()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!(
+                            "{}: missing floor shadow for {id}: {}",
+                            path.display(),
+                            shadow.image
+                        ),
+                    ));
+                }
             }
             let cabinet = path.parent().unwrap_or(Path::new(".")).join(&skin.cabinet);
             if !cabinet.is_file() {
@@ -140,41 +176,6 @@ pub fn equipment(
     commands.insert_resource(palette);
 }
 
-/// Refines brushed metallic and satin-lacquered mahogany GLB materials from the
-/// JOY Q8 cabinet and overhead luminaire once they finish loading, preserving
-/// calm, low-glare hardwood depth and silky anisotropic champagne-gold finish.
-pub fn enhance_cabinet_materials(
-    mut events: MessageReader<AssetEvent<StandardMaterial>>,
-    server: Res<AssetServer>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-) {
-    for event in events.read() {
-        let AssetEvent::Added { id } = *event else {
-            continue;
-        };
-        let Some(path) = server.get_path(id) else {
-            continue;
-        };
-        let path_str = path.path().to_string_lossy();
-        if !path_str.contains("models/") && !path_str.contains("models\\") {
-            continue;
-        }
-        let Some(mut mat) = materials.get_mut(id) else {
-            continue;
-        };
-        if mat.metallic >= 0.72 {
-            // Silky brushed rose-champagne gold legs/trim and antique bronze ball-return hardware.
-            mat.anisotropy_strength = 0.28;
-        } else if mat.metallic < 0.25 {
-            // Deep dark mahogany satin cabinet aprons, graphite chassis, and isolation feet:
-            // low dielectric reflectance (0.15) and zero clearcoat eliminate milky window glare
-            // on window-facing panels so the rich oxblood-rosewood tone holds from every angle.
-            mat.reflectance = mat.reflectance.min(0.15);
-            mat.clearcoat = 0.0;
-        }
-    }
-}
-
 pub fn update_table(
     mut commands: Commands,
     session: Res<Session>,
@@ -190,14 +191,6 @@ pub fn update_table(
     if let Some((_, entity)) = loaded.take() {
         commands.entity(entity).despawn();
     }
-    // Keep custom baize and resin ball shader metrics synchronized with the active table.
-    for handle in [&palette.cloth, &palette.cushion] {
-        if let Some(mut mat) = art.baize_materials.get_mut(handle) {
-            mat.extension.params.table_metrics.x = table.height_m;
-            mat.extension.params.table_metrics.y = table.length_m * 0.5;
-            mat.extension.params.table_metrics.z = table.width_m * 0.5;
-        }
-    }
     for handle in std::iter::once(&palette.cue_ball)
         .chain(std::iter::once(&palette.object_ball))
         .chain(palette.extra_balls.iter())
@@ -205,6 +198,7 @@ pub fn update_table(
         if let Some(mut mat) = art.ball_materials.get_mut(handle) {
             mat.extension.params.ball_metrics.x = table.height_m;
             mat.extension.params.ball_metrics.y = table.ball_radius_m;
+            mat.extension.params.bed_half_extents = Vec2::new(table.length_m, table.width_m) * 0.5;
         }
     }
     let parent = commands
@@ -228,12 +222,30 @@ pub fn update_table(
             / Vec3::from_array(skin.reference_m);
         commands.spawn((
             ChildOf(parent),
+            NoShadowTree,
             WorldAssetRoot(
                 art.server
                     .load(GltfAssetLabel::Scene(0).from_asset(skin.cabinet.clone())),
             ),
             Transform::from_scale(scale),
         ));
+        if let Some(shadow) = &skin.floor_shadow {
+            let [w, d] = shadow.size_xz_m;
+            let material = StandardMaterial {
+                base_color_texture: Some(art.server.load(shadow.image.clone())),
+                unlit: true,
+                alpha_mode: AlphaMode::Blend,
+                ..default()
+            };
+            commands.spawn((
+                ChildOf(parent),
+                Name::new("Baked cabinet floor visibility"),
+                Mesh3d(meshes.add(Plane3d::default().mesh().size(w * scale.x, d * scale.z))),
+                MeshMaterial3d(art.materials.add(material)),
+                Transform::from_xyz(0.0, 0.0003, 0.0),
+                NotShadowCaster,
+            ));
+        }
         for &[x, z] in &skin.feet_xz_m {
             commands.spawn((
                 ChildOf(parent),
@@ -312,7 +324,13 @@ pub fn spawn_balls(
         .id();
     let setup = session.setup();
     let center_y = setup.table.height_m + setup.table.ball_radius_m;
-    let sphere = meshes.add(Sphere::new(setup.table.ball_radius_m).mesh().uv(64, 48));
+    let sphere = meshes.add(
+        Sphere::new(setup.table.ball_radius_m)
+            .mesh()
+            .uv(96, 64)
+            .with_generated_tangents()
+            .expect("ball sphere generates tangents"),
+    );
     let mut objects =
         std::iter::once(&palette.object_ball).chain(palette.extra_balls.iter().cycle());
     for ball in &setup.practice.balls {

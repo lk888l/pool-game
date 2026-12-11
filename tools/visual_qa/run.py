@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 
 from PIL import Image
 
@@ -22,7 +23,10 @@ ROOT = Path(__file__).resolve().parents[2]
 TEMP = ROOT / "target/visual-qa"
 SIZE = (1920, 1080)
 MODES = ("views", "bench", "shots", "motion")
-VIEW_NAMES = ("aim", "overview", "pocket", "corner", "side")
+VIEW_NAMES = (
+    "aim", "overview", "pocket", "corner", "side",
+    "nap-with", "nap-against", "resin-ball", "resin-cue",
+)
 WINDOW_SETTINGS = """resolution: bevy::window::WindowResolution::new(1920, 1080).with_scale_factor_override(1.),
                 focused: false,
                 decorations: false,
@@ -55,19 +59,21 @@ def add_review_layouts(assets):
 def prepare(source, work):
     for name in ("Cargo.toml", "Cargo.lock"):
         shutil.copy2(source / name, work / name)
-    for name in ("crates", "assets"):
-        shutil.copytree(source / name, work / name, dirs_exist_ok=True)
+    shutil.copytree(source / "crates", work / "crates", copy_function=shutil.copy)
+    shutil.copytree(source / "assets", work / "assets")
     desktop = work / "crates/billiards-desktop"
     entry = (desktop / "src/main.rs").read_text(encoding="utf-8")
     entry, plugin_count = re.subn(
         r"\.run\(\);", ".add_plugins(visual_review::VisualReview)\n        .run();", entry
     )
+    entry = entry.replace("window.set_maximized(true);", "window.set_maximized(false);")
+    entry = re.sub(r"^[ \t]*present_mode:[^\n]*,\n", "", entry, flags=re.MULTILINE)
     entry, window_count = re.subn(r"resolution: [^\n]+", WINDOW_SETTINGS, entry, count=1)
     assert (plugin_count, window_count) == (1, 1), "check the desktop entry point"
     (desktop / "src/review.rs").write_text("mod visual_review;\n" + entry, encoding="utf-8")
     shutil.copy2(Path(__file__).with_name("driver.rs"), desktop / "src/visual_review.rs")
     with (desktop / "Cargo.toml").open("a", encoding="utf-8") as manifest:
-        manifest.write('\n[[bin]]\nname="billiards-review"\npath="src/review.rs"\n')
+        manifest.write('\n[[bin]]\nname="billiards-visual-review"\npath="src/review.rs"\n')
     add_review_layouts(work / "assets")
 
 
@@ -152,12 +158,18 @@ def main():
     suffix = ".exe" if os.name == "nt" else ""
     exe = work / ("review" + suffix)
     if not args.reuse_exe:
-        prepare(args.source.resolve(), work)
-        subprocess.run(
-            ["cargo", "build", "--release", "--locked", "--bin", "billiards-review",
-             "--target-dir", str(ROOT / "target")], cwd=work, check=True,
-        )
-        shutil.copy2(ROOT / "target/release" / ("billiards-review" + suffix), exe)
+        # Cargo excludes its target directory when tracking Rust source changes.
+        # Build the review sources outside that directory, then keep only the
+        # executable and runtime content in the persistent capture workspace.
+        with tempfile.TemporaryDirectory(prefix="billiards-review-") as tmp:
+            src = Path(tmp)
+            prepare(args.source.resolve(), src)
+            subprocess.run(
+                ["cargo", "build", "--release", "--locked", "--bin", "billiards-visual-review",
+                 "--target-dir", str(ROOT / "target")], cwd=src, check=True,
+            )
+            shutil.copy2(ROOT / "target/release" / ("billiards-visual-review" + suffix), exe)
+            shutil.copytree(src / "assets", work / "assets", dirs_exist_ok=True)
     for mode in args.modes:
         clear_outputs(output, mode)
         env = dict(
@@ -165,7 +177,7 @@ def main():
             BILLIARDS_QA_MODE=mode,
             BILLIARDS_QA_OUT=str(output),
             BEVY_ASSET_ROOT=str(work),
-            RUST_LOG="warn,bevy_render::renderer=info,billiards_review=info",
+            RUST_LOG="warn,bevy_render::renderer=info,billiards_visual_review=info",
         )
         if args.adapter:
             env["WGPU_ADAPTER_NAME"] = args.adapter
@@ -177,7 +189,7 @@ def main():
                 env=env, stdout=log, stderr=log, timeout=200,
             )
         text = log_path.read_text(encoding="utf-8", errors="replace")
-        if result.returncode:
+        if result.returncode or re.search(r"\bERROR\b", text):
             raise RuntimeError(text[-4500:])
         if args.adapter:
             chosen = re.search(r'AdapterInfo \{ name: "([^"]+)"', text)

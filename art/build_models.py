@@ -1,10 +1,11 @@
-"""Rebuild the editable Blender scenes and their runtime GLB exports.
+"""Refresh the editable cabinet from the runtime GLB and rebuild the luminaire.
+
+    python art/build_q8_glb.py
 
     blender --background --factory-startup --python art/build_models.py
 
 Blender 4.5 LTS. Authoring units are metres, +X follows the long cushion, and
-Blender +Z is up. glTF conversion maps up to Bevy +Y. Both cabinets and lights
-use independent named components in the .blend. Only the GLBs batch by finish.
+Blender +Z is up. glTF conversion maps up to Bevy +Y. The cabinet GLB is authored in build_q8_glb.py.
 """
 
 import math
@@ -14,12 +15,14 @@ from pathlib import Path
 
 import bpy
 import numpy as np
+from mathutils import Vector
+from mathutils.bvhtree import BVHTree
 
 
 ART = Path(__file__).resolve().parent
 OUTPUT = ART.parent / "assets" / "models"
 TEXTURES = OUTPUT / "textures"
-REFERENCE = "https://www.joybilliard.com/billiards-table/chinese-eight-ball-billiards-table.html"
+REFERENCE = "https://www.joy147.com/newsinfo/106285.html"
 
 
 # ---------------------------------------------------------------------------
@@ -58,9 +61,9 @@ def pack_orm(ao, roughness, metallic):
 
 def write_png(path, rgb):
     arr = np.clip(np.rint(rgb), 0, 255).astype(np.uint8)
-    h, w, _ = arr.shape
+    h, w, channels = arr.shape
     raw = np.concatenate(
-        [np.zeros((h, 1), dtype=np.uint8), arr.reshape(h, w * 3)], axis=1
+        [np.zeros((h, 1), dtype=np.uint8), arr.reshape(h, w * channels)], axis=1
     ).tobytes()
 
     def chunk(kind, payload):
@@ -71,7 +74,7 @@ def write_png(path, rgb):
             + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
         )
 
-    header = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    header = struct.pack(">IIBBBBB", w, h, 8, 6 if channels == 4 else 2, 0, 0, 0)
     path.write_bytes(
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", header)
@@ -80,117 +83,11 @@ def write_png(path, rgb):
     )
 
 
-def generate_textures(tex_dir):
-    """Generate all seamless PBR texture sets (color, ORM, normal) in tex_dir."""
+def generate_luminaire_textures(tex_dir):
     tex_dir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(202608)
-
-    # 1. Brushed Champagne Gold (1024x1024): crisp anisotropic Q8 diamond-cut metallic finish.
-    shape = (1024, 1024)
-    fine = tile_noise(rng, shape, 0.80, 48.0)
-    mid = tile_noise(rng, shape, 2.0, 92.0)
-    micro = tile_noise(rng, shape, 1.1, 2.2)
-    macro = tile_noise(rng, shape, 56.0, 112.0)
-    h_gold = 0.64 * fine + 0.25 * mid + 0.11 * micro
-    brush_tone = 0.68 * fine + 0.32 * mid
-    col_gold = (
-        np.array([226.0, 186.0, 118.0])
-        + brush_tone[:, :, None] * np.array([7.0, 5.8, 4.0])
-        + macro[:, :, None] * np.array([3.6, 2.9, 1.9])
-    )
-    ao_gold = np.clip(0.985 + 0.015 * np.clip(h_gold, -1.6, 1.0), 0.94, 1.0)
-    rough_gold = np.clip(0.195 - 0.032 * fine - 0.018 * mid + 0.012 * macro, 0.14, 0.26)
-    metal_gold = np.clip(0.96 + 0.014 * fine + 0.008 * macro, 0.93, 0.99)
-    write_png(tex_dir / "brushed-gold-color.png", col_gold)
-    write_png(tex_dir / "brushed-gold-orm.png", pack_orm(ao_gold, rough_gold, metal_gold))
-    write_png(tex_dir / "brushed-gold-normal.png", height_to_normal(h_gold, 0.14))
-
-    # 2. Burnished Gold Edge (512x512): mirror-burnished high-polish metallic chamfer trim.
-    shape = (512, 512)
-    fine = tile_noise(rng, shape, 1.0, 52.0)
-    sheen = tile_noise(rng, shape, 18.0, 56.0)
-    h_rolled = 0.72 * fine + 0.28 * sheen
-    col_rolled = (
-        np.array([242.0, 206.0, 140.0])
-        + fine[:, :, None] * np.array([5.2, 4.4, 3.0])
-        + sheen[:, :, None] * np.array([3.0, 2.5, 1.8])
-    )
-    ao_rolled = np.clip(0.99 + 0.01 * np.clip(h_rolled, -1.2, 1.0), 0.97, 1.0)
-    rough_rolled = np.clip(0.115 - 0.018 * fine + 0.010 * sheen, 0.085, 0.155)
-    metal_rolled = np.clip(0.975 + 0.010 * fine, 0.96, 0.995)
-    write_png(tex_dir / "burnished-gold-color.png", col_rolled)
-    write_png(tex_dir / "burnished-gold-orm.png", pack_orm(ao_rolled, rough_rolled, metal_rolled))
-    write_png(tex_dir / "burnished-gold-normal.png", height_to_normal(h_rolled, 0.09))
-
-    # 3. Antique Bronze Reveal (512x512): dark oiled & hand-brushed bronze patina.
-    shape = (512, 512)
-    fine = tile_noise(rng, shape, 0.80, 26.0)
-    mid = tile_noise(rng, shape, 2.0, 44.0)
-    patina = tile_noise(rng, shape, 14.0, 22.0)
-    pits = np.minimum(tile_noise(rng, shape, 1.0, 1.5) + 1.25, 0.0)
-    h_bronze = 0.48 * fine + 0.24 * mid + 0.14 * patina + 0.48 * pits
-    col_bronze = (
-        np.array([82.0, 56.0, 35.0])
-        + fine[:, :, None] * np.array([7.0, 5.2, 3.4])
-        + patina[:, :, None] * np.array([7.5, 5.5, 3.5])
-        + pits[:, :, None] * np.array([10.0, 7.2, 4.8])
-    )
-    ao_bronze = np.clip(0.96 + 0.05 * pits + 0.018 * np.clip(fine, -1.5, 1.0), 0.84, 1.0)
-    rough_bronze = np.clip(0.285 - 0.032 * fine - 0.028 * patina - 0.038 * pits, 0.22, 0.38)
-    metal_bronze = np.clip(0.86 + 0.025 * fine + 0.020 * patina + 0.035 * pits, 0.80, 0.92)
-    write_png(tex_dir / "antique-bronze-color.png", col_bronze)
-    write_png(tex_dir / "antique-bronze-orm.png", pack_orm(ao_bronze, rough_bronze, metal_bronze))
-    write_png(tex_dir / "antique-bronze-normal.png", height_to_normal(h_bronze, 0.22))
-
-    # 4. Toned Maple / Architectural Hardwood Veneer (1024x512, U along fibres).
-    h, w = 512, 1024
-    yy, xx = np.indices((h, w), dtype=np.float64)
-    u = (xx / w) * math.tau
-    v = (yy / h) * math.tau
-    warp_low = tile_noise(rng, (h, w), 22.0, 72.0)
-    warp_mid = tile_noise(rng, (h, w), 7.5, 32.0)
-    cathedral = (
-        0.65 * np.sin(u + 0.45 * np.sin(v))
-        + 0.28 * np.cos(2.0 * u - 0.5 * v)
-        + 0.85 * warp_low
-        + 0.22 * warp_mid
-    )
-    phase = 6.0 * v + 2.8 * cathedral
-    saw = np.sin(phase) + 0.42 * np.sin(2.0 * phase + 0.45) + 0.18 * np.sin(3.0 * phase + 0.90)
-    latewood = np.clip((saw - 0.18) / 1.32, 0.0, 1.0) ** 1.90
-    sub_ring = np.clip((np.sin(2.0 * phase + 1.2) - 0.35) / 0.65, 0.0, 1.0) ** 2.1
-    fibres = tile_noise(rng, (h, w), 0.95, 42.0)
-    fine_fibres = tile_noise(rng, (h, w), 0.55, 18.0)
-    curl = tile_noise(rng, (h, w), 52.0, 24.0)
-    pore_raw = tile_noise(rng, (h, w), 0.65, 8.5)
-    pores = np.clip(-(pore_raw + 1.20), 0.0, 2.2) * (0.40 + 0.60 * latewood)
-    col_wood = (
-        np.array([138.0, 84.0, 44.0])
-        + latewood[:, :, None] * np.array([-64.0, -44.0, -26.0])
-        + sub_ring[:, :, None] * np.array([-19.0, -13.0, -8.0])
-        + fibres[:, :, None] * np.array([9.0, 6.2, 3.8])
-        + fine_fibres[:, :, None] * np.array([4.6, 3.2, 2.0])
-        + curl[:, :, None] * np.array([4.2, 2.8, 1.5])
-        - pores[:, :, None] * np.array([32.0, 23.0, 15.0])
-    )
-    h_wood = (
-        0.24 * fine_fibres
-        + 0.16 * fibres
-        - 0.28 * latewood
-        - 1.30 * pores
-    )
-    ao_wood = np.clip(1.0 - 0.20 * pores - 0.05 * latewood, 0.72, 1.0)
-    rough_wood = np.clip(
-        0.245 + 0.068 * pores + 0.032 * latewood - 0.012 * curl + 0.012 * fine_fibres,
-        0.20,
-        0.36,
-    )
-    metal_wood = np.zeros_like(rough_wood)
-    write_png(tex_dir / "toned-maple.png", col_wood)
-    write_png(tex_dir / "toned-maple-orm.png", pack_orm(ao_wood, rough_wood, metal_wood))
-    write_png(tex_dir / "toned-maple-normal.png", height_to_normal(h_wood, 0.34))
-
-    # 5. Graphite Powdercoat (256x256): underframe (black) & luminaire housing (shell).
+    # Preserve the published luminaire's noise sequence after separating the cabinet bake.
+    rng.bit_generator.advance(9_109_296)
     shape = (256, 256)
     pebble_mid = tile_noise(rng, shape, 1.6, 1.6)
     pebble_fine = tile_noise(rng, shape, 0.75, 0.75)
@@ -200,20 +97,7 @@ def generate_textures(tex_dir):
     nrm_powder = height_to_normal(h_powder, 0.24)
     ao_powder = np.clip(0.96 + 0.03 * np.clip(h_powder, -1.5, 1.0), 0.88, 1.0)
 
-    col_underframe = (
-        np.array([36.0, 35.0, 34.0])
-        + pebble_mid[:, :, None] * np.array([2.0, 1.9, 1.8])
-        + mica[:, :, None] * np.array([11.0, 10.8, 10.4])
-        + macro[:, :, None] * np.array([0.8, 0.8, 0.8])
-    )
-    rough_underframe = np.clip(0.46 - 0.032 * pebble_mid - 0.050 * mica + 0.010 * macro, 0.38, 0.54)
-    metal_underframe = np.clip(0.18 + 0.10 * mica, 0.12, 0.34)
-    write_png(tex_dir / "graphite-underframe-color.png", col_underframe)
-    write_png(
-        tex_dir / "graphite-underframe-orm.png",
-        pack_orm(ao_powder, rough_underframe, metal_underframe),
-    )
-    write_png(tex_dir / "graphite-powdercoat-normal.png", nrm_powder)
+    write_png(tex_dir / "luminaire-shell-normal.png", nrm_powder)
 
     col_shell = (
         np.array([42.0, 46.0, 49.0])
@@ -247,15 +131,6 @@ def generate_textures(tex_dir):
     write_png(tex_dir / "brushed-bezel-color.png", col_bezel)
     write_png(tex_dir / "brushed-bezel-orm.png", pack_orm(ao_steel, rough_bezel, metal_steel))
     write_png(tex_dir / "brushed-bezel-normal.png", height_to_normal(h_steel, 0.16))
-
-    # 7. Molded Isolation Rubber (256x256): fine matte vulcanized grain.
-    shape = (256, 256)
-    grain_r = 0.60 * tile_noise(rng, shape, 1.0, 1.0) + 0.40 * tile_noise(rng, shape, 2.5, 2.5)
-    ao_rub = np.clip(0.96 + 0.03 * np.clip(grain_r, -1.5, 1.0), 0.88, 1.0)
-    rough_rub = np.clip(0.80 - 0.03 * grain_r, 0.74, 0.86)
-    metal_rub = np.zeros_like(rough_rub)
-    write_png(tex_dir / "isolation-rubber-orm.png", pack_orm(ao_rub, rough_rub, metal_rub))
-    write_png(tex_dir / "isolation-rubber-normal.png", height_to_normal(grain_r, 0.18))
 
 
 # ---------------------------------------------------------------------------
@@ -483,218 +358,73 @@ def turned(name, x, y, profile, material, steps=32):
 # Scene builders
 # ---------------------------------------------------------------------------
 
-def cabinet():
-    gold = finish(
-        "Champagne gold satin lacquer",
-        (226, 186, 118),
-        0.96,
-        0.20,
-        color_tex=TEXTURES / "brushed-gold-color.png",
-        orm_tex=TEXTURES / "brushed-gold-orm.png",
-        normal_tex=TEXTURES / "brushed-gold-normal.png",
-        clearcoat=0.22,
-        clearcoat_roughness=0.14,
-        uv_scale=(0.18, 0.18),
-    )
-    rolled = finish(
-        "Burnished gold edge",
-        (242, 206, 140),
-        0.98,
-        0.12,
-        color_tex=TEXTURES / "burnished-gold-color.png",
-        orm_tex=TEXTURES / "burnished-gold-orm.png",
-        normal_tex=TEXTURES / "burnished-gold-normal.png",
-        uv_scale=(0.18, 0.18),
-    )
-    bronze = finish(
-        "Antique bronze reveal",
-        (82, 56, 35),
-        0.86,
-        0.29,
-        color_tex=TEXTURES / "antique-bronze-color.png",
-        orm_tex=TEXTURES / "antique-bronze-orm.png",
-        normal_tex=TEXTURES / "antique-bronze-normal.png",
-        uv_scale=(0.24, 0.24),
-    )
-    black = finish(
-        "Graphite underframe",
-        (36, 35, 34),
-        0.18,
-        0.46,
-        color_tex=TEXTURES / "graphite-underframe-color.png",
-        orm_tex=TEXTURES / "graphite-underframe-orm.png",
-        normal_tex=TEXTURES / "graphite-powdercoat-normal.png",
-        uv_scale=(0.18, 0.18),
-    )
-    steel = finish(
-        "Nickel screw",
-        (186, 190, 188),
-        0.94,
-        0.22,
-        color_tex=TEXTURES / "brushed-steel-color.png",
-        orm_tex=TEXTURES / "brushed-steel-orm.png",
-        normal_tex=TEXTURES / "brushed-steel-normal.png",
-        uv_scale=(0.16, 0.16),
-    )
-    rubber = finish(
-        "Leveller isolation rubber",
-        (26, 27, 27),
-        0.00,
-        0.80,
-        orm_tex=TEXTURES / "isolation-rubber-orm.png",
-        normal_tex=TEXTURES / "isolation-rubber-normal.png",
-        uv_scale=(0.12, 0.12),
-    )
-    wood = finish(
-        "Toned maple veneer",
-        (255, 255, 255),
-        0.00,
-        0.25,
-        color_tex=TEXTURES / "toned-maple.png",
-        orm_tex=TEXTURES / "toned-maple-orm.png",
-        normal_tex=TEXTURES / "toned-maple-normal.png",
-        clearcoat=0.78,
-        clearcoat_roughness=0.10,
-        uv_scale=(0.48, 0.24),
-    )
-    bpy.context.scene["reference"] = REFERENCE
-    bpy.context.scene["bed_height_metres"] = 0.798
+def bake_floor_visibility(scene):
+    # Cast from the receiver through the actual cabinet. The slate, built by
+    # the game above this GLB, closes the centre of the deck.
+    verts, faces = [], []
+    for obj in scene.objects:
+        if obj.type != "MESH":
+            continue
+        start = len(verts)
+        verts.extend(obj.matrix_world @ v.co for v in obj.data.vertices)
+        faces.extend(tuple(start + i for i in f.vertices) for f in obj.data.polygons)
+    first = len(verts)
+    verts.extend([(-1.27, -.635, .79), (1.27, -.635, .79),
+                  (1.27, .635, .79), (-1.27, .635, .79)])
+    faces.extend([(first, first+1, first+2), (first, first+2, first+3)])
+    tree = BVHTree.FromPolygons(verts, faces, all_triangles=True)
+    w, h = 384, 288
+    mask = np.zeros((h, w), dtype=np.float32)
+    # Blender (X,Y,Z) corresponds to Bevy (X,-Z,Y). Alternate stratified
+    # patterns between texels to avoid bands at the edges of the penumbra.
+    patterns = []
+    for phase in range(4):
+        rays, emitters = [], []
+        for i in range(32):
+            u = (i + .5) / 32
+            v = (i * .61803399 + phase * .25) % 1.0
+            azimuth = math.tau * v
+            rays.append(Vector((math.sqrt(u)*math.cos(azimuth), math.sqrt(u)*math.sin(azimuth), math.sqrt(1-u))))
+            emitters.append((Vector(((u-.5)*1.92, (0.17 if i % 2 else -0.17) + (v-.5)*.085, 2.375)), .34/32))
+            if i % 2 == 0:
+                emitters.append((Vector(((u-.5)*2.10, 3.72, .56 + v*2.46)), .14/16))
+        patterns.append((rays, emitters))
+    # This mask attenuates the unshadowed area-light and room-fill share only.
+    for row in range(h):
+        z = ((row + .5)/h - .5) * 4.5
+        for col in range(w):
+            x = ((col + .5)/w - .5) * 6.0
+            origin = Vector((x, -z, .001))
+            rays, emitters = patterns[(col & 1) + 2*(row & 1)]
+            shade = 0.0
+            for direction in rays:
+                hit = tree.ray_cast(origin, direction, 3.0)[3]
+                if hit is not None:
+                    shade += (.34/32) * (1.0 - (hit/3.0)**2)
+            for position, weight in emitters:
+                ray = position - origin
+                if tree.ray_cast(origin, ray, ray.length)[3] is not None:
+                    shade += weight
+            fade = max(0.0, min(1.0, (3.0-abs(x))/.22, (2.25-abs(z))/.22))
+            mask[row, col] = shade * fade
+    for axis in (0, 1, 0, 1):
+        mask = (np.roll(mask, 1, axis) + 2*mask + np.roll(mask, -1, axis)) * .25
+    rgba = np.zeros((h, w, 4), dtype=np.uint8)
+    rgba[:, :, 3] = np.rint(mask * 255)
+    write_png(OUTPUT / "q8-floor-visibility.png", rgba)
 
-    plate("Slate support", 0, 0, 0.580, 0.779, 2.390, 1.100, 0.058, black, 0.006)
-    plate("Lower shadow rail", 0, 0, 0.545, 0.591, 2.426, 1.134, 0.066, bronze, 0.007)
-    for x in (-1.06, -0.35, 0.35, 1.06):
-        plate("Transverse mounting beam", x, 0, 0.634, 0.764, 0.090, 1.471, 0.009, black, 0.002)
-    for y in (-0.38, 0.38):
-        plate("Long mounting beam", 0, y, 0.622, 0.753, 2.756, 0.082, 0.009, black, 0.002)
 
-    def apron(name, along_x, start, end, sign):
-        axis = 0 if along_x else 1
-        outer = (0.784 if along_x else 1.419) * sign
-        length = end - start
-        mid = (start + end) / 2
-
-        def band(label, base, crown, offset, depth, shortening, material, bevel):
-            cross = outer - sign * (offset + depth / 2)
-            x, y = (mid, cross) if along_x else (cross, mid)
-            along = length - shortening
-            dx, dy = (along, depth) if along_x else (depth, along)
-            plate(
-                name + " " + label,
-                x,
-                y,
-                base,
-                crown,
-                dx,
-                dy,
-                min(0.021, depth * 0.27),
-                material,
-                bevel,
-                axis,
-            )
-
-        band("maple rail block", 0.723, 0.785, 0.000, 0.069, 0, wood, 0.004)
-        band("undercut", 0.714, 0.728, 0.009, 0.057, 0.008, black, 0.0015)
-        band("upper gilt lip", 0.697, 0.715, 0.012, 0.058, 0.009, rolled, 0.0025)
-        band("champagne face", 0.572, 0.699, 0.019, 0.054, 0.016, gold, 0.007)
-        band("foot moulding", 0.557, 0.581, 0.021, 0.052, 0.020, bronze, 0.0035)
-        band("lower gilt lip", 0.552, 0.561, 0.023, 0.050, 0.022, rolled, 0.002)
-        band("field surround", 0.591, 0.679, 0.0165, 0.005, 0.086, bronze, 0.002)
-        band("veneer field", 0.595, 0.675, 0.015, 0.004, 0.098, wood, 0.0012)
-
-    for side in (-1, 1):
-        for x0, x1 in ((-1.319, -0.080), (0.080, 1.319)):
-            apron(f"Long apron {side} {x0}", True, x0, x1, side)
-        apron(f"End apron {side}", False, -0.682, 0.682, side)
-
-    for x in (-1.051, 1.051):
-        for y in (-0.485, 0.485):
-            label = f"Pedestal ({x}, {y}) "
-            turned(
-                label + "isolation pad",
-                x,
-                y,
-                [(0, 0.077), (0.009, 0.086), (0.018, 0.086), (0.021, 0.079)],
-                rubber,
-            )
-            turned(
-                label + "levelling base",
-                x,
-                y,
-                [(0.017, 0.082), (0.020, 0.090), (0.028, 0.092), (0.035, 0.078), (0.041, 0.052)],
-                steel,
-            )
-            turned(
-                label + "threaded adjuster",
-                x,
-                y,
-                [(0.039, 0.037), (0.065, 0.037)],
-                steel,
-                24,
-            )
-            turned(
-                label + "lock nut",
-                x,
-                y,
-                [(0.046, 0.045), (0.048, 0.050), (0.059, 0.050), (0.062, 0.045)],
-                bronze,
-                6,
-            )
-
-            def mould(label_suffix, levels, material, bevel=0.002, faceted=False):
-                loops = [
-                    octagon(x, y, radius, radius, radius * 0.44, z, math.radians(angle))
-                    for z, radius, angle in levels
-                ]
-                return prism(label + label_suffix, loops, material, bevel, faceted=faceted)
-
-            mould(
-                "foot shoe",
-                [(0.062, 0.081, 0), (0.074, 0.109, 0), (0.086, 0.115, 0), (0.096, 0.113, 0)],
-                bronze,
-            )
-            mould(
-                "foot bead",
-                [(0.096, 0.111, 0), (0.103, 0.115, 0), (0.109, 0.111, 0)],
-                rolled,
-            )
-            mould(
-                "diamond cut gold body",
-                [
-                    (0.108, 0.110, 0),
-                    (0.143, 0.122, 0),
-                    (0.206, 0.101, 8),
-                    (0.337, 0.162, 23),
-                    (0.379, 0.158, 23),
-                    (0.479, 0.107, 0),
-                    (0.505, 0.107, 0),
-                ],
-                gold,
-                0.0024,
-                True,
-            )
-            mould(
-                "girdle fillet",
-                [
-                    (0.349, 0.163, 23),
-                    (0.351, 0.165, 23),
-                    (0.356, 0.165, 23),
-                    (0.358, 0.163, 23),
-                ],
-                rolled,
-                0.0009,
-            )
-            mould(
-                "capital neck",
-                [(0.503, 0.110, 0), (0.510, 0.121, 0), (0.518, 0.121, 0)],
-                rolled,
-            )
-            mould(
-                "capital",
-                [(0.517, 0.119, 0), (0.527, 0.132, 0), (0.546, 0.139, 0), (0.564, 0.139, 0)],
-                gold,
-                0.003,
-            )
-            plate(label + "mounting block", x, y, 0.560, 0.631, 0.291, 0.291, 0.035, black, 0.004)
+def save_cabinet():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.name = "Q8 Golden Leg"
+    scene.unit_settings.system = "METRIC"
+    scene["reference"] = REFERENCE
+    bpy.ops.import_scene.gltf(filepath=str(OUTPUT / "q8-cabinet.glb"),
+                              merge_vertices=True, import_pack_images=True)
+    bpy.context.preferences.filepaths.save_version = 0
+    bpy.ops.wm.save_as_mainfile(filepath=str(ART / "q8-cabinet.blend"), compress=True)
+    bake_floor_visibility(scene)
 
 
 def luminaire():
@@ -705,7 +435,7 @@ def luminaire():
         0.44,
         color_tex=TEXTURES / "luminaire-shell-color.png",
         orm_tex=TEXTURES / "luminaire-shell-orm.png",
-        normal_tex=TEXTURES / "graphite-powdercoat-normal.png",
+        normal_tex=TEXTURES / "luminaire-shell-normal.png",
         uv_scale=(0.18, 0.18),
     )
     bezel = finish(
@@ -734,7 +464,7 @@ def luminaire():
         0.24,
         clearcoat=0.40,
         clearcoat_roughness=0.10,
-        emission=5.5,
+        emission=12_700.0,  # 6,550 lm / (pi * 1.920 m * 0.085 m)
     )
     for y in (-0.17, 0.17):
         label = f"Light bar {y} "
@@ -800,6 +530,6 @@ def save(name, builder):
 
 
 if __name__ == "__main__":
-    generate_textures(TEXTURES)
-    save("q8-cabinet", cabinet)
+    save_cabinet()
+    generate_luminaire_textures(TEXTURES)
     save("training-luminaire", luminaire)

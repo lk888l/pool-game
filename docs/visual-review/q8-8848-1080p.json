@@ -1,0 +1,41 @@
+{
+  "date": "2026-12-08",
+  "before_commit": "710dbaedc3948566bf1760bb1ca488a7606c6e82",
+  "platform": "Windows",
+  "profile": "Release",
+  "backend": "Vulkan",
+  "driver": "595.97",
+  "resolution_px": [
+    1920,
+    1080
+  ],
+  "adapter": "NVIDIA GeForce RTX 3050 Laptop GPU",
+  "frame_time_method": "Uncapped native 1080p, 8 s warmup then 30 s of pan, stroke and rolling, with no frame readbacks. Adjacent updates are timed using the wall clock. Each revision runs separately on the same machine.",
+  "gpu_method": "nvidia-smi, device-wide utilization sampled every second. Reported range and median cover the steady 25 s of each run.",
+  "before": {
+    "samples": 1461,
+    "average_fps": 48.64992042058472,
+    "p50_ms": 20.6813,
+    "p95_ms": 22.3163,
+    "p99_ms": 23.3454,
+    "gpu": {
+      "samples": 25,
+      "median_gpu_pct": 99,
+      "min_gpu_pct": 98,
+      "max_gpu_pct": 100
+    }
+  },
+  "after": {
+    "samples": 819,
+    "average_fps": 27.273207074102462,
+    "p50_ms": 36.0384,
+    "p95_ms": 42.043,
+    "p99_ms": 50.2653,
+    "gpu": {
+      "samples": 24,
+      "median_gpu_pct": 99.0,
+      "min_gpu_pct": 99,
+      "max_gpu_pct": 100
+    }
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "comparison": "Working tree at start of the ball-material task versus the resulting working tree; not Git HEAD",
+  "width": 1920,
+  "height": 1080,
+  "adapter": "NVIDIA GeForce RTX 3050 Laptop GPU",
+  "method": "Sequential single A/B run, uncapped update-to-update wall time, 8s warmup plus 30s pan/stroke/rolling; no screenshot readbacks or concurrent builds during measurement",
+  "caveat": "Background GPU load and temperature were not controlled. This single sample is not an isolated material-cost measurement or a performance guarantee.",
+  "before": {
+    "samples": 2339,
+    "p50_ms": 12.8617,
+    "p95_ms": 14.4629,
+    "p99_ms": 15.5145,
+    "average_fps": 77.95249048658825
+  },
+  "after": {
+    "samples": 2229,
+    "p50_ms": 13.3978,
+    "p95_ms": 14.8213,
+    "p99_ms": 15.9348,
+    "average_fps": 74.26956705463853
+  },
+  "ball_texture_payload_mib": {
+    "before": 24.0,
+    "after": 69.38,
+    "note": "Sum of decompressed mip texel payloads for shared ball albedo, normal, ORM and ball-only probes; not measured GPU allocation"
+  }
+}

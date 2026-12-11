@@ -3,6 +3,7 @@
         cabinet: "models/q8-cabinet.glb",
         // Playing length, cloth height, playing width in metres (world X/Y/Z).
         reference_m: (2.540, 0.798, 1.270),
+        floor_shadow: Some((image: "models/q8-floor-visibility.png", size_xz_m: (6.0, 4.5))),
         feet_xz_m: [
             (-1.160, -0.560),
             (0.000, -0.585),

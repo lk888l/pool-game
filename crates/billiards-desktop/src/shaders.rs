@@ -1,4 +1,5 @@
 use bevy::{
+    material::OpaqueRendererMethod,
     pbr::{ExtendedMaterial, MaterialExtension},
     prelude::*,
     render::render_resource::{AsBindGroup, ShaderType},
@@ -10,8 +11,7 @@ pub const FIXTURE_HEIGHT_M: f32 = 2.38;
 pub type BaizeMaterial = ExtendedMaterial<StandardMaterial, BaizeExtension>;
 pub type ResinBallMaterial = ExtendedMaterial<StandardMaterial, ResinBallExtension>;
 
-/// Registers the custom deferred-compatible material extensions for napped
-/// Merino wool baize cloth and Aramith phenolic resin billiard balls.
+/// Forward materials for the baize pile and polished resin.
 pub struct BilliardsMaterialsPlugin;
 
 impl Plugin for BilliardsMaterialsPlugin {
@@ -25,12 +25,8 @@ impl Plugin for BilliardsMaterialsPlugin {
 
 #[derive(ShaderType, Reflect, Debug, Clone, Copy)]
 pub struct BaizeParams {
-    /// RGB linear sheen tint, W sheen radiance scale (cd/m^2).
-    pub sheen_tint_and_strength: Vec4,
-    /// X: bed height (m), Y: half length (m), Z: half width (m), W: chalk wear strength.
-    pub table_metrics: Vec4,
-    /// X: brushed nap direction (+1 toward foot), Y: macro variation, Z: cushion flag, W: lamp Y.
-    pub nap_and_lamp: Vec4,
+    /// Tangent-space pile slope, directional diffuse contrast, sheen weight, Charlie roughness.
+    pub pile: Vec4,
 }
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
@@ -43,10 +39,7 @@ impl BaizeExtension {
     pub fn bed() -> Self {
         Self {
             params: BaizeParams {
-                // Soft velvety Liber Win 8848 sheared Merino wool grazing sheen.
-                sheen_tint_and_strength: Vec4::new(0.145, 0.41, 0.185, 8.8),
-                table_metrics: Vec4::new(0.798, 1.27, 0.635, 0.68),
-                nap_and_lamp: Vec4::new(1.0, 0.90, 0.0, FIXTURE_HEIGHT_M),
+                pile: Vec4::new(0.28, 0.14, 0.12, 0.68),
             },
         }
     }
@@ -54,9 +47,7 @@ impl BaizeExtension {
     pub fn cushion() -> Self {
         Self {
             params: BaizeParams {
-                sheen_tint_and_strength: Vec4::new(0.155, 0.43, 0.195, 10.2),
-                table_metrics: Vec4::new(0.798, 1.27, 0.635, 0.14),
-                nap_and_lamp: Vec4::new(1.0, 0.55, 1.0, FIXTURE_HEIGHT_M),
+                pile: Vec4::new(0.22, 0.10, 0.10, 0.72),
             },
         }
     }
@@ -66,34 +57,64 @@ impl MaterialExtension for BaizeExtension {
     fn fragment_shader() -> ShaderRef {
         "shaders/baize.wesl".into()
     }
+}
 
-    fn deferred_fragment_shader() -> ShaderRef {
-        "shaders/baize.wesl".into()
+/// One polished dielectric interface over either an inlay or a solid pigment.
+pub fn polished_resin(
+    base_color: Color,
+    base_color_texture: Option<Handle<Image>>,
+    polish_normal: Handle<Image>,
+    polish_orm: Handle<Image>,
+    room_specular: Handle<Image>,
+    room_diffuse: Handle<Image>,
+) -> ResinBallMaterial {
+    ExtendedMaterial {
+        base: StandardMaterial {
+            base_color,
+            base_color_texture,
+            normal_map_texture: Some(polish_normal),
+            metallic_roughness_texture: Some(polish_orm),
+            metallic: 0.0,
+            // One dielectric surface, F0 = 0.16 * 0.58² ≈ 0.054 (IOR ≈ 1.60).
+            // A second clearcoat lobe would count the polished interface twice.
+            reflectance: 0.58,
+            // The linear ORM stores absolute roughness, including sparse polish scuffs.
+            perceptual_roughness: 1.0,
+            opaque_render_method: OpaqueRendererMethod::Forward,
+            ..default()
+        },
+        extension: ResinBallExtension::new(room_specular, room_diffuse),
     }
 }
 
 #[derive(ShaderType, Reflect, Debug, Clone, Copy)]
 pub struct ResinBallParams {
-    /// RGB linear emerald cloth bounce color, W radiance scale (cd/m^2).
-    pub cloth_bounce_and_strength: Vec4,
-    /// X: bed height (m), Y: ball radius (m), Z: subsurface rim radiance (cd/m^2), W: lamp Y.
-    pub ball_metrics: Vec4,
+    /// Bed height and ball radius in metres, updated when the table changes.
+    pub ball_metrics: Vec2,
+    /// Half the playing length and width (world XZ), not the cabinet footprint.
+    pub bed_half_extents: Vec2,
 }
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
 pub struct ResinBallExtension {
     #[uniform(100)]
     pub params: ResinBallParams,
+    #[texture(101, dimension = "cube")]
+    #[sampler(102)]
+    pub room_specular: Handle<Image>,
+    #[texture(103, dimension = "cube")]
+    pub room_diffuse: Handle<Image>,
 }
 
-impl Default for ResinBallExtension {
-    fn default() -> Self {
+impl ResinBallExtension {
+    pub fn new(room_specular: Handle<Image>, room_diffuse: Handle<Image>) -> Self {
         Self {
             params: ResinBallParams {
-                // Match Liber Win 8848 natural championship green bounce onto ball undersides.
-                cloth_bounce_and_strength: Vec4::new(0.115, 0.38, 0.155, 32.0),
-                ball_metrics: Vec4::new(0.798, 0.028575, 3.2, FIXTURE_HEIGHT_M),
+                ball_metrics: Vec2::new(0.798, 0.028575),
+                bed_half_extents: Vec2::ZERO,
             },
+            room_specular,
+            room_diffuse,
         }
     }
 }
@@ -102,8 +123,33 @@ impl MaterialExtension for ResinBallExtension {
     fn fragment_shader() -> ShaderRef {
         "shaders/resin_ball.wesl".into()
     }
+}
 
-    fn deferred_fragment_shader() -> ShaderRef {
-        "shaders/resin_ball.wesl".into()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resin_uses_one_dielectric_interface_and_absolute_roughness() {
+        for color in [Color::WHITE, Color::srgb_u8(255, 195, 4)] {
+            let material = polished_resin(
+                color,
+                None,
+                Handle::default(),
+                Handle::default(),
+                Handle::default(),
+                Handle::default(),
+            );
+            assert_eq!(material.base.base_color, color);
+            assert_eq!(material.base.metallic, 0.0);
+            assert_eq!(material.base.clearcoat, 0.0);
+            assert_eq!(material.base.specular_transmission, 0.0);
+            assert_eq!(material.base.perceptual_roughness, 1.0);
+            assert!(material.base.normal_map_texture.is_some());
+            assert!(material.base.metallic_roughness_texture.is_some());
+            let f0 = 0.16 * material.base.reflectance.powi(2);
+            let ior = (1.0 + f0.sqrt()) / (1.0 - f0.sqrt());
+            assert!((1.59..1.62).contains(&ior));
+        }
     }
 }

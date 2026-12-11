@@ -2,11 +2,15 @@ use crate::{controls, scene};
 use bevy::{
     input::mouse::AccumulatedMouseMotion,
     prelude::*,
-    render::view::screenshot::{Screenshot, ScreenshotCaptured},
+    render::{
+        ExtractSchedule, MainWorld, RenderApp,
+        render_resource::PipelineCache,
+        view::screenshot::{Screenshot, ScreenshotCaptured},
+    },
     window::{CursorGrabMode, CursorOptions, PrimaryWindow},
     winit::WinitSettings,
 };
-use billiards_domain::FactKind;
+use billiards_domain::{BallRole, FactKind};
 use billiards_game::{Session, SessionPhase};
 use std::{fs, path::PathBuf};
 
@@ -18,6 +22,18 @@ impl Plugin for VisualReview {
             .add_systems(Update, input.before(controls::read_input))
             .add_systems(Update, review_view.after(scene::update_view))
             .add_systems(Last, release_pointer);
+        if app.world().resource::<Review>().mode == "views" {
+            app.sub_app_mut(RenderApp)
+                .add_systems(ExtractSchedule, advance_view_clock);
+        }
+    }
+}
+
+fn advance_view_clock(mut main: ResMut<MainWorld>, pipelines: Res<PipelineCache>) {
+    // The HUD can already render while the table and ball pipelines are still compiling.
+    if pipelines.pipelines().next().is_some() && pipelines.waiting_pipelines().next().is_none() {
+        let dt = main.resource::<Time<Real>>().delta_secs();
+        main.resource_mut::<Review>().elapsed += dt.min(1. / 30.);
     }
 }
 
@@ -93,8 +109,6 @@ fn input(
     mut exit: MessageWriter<AppExit>,
 ) {
     let dt = time.delta_secs();
-    review.elapsed += dt;
-    review.timer += dt;
     window.0.focused = true;
     window.1.grab_mode = CursorGrabMode::Locked;
     controls.engaged = true;
@@ -110,6 +124,10 @@ fn input(
             ("pocket", 9.5),
             ("corner", 11.),
             ("side", 12.5),
+            ("nap-with", 14.5),
+            ("nap-against", 16.5),
+            ("resin-ball", 19.5),
+            ("resin-cue", 21.0),
         ]
         .get(review.snapshots)
             && elapsed > *at
@@ -117,11 +135,13 @@ fn input(
             frame(&mut commands, &review, (*name).to_string());
             review.snapshots += 1;
         }
-        if elapsed > 14. && review.output.join("side.rgba").exists() {
+        if elapsed > 21.5 && review.output.join("resin-cue.rgba").exists() {
             exit.write(AppExit::Success);
         }
         return;
     }
+    review.elapsed += dt;
+    review.timer += dt;
     // Count real, unfiltered wall-clock intervals; do not capture while benchmarking.
     if review.mode == "bench" && review.elapsed > 8. {
         review.samples.push(time.delta_secs_f64() * 1000.);
@@ -269,7 +289,11 @@ fn input(
     }
 }
 
-fn review_view(review: Res<Review>, mut camera: Single<&mut Transform, With<Camera3d>>) {
+fn review_view(
+    review: Res<Review>,
+    session: Res<Session>,
+    mut camera: Single<&mut Transform, With<Camera3d>>,
+) {
     let position = if review.mode == "views" {
         match review.elapsed {
             e if (8.5..10.).contains(&e) => {
@@ -277,6 +301,29 @@ fn review_view(review: Res<Review>, mut camera: Single<&mut Transform, With<Came
             }
             e if (10.0..11.5).contains(&e) => {
                 Some((Vec3::new(0.84, 1.20, 0.27), Vec3::new(1.27, 0.798, 0.635)))
+            }
+            e if e >= 17.5 => {
+                let (role, offset) = if e < 20.25 {
+                    (BallRole::Object, Vec3::new(0.123, 0.047, 0.054))
+                } else {
+                    (BallRole::Cue, Vec3::new(0.122, 0.062, 0.042))
+                };
+                let setup = session.setup();
+                let p = setup
+                    .practice
+                    .balls
+                    .iter()
+                    .find(|b| b.role == role)
+                    .expect("straight fixture has both ball roles")
+                    .position;
+                let at = Vec3::new(p.x, setup.table.height_m + setup.table.ball_radius_m, p.z);
+                Some((at + offset, at))
+            }
+            e if e >= 13.5 => {
+                // Inspect the same patch of cloth at matching grazing angles.
+                let at = Vec3::new(0., 0.801, -0.045);
+                let sign = if e < 15.5 { -1. } else { 1. };
+                Some((at + Vec3::new(sign * 1.12, 0.18, sign * 0.16), at))
             }
             e if e >= 11.5 => Some((Vec3::new(-2.8, 1.26, 2.65), Vec3::new(0., 0.55, 0.))),
             _ => None,

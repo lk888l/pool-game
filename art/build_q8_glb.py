@@ -27,10 +27,12 @@ import io
 import json
 import math
 import struct
+import tempfile
+import time
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -69,6 +71,25 @@ def pack_orm(ao: np.ndarray, roughness: np.ndarray, metallic: np.ndarray) -> np.
     return np.stack((ao, roughness, metallic), axis=-1) * 255.0
 
 
+def write_asset(path: Path, data: bytes):
+    if path.exists() and path.read_bytes() == data:
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        pending = Path(stream.name)
+        stream.write(data)
+    try:
+        for attempt in range(8):
+            try:
+                pending.replace(path)
+                break
+            except PermissionError:
+                if attempt == 7:
+                    raise
+                time.sleep(.06 * (attempt + 1))
+    finally:
+        pending.unlink(missing_ok=True)
+
+
 def encode_png(rgb: np.ndarray, path: Path | None = None) -> bytes:
     arr = np.clip(np.rint(rgb), 0, 255).astype(np.uint8)
     img = Image.fromarray(arr, mode="RGB")
@@ -76,7 +97,7 @@ def encode_png(rgb: np.ndarray, path: Path | None = None) -> bytes:
     img.save(buf, format="PNG", optimize=True)
     data = buf.getvalue()
     if path is not None:
-        path.write_bytes(data)
+        write_asset(path, data)
     return data
 
 
@@ -94,13 +115,13 @@ def generate_textures() -> dict[str, dict[str, bytes]]:
     micro = tile_noise(rng, shape, 1.0, 1.8)
     h_gold = 0.62 * fine + 0.24 * mid + 0.14 * micro
     col_gold = (
-        np.array([228.0, 174.0, 114.0])
+        np.array([225.0, 176.0, 125.0])
         + (0.65 * fine + 0.35 * mid)[:, :, None] * np.array([2.2, 1.8, 1.2])
         + micro[:, :, None] * np.array([0.8, 0.65, 0.45])
     )
     ao_gold = np.clip(0.992 + 0.008 * np.clip(h_gold, -1.4, 1.0), 0.97, 1.0)
-    rough_gold = np.clip(0.275 - 0.012 * fine - 0.008 * mid + 0.006 * micro, 0.24, 0.32)
-    metal_gold = np.clip(0.87 + 0.010 * fine, 0.84, 0.90)
+    rough_gold = np.clip(0.29 - 0.013 * fine - 0.010 * mid + 0.007 * micro, 0.24, 0.34)
+    metal_gold = np.clip(0.74 + 0.018 * fine, 0.69, 0.81)
     textures["gold"] = {
         "color": encode_png(col_gold, TEX_DIR / "brushed-gold-color.png"),
         "orm": encode_png(pack_orm(ao_gold, rough_gold, metal_gold), TEX_DIR / "brushed-gold-orm.png"),
@@ -112,13 +133,13 @@ def generate_textures() -> dict[str, dict[str, bytes]]:
     sheen = tile_noise(rng, shape, 14.0, 48.0)
     h_trim = 0.74 * fine + 0.26 * sheen
     col_trim = (
-        np.array([238.0, 192.0, 136.0])
+        np.array([233.0, 192.0, 153.0])
         + fine[:, :, None] * np.array([1.8, 1.5, 1.1])
         + sheen[:, :, None] * np.array([1.2, 1.0, 0.7])
     )
     ao_trim = np.clip(0.994 + 0.006 * np.clip(h_trim, -1.2, 1.0), 0.97, 1.0)
-    rough_trim = np.clip(0.235 - 0.010 * fine + 0.006 * sheen, 0.20, 0.27)
-    metal_trim = np.clip(0.89 + 0.008 * fine, 0.86, 0.92)
+    rough_trim = np.clip(0.305 - 0.010 * fine + 0.008 * sheen, 0.26, 0.35)
+    metal_trim = np.clip(0.72 + 0.010 * fine, 0.68, 0.76)
     textures["trim_gold"] = {
         "color": encode_png(col_trim, TEX_DIR / "burnished-gold-color.png"),
         "orm": encode_png(pack_orm(ao_trim, rough_trim, metal_trim), TEX_DIR / "burnished-gold-orm.png"),
@@ -130,7 +151,7 @@ def generate_textures() -> dict[str, dict[str, bytes]]:
     patina = tile_noise(rng, shape, 16.0, 24.0)
     h_bronze = 0.65 * fine + 0.35 * patina
     col_bronze = (
-        np.array([154.0, 102.0, 62.0])
+        np.array([127.0, 99.0, 75.0])
         + fine[:, :, None] * np.array([3.6, 2.6, 1.8])
         + patina[:, :, None] * np.array([3.2, 2.2, 1.4])
     )
@@ -170,7 +191,7 @@ def generate_textures() -> dict[str, dict[str, bytes]]:
 
     # Rich deep oxblood-mahogany / dark rosewood tone (matches Joy Q8 cabinet panels even under bright windows).
     col_wood = (
-        np.array([68.0, 22.0, 20.0])
+        np.array([79.0, 32.0, 34.0])
         + latewood[:, :, None] * np.array([-19.0, -8.5, -7.5])
         + fibres[:, :, None] * np.array([3.6, 1.5, 1.2])
         + fine_fibres[:, :, None] * np.array([1.8, 0.75, 0.62])
@@ -217,6 +238,18 @@ def generate_textures() -> dict[str, dict[str, bytes]]:
         "normal": encode_png(height_to_normal(grain_r, 0.12), TEX_DIR / "isolation-rubber-normal.png"),
     }
 
+    # Printed enamel maker's plate on the centre of each short insert.
+    plate = Image.new("RGB", (384, 128), (226, 222, 207))
+    pen = ImageDraw.Draw(plate)
+    navy = (32, 47, 69)
+    pen.rounded_rectangle((1, 1, 382, 126), radius=10, outline=(126, 113, 91), width=5)
+    pen.arc((58, 34, 128, 102), 0, 160, fill=navy, width=15)
+    pen.rectangle((114, 24, 128, 70), fill=navy)
+    pen.ellipse((146, 23, 227, 103), fill=(36, 102, 58))
+    pen.ellipse((162, 37, 211, 89), fill=(226, 222, 207))
+    pen.polygon([(235, 24), (254, 24), (276, 55), (298, 24), (317, 24),
+                 (284, 70), (284, 101), (268, 101), (268, 70)], fill=navy)
+    textures["plate"] = {"color": encode_png(np.asarray(plate))}
     return textures
 
 
@@ -254,6 +287,10 @@ class MeshBucket:
         self.uv.extend((uv0, uv1, uv2))
 
     def add_quad_flat(self, p0, p1, p2, p3, outward=None, uv_axis: int = 0):
+        self.add_flat_face((p0, p1, p2, p3), outward, uv_axis)
+
+    def add_flat_face(self, vertices, outward, uv_axis=0):
+        p0, p1, p2 = vertices[:3]
         # Compute flat face normal from (p1-p0) x (p2-p0)
         ax, ay, az = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
         bx, by, bz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
@@ -265,9 +302,9 @@ class MeshBucket:
         if outward is not None and (nx * outward[0] + ny * outward[1] + nz * outward[2]) < 0.0:
             nx, ny, nz = -nx, -ny, -nz
         n = (nx, ny, nz)
-        uvs = [self._project_uv(p, n, uv_axis) for p in (p0, p1, p2, p3)]
-        self.add_tri(p0, p1, p2, n, n, n, uvs[0], uvs[1], uvs[2])
-        self.add_tri(p0, p2, p3, n, n, n, uvs[0], uvs[2], uvs[3])
+        uvs = [self._project_uv(p, n, uv_axis) for p in vertices]
+        for i in range(1, len(vertices) - 1):
+            self.add_tri(p0, vertices[i], vertices[i+1], n, n, n, uvs[0], uvs[i], uvs[i+1])
 
     def add_quad_smooth(self, p0, p1, p2, p3, n0, n1, n2, n3, uv0, uv1, uv2, uv3):
         self.add_tri(p0, p1, p2, n0, n1, n2, uv0, uv1, uv2)
@@ -445,6 +482,12 @@ class MeshBucket:
     def add_tube(self, points: list[tuple[float, float, float]], radius: float, sides: int = 12):
         """Sweeps a smooth circular rod along a 3D polyline with capped ends."""
         pts = [np.array(p, dtype=np.float64) for p in points]
+        for _ in range(2):
+            rounded = [pts[0]]
+            for a, b in zip(pts, pts[1:]):
+                rounded.extend((a * 0.75 + b * 0.25, a * 0.25 + b * 0.75))
+            rounded.append(pts[-1])
+            pts = rounded
         n_pts = len(pts)
         if n_pts < 2:
             return
@@ -549,8 +592,8 @@ def add_faceted_torus_bulb(
     smooth rounded top/bottom shoulders transitioning into 6 distinct flat-faceted
     medallions around the widest equator.
     """
-    n_rings = 14
-    n_seg = 48  # divisible by 6 (8 segments per facet)
+    n_rings = 20
+    n_seg = 72  # twelve samples across each milled flat
     rings = []
     for k in range(n_rings + 1):
         t = k / n_rings  # 0..1
@@ -558,8 +601,6 @@ def add_faceted_torus_bulb(
         # Smooth torus bulge: sin(pi * t)^0.72
         bulge = math.sin(math.pi * t) ** 0.72
         r_base = r_end + (r_peak - r_end) * bulge
-        # Facet flattening strongest at equator (t = 0.5)
-        eq = math.sin(math.pi * t) ** 2.4
         ring = []
         for i in range(n_seg):
             ang = angle_offset + math.tau * i / n_seg
@@ -567,7 +608,7 @@ def add_faceted_torus_bulb(
             sector = ((ang - angle_offset) % (math.tau / 6.0)) - (math.pi / 6.0)
             # Flat plane radius = r_flat / cos(sector), clamped smoothly to circular radius
             cos_s = max(math.cos(sector), 0.7)
-            r_hex = r_base * (1.0 - facet_flatness * eq) / cos_s
+            r_hex = r_peak * (1.0 - facet_flatness) / cos_s
             r = min(r_base, r_hex)
             ring.append((cx + r * math.cos(ang), y, cz + r * math.sin(ang)))
         rings.append(ring)
@@ -666,28 +707,27 @@ def add_hex_paneled_shaft(
 
         out_hint = (fnx, 0.0, fnz)
 
-        # Outer rectangle of the flat face: u in [-1, 1], v in [0, 1]
-        # Panel frame outer lip: u in [-0.66, 0.66], v in [0.085, 0.915]
-        # Panel inner bevel floor: u in [-0.52, 0.52], v in [0.135, 0.865], depth = 0.0055
-        uO, vO0, vO1 = 1.0, 0.0, 1.0
-        uF, vF0, vF1 = 0.66, 0.085, 0.915
-        uI, vI0, vI1 = 0.52, 0.135, 0.865
-        depth = 0.0055
+        # The long stopped panels have clipped corners and a bevel that catches
+        # the room on all eight edges. Build both rings in the tapered face plane.
+        def panel_ring(half_w, lo, hi, clip_u, clip_v, depth):
+            corners = [(-half_w + clip_u, lo), (half_w - clip_u, lo),
+                       (half_w, lo + clip_v), (half_w, hi - clip_v),
+                       (half_w - clip_u, hi), (-half_w + clip_u, hi),
+                       (-half_w, hi - clip_v), (-half_w, lo + clip_v)]
+            return [face_pt(u, v, depth) for u, v in corners]
 
-        # 4 outer border strips (bottom, top, left, right)
-        bucket.add_quad_flat(face_pt(-uO, vO0), face_pt(uO, vO0), face_pt(uF, vF0), face_pt(-uF, vF0), out_hint)
-        bucket.add_quad_flat(face_pt(-uF, vF1), face_pt(uF, vF1), face_pt(uO, vO1), face_pt(-uO, vO1), out_hint)
-        bucket.add_quad_flat(face_pt(-uO, vO0), face_pt(-uF, vF0), face_pt(-uF, vF1), face_pt(-uO, vO1), out_hint)
-        bucket.add_quad_flat(face_pt(uF, vF0), face_pt(uO, vO0), face_pt(uO, vO1), face_pt(uF, vF1), out_hint)
-
-        # 4 beveled recession slopes stepping into the recessed panel
-        bucket.add_quad_flat(face_pt(-uF, vF0, 0.0), face_pt(uF, vF0, 0.0), face_pt(uI, vI0, depth), face_pt(-uI, vI0, depth), (fnx, 0.6, fnz))
-        bucket.add_quad_flat(face_pt(-uI, vI1, depth), face_pt(uI, vI1, depth), face_pt(uF, vF1, 0.0), face_pt(-uF, vF1, 0.0), (fnx, -0.6, fnz))
-        bucket.add_quad_flat(face_pt(-uF, vF0, 0.0), face_pt(-uI, vI0, depth), face_pt(-uI, vI1, depth), face_pt(-uF, vF1, 0.0), (fnx + 0.5 * ftx, 0.0, fnz + 0.5 * ftz))
-        bucket.add_quad_flat(face_pt(uI, vI0, depth), face_pt(uF, vF0, 0.0), face_pt(uF, vF1, 0.0), face_pt(uI, vI1, depth), (fnx - 0.5 * ftx, 0.0, fnz - 0.5 * ftz))
-
-        # Recessed flat inner panel (with subtle central ridge highlight)
-        bucket.add_quad_flat(face_pt(-uI, vI0, depth), face_pt(uI, vI0, depth), face_pt(uI, vI1, depth), face_pt(-uI, vI1, depth), out_hint)
+        surround = panel_ring(1.0, 0.0, 1.0, 0.20, 0.045, 0.0)
+        for i, (u, v) in enumerate([(1, 0), (1, 1), (-1, 1), (-1, 0)]):
+            a = 2 * i + 1
+            bucket.add_flat_face((surround[a], face_pt(u, v), surround[(a+1) % 8]), out_hint)
+        lip = panel_ring(0.79, 0.034, 0.971, 0.24, 0.065, 0.0)
+        bevel = panel_ring(0.68, 0.055, 0.949, 0.22, 0.06, -0.0018)
+        inset = panel_ring(0.50, 0.094, 0.900, 0.19, 0.052, 0.0056)
+        for outer, inner in [(surround, lip), (lip, bevel), (bevel, inset)]:
+            for i in range(8):
+                j = (i + 1) % 8
+                bucket.add_quad_flat(outer[i], outer[j], inner[j], inner[i], out_hint)
+        bucket.add_flat_face(inset, out_hint)
 
         # Corner vertical chamfer bevel between face f and face f+1
         c_mid = a_center + math.pi / sides
@@ -840,6 +880,7 @@ def build_q8_cabinet() -> dict[str, MeshBucket]:
         "mahogany": MeshBucket(uv_scale=(0.52, 0.24)),
         "graphite": MeshBucket(uv_scale=(0.20, 0.20)),
         "rubber": MeshBucket(uv_scale=(0.12, 0.12)),
+        "plate": MeshBucket(),
     }
 
     gold = buckets["gold"]
@@ -858,106 +899,81 @@ def build_q8_cabinet() -> dict[str, MeshBucket]:
     # Recessed lower dark shadow skirt
     graphite.add_beveled_box(0.0, 0.585, 0.0, 2.400, 0.026, 1.140, bevel=0.004)
 
-    # 2. Wide Upper Champagne-Gold Side Rail Band ("插条") directly under wood rails (Y = 0.736 .. 0.786)
-    # Matches the unmistakable wide champagne-gold side band of the Joy Q8!
-    def build_upper_gold_band(along_x: bool, start: float, end: float, sign: float):
-        axis = 0 if along_x else 1
-        outer = (0.788 if along_x else 1.423) * sign
-        length = end - start
-        mid = 0.5 * (start + end)
+    # The wooden rail overhangs the champagne insert by 3 mm. Its outer
+    # dimensions at the crown are 2.820 x 1.540 m (the playable bed is separate).
+    def rail_box(bucket, along_x, start, end, side, outer, depth, low, high, bevel):
+        cross = side * (outer - depth * 0.5)
+        mid = (start + end) * 0.5
+        cx, cz = (mid, cross) if along_x else (cross, mid)
+        sx, sz = (end - start, depth) if along_x else (depth, end - start)
+        bucket.add_beveled_box(cx, (low + high) * 0.5, cz, sx, high - low, sz,
+                               bevel=bevel, uv_axis=0 if along_x else 1)
 
-        def strip(y0: float, y1: float, inset: float, depth: float, shorten: float, bucket: MeshBucket, bev: float):
-            cross = outer - sign * (inset + depth * 0.5)
-            cx, cz = (mid, cross) if along_x else (cross, mid)
-            along = length - shorten
-            sx, sz = (along, depth) if along_x else (depth, along)
-            bucket.add_beveled_box(cx, 0.5 * (y0 + y1), cz, sx, y1 - y0, sz, bevel=bev, uv_axis=axis)
+    def insert(along_x, start, end, side):
+        out = 0.767 if along_x else 1.407
+        for bucket, depth, setback, low, high, bevel in [
+            (graphite, 0.034, 0.003, 0.789, 0.797, 0.0012),
+            (trim,     0.038, 0.000, 0.737, 0.791, 0.0025),
+            (bronze,   0.039, 0.002, 0.732, 0.737, 0.0010),
+            (wood,     0.038, 0.003, 0.725, 0.732, 0.0018),
+        ]:
+            rail_box(bucket, along_x, start, end, side, out-setback, depth, low, high, bevel)
 
-        # Crisp dark shadow reveal right under the mahogany top rail
-        strip(0.781, 0.787, 0.003, 0.044, 0.004, graphite, 0.001)
-        # Main prominent champagne-gold side trim band ("插条") matching Joy Q8 proportions
-        strip(0.736, 0.782, -0.002, 0.052, 0.000, trim, 0.0028)
-        # Crisp recessed lower gold lip & shadow groove above the mahogany apron
-        strip(0.730, 0.738, 0.003, 0.048, 0.006, gold, 0.0018)
-        strip(0.725, 0.732, 0.008, 0.044, 0.010, bronze, 0.0012)
+    def apron(along_x, start, end, side):
+        # The lower moulding sweeps up between the leg blocks. The veneer is a
+        # continuous sloping panel seated behind the insert and the gold edge.
+        out = 0.756 if along_x else 1.396
+        facing = (0, 0, side) if along_x else (side, 0, 0)
+        uv_axis = 0 if along_x else 1
+        def point(t, elevation, setback):
+            station = start + t * (end - start)
+            cross = side * (out - setback)
+            return (station, elevation, cross) if along_x else (cross, elevation, station)
+        def section(t):
+            ramp = min(t, 1-t) / 0.10
+            k = min(ramp, 1.0)
+            bottom = 0.574 + 0.034 * k*k*(3-2*k)
+            return [point(t, 0.728, 0.032), point(t, 0.728, 0.0),
+                    point(t, bottom+0.030, 0.005), point(t, bottom+0.028, 0.0025),
+                    point(t, bottom+0.026, 0.0010), point(t, bottom+0.003, 0.0010),
+                    point(t, bottom, 0.0040), point(t, bottom, 0.032)]
+        sections = [section(t) for t in [0, .018, .040, .065, .085, .10, .90, .915, .935, .960, .982, 1]]
+        for a, b in zip(sections, sections[1:]):
+            for i, material in enumerate([wood, wood, bronze, trim, trim, trim, graphite]):
+                normal = (0, 1, 0) if i == 0 else (0, -1, 0) if i == 6 else facing
+                material.add_quad_flat(a[i], b[i], b[i+1], a[i+1], normal, uv_axis)
+            wood.add_quad_flat(a[-1], b[-1], b[0], a[0], tuple(-v for v in facing), uv_axis)
 
-    for s in (-1.0, 1.0):
-        build_upper_gold_band(True, -1.312, -0.078, s)
-        build_upper_gold_band(True, 0.078, 1.312, s)
-        build_upper_gold_band(False, -0.676, 0.676, s)
+    for side in (-1, 1):
+        for start, end in [(-1.246, -0.044), (0.044, 1.246)]:
+            insert(True, start, end, side)
+        insert(False, -0.611, 0.611, side)
+        for start, end in [(-1.138, -0.136), (0.136, 1.138)]:
+            apron(True, start, end, side)
+        apron(False, -0.508, 0.508, side)
 
-    # 3. Main Deep-Mahogany Apron Panels ("大板" & "小板") + Lower Champagne-Gold Valance
-    def build_apron_panel(along_x: bool, start: float, end: float, sign: float):
-        axis = 0 if along_x else 1
-        outer = (0.774 if along_x else 1.409) * sign
-        length = end - start
-        mid = 0.5 * (start + end)
-
-        def part(y0: float, y1: float, out_bump: float, depth: float, shorten: float, bucket: MeshBucket, bev: float):
-            cross = outer + sign * (out_bump - depth * 0.5)
-            cx, cz = (mid, cross) if along_x else (cross, mid)
-            along = length - shorten
-            sx, sz = (along, depth) if along_x else (depth, along)
-            bucket.add_beveled_box(cx, 0.5 * (y0 + y1), cz, sx, y1 - y0, sz, bevel=bev, uv_axis=axis)
-
-        # Clean, smooth, deep dark mahogany main apron face (Y = 0.606 .. 0.736)
-        part(0.606, 0.736, 0.000, 0.048, 0.000, wood, 0.003)
-        # Thin dark bronze pinstripe reveal above lower valance
-        part(0.604, 0.609, 0.002, 0.046, 0.004, bronze, 0.001)
-        # Prominent stepped champagne-gold lower apron skirt / valance (Y = 0.576 .. 0.605)
-        part(0.578, 0.605, 0.005, 0.052, 0.000, trim, 0.003)
-        part(0.572, 0.580, 0.001, 0.046, 0.006, gold, 0.002)
-
-    for s in (-1.0, 1.0):
-        # Long side aprons ("大板") between corner pilasters and middle pilaster
-        build_apron_panel(True, -1.135, -0.140, s)
-        build_apron_panel(True, 0.140, 1.135, s)
-        # End aprons ("小板") between corner pilasters
-        build_apron_panel(False, -0.515, 0.515, s)
-
-    # 4. 6 Vertical Leg Pilaster Blocks ("扣板" at 4 corners & "小扣板" at 2 middle pockets)
-    # Directly above each of the 6 gold legs, cleanly framed with champagne-gold borders!
-    # 4A. Middle Pocket Pilasters ("小扣板") at X = 0.0, Z = +/-0.585
-    for sz in (-1.0, 1.0):
-        # Recessed structural block behind the middle drop net (sits right on top of the middle leg)
-        wood.add_beveled_box(0.0, 0.660, sz * 0.595, 0.285, 0.190, 0.145, bevel=0.004, uv_axis=0)
-        # Lower gold leg-seat collar directly above the middle leg capital
-        trim.add_beveled_box(0.0, 0.568, sz * 0.615, 0.296, 0.022, 0.180, bevel=0.003, uv_axis=0)
-        # Flanking vertical pilaster cheeks on left & right of middle pocket drop net
-        for sx in (-1.0, 1.0):
-            # Vertical mahogany pilaster block
-            wood.add_beveled_box(sx * 0.118, 0.654, sz * 0.742, 0.068, 0.168, 0.088, bevel=0.003, uv_axis=0)
-            # Crisp outer & inner champagne-gold vertical borders framing the mahogany block
-            trim.add_beveled_box(sx * 0.148, 0.654, sz * 0.748, 0.016, 0.174, 0.084, bevel=0.002, uv_axis=0)
-            trim.add_beveled_box(sx * 0.086, 0.654, sz * 0.746, 0.014, 0.172, 0.082, bevel=0.002, uv_axis=0)
-            # Lower stepped gold base moulding of the pilaster cheek
-            trim.add_beveled_box(sx * 0.118, 0.576, sz * 0.746, 0.084, 0.028, 0.094, bevel=0.003, uv_axis=0)
-        # Lower gold apron tie-bar spanning cleanly right below the middle pocket net
-        trim.add_beveled_box(0.0, 0.573, sz * 0.728, 0.296, 0.024, 0.082, bevel=0.003, uv_axis=0)
-
-    # 4B. Corner Pilasters ("扣板") at X = +/-1.16, Z = +/-0.56
-    for sx in (-1.0, 1.0):
-        for sz in (-1.0, 1.0):
-            # Heavy corner structural leg-mounting block sitting cleanly atop each corner leg
-            wood.add_beveled_box(sx * 1.160, 0.662, sz * 0.560, 0.215, 0.194, 0.215, bevel=0.005, uv_axis=0)
-            # Lower gold leg-seat collar directly above corner leg capital
-            trim.add_beveled_box(sx * 1.160, 0.568, sz * 0.560, 0.228, 0.022, 0.228, bevel=0.003, uv_axis=0)
-
-            # Long-side corner pilaster cheek (flanking the corner net along X)
-            wood.add_beveled_box(sx * 1.192, 0.654, sz * 0.740, 0.118, 0.168, 0.090, bevel=0.003, uv_axis=0)
-            trim.add_beveled_box(sx * 1.135, 0.654, sz * 0.746, 0.016, 0.174, 0.086, bevel=0.002, uv_axis=0)
-            trim.add_beveled_box(sx * 1.248, 0.654, sz * 0.742, 0.016, 0.172, 0.084, bevel=0.002, uv_axis=0)
-            trim.add_beveled_box(sx * 1.192, 0.576, sz * 0.744, 0.132, 0.028, 0.096, bevel=0.003, uv_axis=0)
-
-            # End-side corner pilaster cheek (flanking the corner net along Z)
-            wood.add_beveled_box(sx * 1.374, 0.654, sz * 0.568, 0.090, 0.168, 0.112, bevel=0.003, uv_axis=1)
-            trim.add_beveled_box(sx * 1.380, 0.654, sz * 0.514, 0.086, 0.174, 0.016, bevel=0.002, uv_axis=1)
-            trim.add_beveled_box(sx * 1.376, 0.654, sz * 0.622, 0.084, 0.172, 0.016, bevel=0.002, uv_axis=1)
-            trim.add_beveled_box(sx * 1.378, 0.576, sz * 0.568, 0.096, 0.028, 0.126, bevel=0.003, uv_axis=1)
-
-            # Diagonal lower gold bridge connecting the two cheeks underneath the corner net
-            # (keeps the white corner net 100% open & visible above Y = 0.585 while looking rock-solid!)
-            gold.add_beveled_box(sx * 1.255, 0.573, sz * 0.655, 0.155, 0.022, 0.155, bevel=0.004, uv_axis=0)
+        # Veneered leg blocks flank the bag; their narrow metal stiles sit
+        # flush with the panel face, leaving room for the hanging net and cage.
+        for along_x, ranges in [(True, [(-1.265, -1.136), (-.138, -.075),
+                                        (.075, .138), (1.136, 1.265)]),
+                                (False, [(-.621, -.506), (.506, .621)])]:
+            out = .760 if along_x else 1.400
+            for start, end in ranges:
+                rail_box(wood, along_x, start, end, side, out, .078, .555, .730, .003)
+                for edge in [start, end-.006]:
+                    rail_box(trim, along_x, edge, edge+.006, side, out+.001, .018, .556, .727, .001)
+                rail_box(trim, along_x, start, end, side, out+.001, .078, .551, .562, .002)
+        for x in [-1.16, 0.0, 1.16]:
+            z = side * (.585 if x == 0 else .560)
+            wood.add_beveled_box(x, .634, z, .205, .164, .154, bevel=.006)
+            trim.add_beveled_box(x, .557, z, .192, .014, .169, bevel=.003)
+        # Silk-screened enamel nameplate, normal points out of each end rail.
+        rail_box(bronze, False, -.055, .055, side, 1.408, .003, .750, .779, .0012)
+        x = side * 1.4083
+        n = (side, 0, 0)
+        z = side * .053
+        buckets["plate"].add_quad_smooth((x,.751,z), (x,.751,-z), (x,.778,-z), (x,.778,z),
+                                         n,n,n,n, (0,1),(1,1),(1,0),(0,0))
 
     # 5. Six Authentic Joy Q8 Diamond Gold Legs (4 corners + 2 middle legs)
     leg_positions = [
@@ -975,44 +991,44 @@ def build_q8_cabinet() -> dict[str, MeshBucket]:
     # 6A. Twin curved brass ball-return guide rails under each corner pocket sweeping toward the long side
     for sx in (-1.0, 1.0):
         for sz in (-1.0, 1.0):
-            for rail_idx, (y_off, z_off) in enumerate(((0.0, 0.0), (0.014, 0.016))):
+            for y_off, z_off in ((0.0, 0.0), (0.014, 0.016)):
                 pts = [
                     (sx * 1.345, 0.606 + y_off, sz * (0.640 + z_off)),
-                    (sx * 1.358, 0.584 + y_off, sz * (0.715 + z_off)),
-                    (sx * 1.315, 0.574 + y_off, sz * (0.778 + z_off)),
-                    (sx * 1.210, 0.578 + y_off, sz * (0.794 + z_off)),
-                    (sx * 1.055, 0.585 + y_off, sz * (0.790 + z_off)),
-                    (sx * 1.015, 0.596 + y_off, sz * (0.776 + z_off)),
+                    (sx * 1.358, 0.584 + y_off, sz * (0.693 + z_off)),
+                    (sx * 1.315, 0.574 + y_off, sz * (0.756 + z_off)),
+                    (sx * 1.210, 0.578 + y_off, sz * (0.772 + z_off)),
+                    (sx * 1.055, 0.585 + y_off, sz * (0.768 + z_off)),
+                    (sx * 1.015, 0.596 + y_off, sz * (0.754 + z_off)),
                 ]
                 bronze.add_tube(pts, radius=0.0042, sides=10)
             # Vertical brass hanger strap & mounting nut ("滑道螺母")
             bronze.add_tube(
                 [
-                    (sx * 1.020, 0.586, sz * 0.785),
-                    (sx * 1.020, 0.688, sz * 0.782),
-                    (sx * 1.020, 0.700, sz * 0.774),
+                    (sx * 1.020, 0.586, sz * 0.763),
+                    (sx * 1.020, 0.688, sz * 0.760),
+                    (sx * 1.020, 0.700, sz * 0.752),
                 ],
                 radius=0.0038,
                 sides=8,
             )
-            trim.add_turned(sx * 1.020, sz * 0.784, [(0.692, 0.008), (0.706, 0.008)], steps=10)
+            trim.add_turned(sx * 1.020, sz * 0.762, [(0.692, 0.008), (0.706, 0.008)], steps=10)
 
     # 6B. Twin curved brass ball-return guide rails under each middle pocket sweeping toward -X
     for sz in (-1.0, 1.0):
         for y_off, z_off in ((0.0, 0.0), (0.014, 0.015)):
             pts = [
-                (0.055, 0.602 + y_off, sz * (0.742 + z_off)),
-                (0.000, 0.576 + y_off, sz * (0.780 + z_off)),
-                (-0.115, 0.576 + y_off, sz * (0.792 + z_off)),
-                (-0.245, 0.584 + y_off, sz * (0.790 + z_off)),
-                (-0.285, 0.595 + y_off, sz * (0.776 + z_off)),
+                (0.055, 0.602 + y_off, sz * (0.720 + z_off)),
+                (0.000, 0.576 + y_off, sz * (0.758 + z_off)),
+                (-0.115, 0.576 + y_off, sz * (0.770 + z_off)),
+                (-0.245, 0.584 + y_off, sz * (0.768 + z_off)),
+                (-0.285, 0.595 + y_off, sz * (0.754 + z_off)),
             ]
             bronze.add_tube(pts, radius=0.0042, sides=10)
         bronze.add_tube(
             [
-                (-0.280, 0.586, sz * 0.785),
-                (-0.280, 0.688, sz * 0.782),
-                (-0.280, 0.700, sz * 0.774),
+                (-0.280, 0.586, sz * 0.763),
+                (-0.280, 0.688, sz * 0.760),
+                (-0.280, 0.700, sz * 0.752),
             ],
             radius=0.0038,
             sides=8,
@@ -1022,22 +1038,22 @@ def build_q8_cabinet() -> dict[str, MeshBucket]:
     for sz in (-1.0, 1.0):
         for hx in (-0.64, 0.64):
             hook_pts = [
-                (hx, 0.584, sz * 0.770),
-                (hx, 0.562, sz * 0.786),
-                (hx, 0.530, sz * 0.792),
-                (hx, 0.514, sz * 0.806),
-                (hx, 0.518, sz * 0.822),
-                (hx, 0.536, sz * 0.830),
+                (hx, 0.622, sz * 0.748),
+                (hx, 0.562, sz * 0.764),
+                (hx, 0.530, sz * 0.772),
+                (hx, 0.514, sz * 0.784),
+                (hx, 0.518, sz * 0.800),
+                (hx, 0.536, sz * 0.808),
             ]
             bronze.add_tube(hook_pts, radius=0.0042, sides=10)
     for sx in (-1.0, 1.0):
         hook_pts = [
-            (sx * 1.404, 0.584, 0.0),
-            (sx * 1.418, 0.566, 0.0),
-            (sx * 1.422, 0.540, 0.0),
-            (sx * 1.434, 0.526, 0.0),
-            (sx * 1.448, 0.530, 0.0),
-            (sx * 1.454, 0.546, 0.0),
+            (sx * 1.392, 0.622, 0.0),
+            (sx * 1.406, 0.566, 0.0),
+            (sx * 1.410, 0.540, 0.0),
+            (sx * 1.422, 0.526, 0.0),
+            (sx * 1.436, 0.530, 0.0),
+            (sx * 1.442, 0.546, 0.0),
         ]
         bronze.add_tube(hook_pts, radius=0.0038, sides=10)
 
@@ -1124,15 +1140,16 @@ def write_glb(path: Path, buckets: dict[str, MeshBucket], textures: dict[str, di
         return tex_idx
 
     mat_defs = [
-        ("gold", "Champagne gold satin lacquer", 0.0, 0.28),
-        ("trim_gold", "Burnished gold edge", 0.0, 0.22),
+        ("gold", "Champagne gold satin lacquer", 0.32, 0.23),
+        ("trim_gold", "Burnished gold edge", 0.18, 0.24),
         ("bronze", "Antique bronze reveal", 0.0, 0.30),
-        ("mahogany", "Dark mahogany satin veneer", 0.14, 0.32),
+        ("mahogany", "Dark mahogany satin veneer", 0.42, 0.24),
         ("graphite", "Graphite underframe", 0.0, 0.62),
         ("rubber", "Leveller isolation rubber", 0.0, 0.84),
+        ("plate", "Enamel maker plate", 0.24, 0.27),
     ]
 
-    uses_clearcoat = False
+    extensions = set()
     for key, display_name, cc_factor, cc_rough in mat_defs:
         bucket = buckets[key]
         if not bucket.pos:
@@ -1140,29 +1157,24 @@ def write_glb(path: Path, buckets: dict[str, MeshBucket], textures: dict[str, di
 
         tex_set = textures[key]
         col_tex = add_image_tex(tex_set["color"])
-        orm_tex = add_image_tex(tex_set["orm"])
-        nrm_tex = add_image_tex(tex_set["normal"])
-
-        mat_obj = {
-            "name": display_name,
-            "doubleSided": False,
-            "pbrMetallicRoughness": {
-                "baseColorTexture": {"index": col_tex},
-                "metallicRoughnessTexture": {"index": orm_tex},
-                "metallicFactor": 1.0,
-                "roughnessFactor": 1.0,
-            },
-            "occlusionTexture": {"index": orm_tex, "strength": 1.0},
-            "normalTexture": {"index": nrm_tex, "scale": 1.0},
-        }
+        pbr = {"baseColorTexture": {"index": col_tex},
+               "metallicFactor": 0.0 if key in ("mahogany", "rubber", "plate") else 1.0,
+               "roughnessFactor": 1.0 if "orm" in tex_set else 0.42}
+        mat_obj = {"name": display_name, "pbrMetallicRoughness": pbr}
+        if "orm" in tex_set:
+            orm_tex = add_image_tex(tex_set["orm"])
+            pbr["metallicRoughnessTexture"] = {"index": orm_tex}
+            mat_obj["occlusionTexture"] = {"index": orm_tex}
+            mat_obj["normalTexture"] = {"index": add_image_tex(tex_set["normal"])}
+        layers = {}
         if cc_factor > 0.0:
-            uses_clearcoat = True
-            mat_obj["extensions"] = {
-                "KHR_materials_clearcoat": {
-                    "clearcoatFactor": cc_factor,
-                    "clearcoatRoughnessFactor": cc_rough,
-                }
-            }
+            layers["KHR_materials_clearcoat"] = {
+                "clearcoatFactor": cc_factor, "clearcoatRoughnessFactor": cc_rough}
+        if key in ("trim_gold", "bronze"):
+            layers["KHR_materials_anisotropy"] = {"anisotropyStrength": 0.38}
+        if layers:
+            mat_obj["extensions"] = layers
+            extensions.update(layers)
         mat_idx = len(materials)
         materials.append(mat_obj)
 
@@ -1171,6 +1183,10 @@ def write_glb(path: Path, buckets: dict[str, MeshBucket], textures: dict[str, di
         nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-6)
         uv = np.asarray(bucket.uv, dtype=np.float32)
         tan = compute_tangents(pos, nrm, uv)
+
+        vertices = np.column_stack((pos, nrm, uv, tan))
+        _, unique, indices = np.unique(vertices, axis=0, return_index=True, return_inverse=True)
+        pos, nrm, uv, tan = (attribute[unique] for attribute in (pos, nrm, uv, tan))
 
         def add_accessor(arr: np.ndarray, acc_type: str, include_bounds: bool = False) -> int:
             bv_idx = append_bytes(arr.tobytes(), target=34962)
@@ -1192,6 +1208,11 @@ def write_glb(path: Path, buckets: dict[str, MeshBucket], textures: dict[str, di
         uv_acc = add_accessor(uv, "VEC2")
         tan_acc = add_accessor(tan, "VEC4")
 
+        index_data = indices.astype("<u4" if len(pos) > 65535 else "<u2")
+        index_view = append_bytes(index_data.tobytes(), target=34963)
+        index_acc = len(accessors)
+        accessors.append({"bufferView": index_view, "componentType": 5125 if index_data.itemsize == 4 else 5123,
+                          "count": index_data.size, "type": "SCALAR"})
         mesh_idx = len(meshes)
         meshes.append({
             "name": display_name,
@@ -1202,6 +1223,7 @@ def write_glb(path: Path, buckets: dict[str, MeshBucket], textures: dict[str, di
                     "TEXCOORD_0": uv_acc,
                     "TANGENT": tan_acc,
                 },
+                "indices": index_acc,
                 "material": mat_idx,
                 "mode": 4,
             }],
@@ -1225,8 +1247,7 @@ def write_glb(path: Path, buckets: dict[str, MeshBucket], textures: dict[str, di
         "bufferViews": buffer_views,
         "buffers": [{"byteLength": len(bin_blob)}],
     }
-    if uses_clearcoat:
-        gltf["extensionsUsed"] = ["KHR_materials_clearcoat"]
+    gltf["extensionsUsed"] = sorted(extensions)
 
     json_bytes = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
     while len(json_bytes) % 4 != 0:
@@ -1236,7 +1257,7 @@ def write_glb(path: Path, buckets: dict[str, MeshBucket], textures: dict[str, di
     header = struct.pack("<4sII", b"glTF", 2, total_len)
     json_chunk = struct.pack("<I4s", len(json_bytes), b"JSON") + json_bytes
     bin_chunk = struct.pack("<I4s", len(bin_blob), b"BIN\x00") + bytes(bin_blob)
-    path.write_bytes(header + json_chunk + bin_chunk)
+    write_asset(path, header + json_chunk + bin_chunk)
 
     total_tris = sum(len(b.pos) // 3 for b in buckets.values())
     print(f"Wrote {path} ({total_len / 1024:.1f} KB, {total_tris:,} triangles, {len(materials)} materials)")

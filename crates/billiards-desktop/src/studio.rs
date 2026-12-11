@@ -1,19 +1,12 @@
 use std::f32::consts::FRAC_PI_2;
 
 use bevy::{
-    anti_alias::{
-        contrast_adaptive_sharpening::ContrastAdaptiveSharpening, taa::TemporalAntiAliasing,
-    },
     camera::Exposure,
     core_pipeline::tonemapping::{DebandDither, Tonemapping},
     light::{NotShadowCaster, PointLightShadowMap, ShadowFilteringMethod},
     math::Affine2,
     mesh::VertexAttributeValues,
-    pbr::{
-        ContactShadows, DefaultOpaqueRendererMethod, ParallaxMappingMethod,
-        ScreenSpaceAmbientOcclusion, ScreenSpaceAmbientOcclusionQualityLevel,
-        ScreenSpaceReflections,
-    },
+    pbr::DefaultOpaqueRendererMethod,
     post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter},
     prelude::*,
     render::view::{ColorGrading, ColorGradingGlobal, ColorGradingSection},
@@ -33,25 +26,34 @@ pub struct Fixture;
 #[derive(Component)]
 pub struct Ceiling;
 
+/// Marker placed on imported GLTF scene roots whose meshes already have baked
+/// occlusion or sit above/below the playfield and should skip dynamic shadow maps.
+#[derive(Component)]
+pub struct NoShadowTree;
+
 pub fn spawn(
     mut commands: Commands,
     server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    // Deferred opaque pipeline so GTAO, SSR, and Contact Shadows ground every
-    // ball, cushion overhang, milled rail, and Q8 cabinet leg cleanly.
-    commands.insert_resource(DefaultOpaqueRendererMethod::deferred());
-    commands.insert_resource(PointLightShadowMap { size: 2048 });
-    commands.insert_resource(ClearColor(Color::srgb_u8(178, 182, 188)));
+    // Pure Forward PBR + Hardware 2x MSAA:
+    // - Full float32 clearcoat & IOR precision on Aramith phenolic balls and flat mahogany rails
+    // - Zero TAA ghosting on rolling balls or razor-sharp specular highlights
+    // - Half the MSAA framebuffer bandwidth of 4x MSAA with crisp hardware-antialiased edges
+    // - Zero G-buffer / SSR / Ultra-GTAO / ContactShadows full-screen raymarch bloat
+    commands.insert_resource(DefaultOpaqueRendererMethod::forward());
+    commands.insert_resource(PointLightShadowMap { size: 1536 });
+    commands.insert_resource(ClearColor(Color::srgb_u8(38, 42, 48)));
     commands.insert_resource(GlobalAmbientLight {
-        color: Color::srgb_u8(226, 230, 236),
-        brightness: 46.0,
+        color: Color::srgb_u8(240, 242, 246),
+        brightness: 12.0,
         ..default()
     });
 
     commands.spawn((
         Fixture,
+        NoShadowTree,
         WorldAssetRoot(
             server.load(GltfAssetLabel::Scene(0).from_asset("models/training-luminaire.glb")),
         ),
@@ -60,117 +62,80 @@ pub fn spawn(
 
     // Twin overhead tournament RectLights aligned with the fixture diffusers.
     // Crisp neutral-daylight LED bars illuminate the table bed evenly from corner
-    // to corner and paint ShootersPool-style linear specular highlights on balls.
+    // to corner and sculpt sleek linear specular reflections across flat rails and balls.
     for z in [-0.17, 0.17] {
         commands.spawn((
             RectLight {
-                color: Color::srgb_u8(255, 253, 248),
-                intensity: 7400.0,
-                width: 2.08,
+                color: Color::srgb_u8(255, 252, 246),
+                intensity: 9200.0,
+                width: 1.92,
                 height: 0.085,
-                range: 6.4,
+                range: 4.4,
             },
             Transform::from_xyz(0.0, FIXTURE_HEIGHT_M - 0.005, z)
                 .with_rotation(Quat::from_rotation_x(-FRAC_PI_2)),
         ));
     }
 
-    // Single shadow-casting overhead tournament key spotlight providing even
-    // broadcast illumination across the slate bed with crisp grounded shadows.
+    // Single centered overhead shadow-casting spotlight with Castaño 9-tap Gaussian PCF:
+    // casts clean single grounded shadows for balls, cue, and cushions (no double-shadow
+    // artifacts) while halving shadow map rasterization and per-pixel PCF fetches.
     commands.spawn((
         SpotLight {
-            color: Color::srgb_u8(255, 252, 246),
-            intensity: 18_500.0,
+            color: Color::srgb_u8(255, 250, 242),
+            intensity: 13500.0,
             range: 6.2,
-            radius: 0.11,
-            inner_angle: 0.72,
-            outer_angle: 1.18,
+            radius: 0.02,
+            inner_angle: 0.74,
+            outer_angle: 1.24,
             shadow_maps_enabled: true,
-            soft_shadows_enabled: true,
-            contact_shadows_enabled: true,
-            shadow_depth_bias: 0.0010,
-            shadow_normal_bias: 0.36,
+            soft_shadows_enabled: false,
+            shadow_depth_bias: 0.0012,
+            shadow_normal_bias: 0.28,
             ..default()
         },
-        Transform::from_xyz(0.12, FIXTURE_HEIGHT_M - 0.03, -0.10)
-            .looking_at(Vec3::Y * 0.72, Vec3::Z),
+        Transform::from_xyz(0.0, FIXTURE_HEIGHT_M - 0.025, 0.0)
+            .looking_at(Vec3::new(0.0, 0.76, 0.0), Vec3::Z),
     ));
 
-    // Photographic ShootersPool AgX filmic grade: clean white-grey architectural
-    // tonal separation, crisp specular rolloff, and rich emerald championship baize.
     let color_grading = ColorGrading::with_identical_sections(
         ColorGradingGlobal {
-            post_saturation: 1.05,
+            post_saturation: 1.04,
             ..default()
         },
         ColorGradingSection {
-            saturation: 1.02,
-            contrast: 1.04,
-            gamma: 0.99,
-            gain: 1.02,
-            lift: 0.0,
+            contrast: 1.05,
+            ..default()
         },
-    );
-
-    let lighting_effects = (
-        ScreenSpaceAmbientOcclusion {
-            // 4 spp temporally accumulated by TAA: smooth crevice depth at half the GPU cost.
-            quality_level: ScreenSpaceAmbientOcclusionQualityLevel::Low,
-            radius: 0.28,
-            constant_object_thickness: 0.11,
-        },
-        ScreenSpaceReflections {
-            // Keep SSR focused on mirror-polished phenolic balls (~0.02), lacquered
-            // walnut rails, and polished metallic trim; room surfaces use the 512px HDR probe.
-            min_perceptual_roughness: 0.0..0.0,
-            max_perceptual_roughness: 0.14..0.24,
-            edge_fadeout: 0.0..0.06,
-            thickness: 0.07,
-            linear_steps: 14,
-            linear_march_exponent: 1.9,
-            bisection_steps: 2,
-            use_secant: true,
-        },
-        ContactShadows {
-            linear_steps: 6,
-            thickness: 0.030,
-            length: 0.10,
-        },
-        ShadowFilteringMethod::Temporal,
     );
 
     let post_process = (
-        Msaa::Off,
-        TemporalAntiAliasing::default(),
-        ContrastAdaptiveSharpening {
-            enabled: true,
-            sharpening_strength: 0.34,
-            denoise: true,
-        },
+        Msaa::Sample2,
+        ShadowFilteringMethod::Gaussian,
         Bloom {
-            intensity: 0.036,
-            low_frequency_boost: 0.24,
-            low_frequency_boost_curvature: 0.72,
-            high_pass_frequency: 0.88,
+            intensity: 0.014,
+            low_frequency_boost: 0.05,
+            low_frequency_boost_curvature: 0.50,
+            high_pass_frequency: 0.92,
             prefilter: BloomPrefilter {
-                threshold: 1.55,
-                threshold_softness: 0.35,
+                threshold: 2.35,
+                threshold_softness: 0.25,
             },
             composite_mode: BloomCompositeMode::EnergyConserving,
             ..default()
         },
-        Tonemapping::AgX,
+        Tonemapping::TonyMcMapface,
         color_grading,
         DebandDither::Enabled,
     );
 
     commands.spawn((
         Camera3d::default(),
-        Exposure { ev100: 8.60 },
+        Exposure { ev100: 8.20 },
         EnvironmentMapLight {
             diffuse_map: server.load("studio/training-room-diffuse.ktx2"),
             specular_map: server.load("studio/training-room-specular.ktx2"),
-            intensity: 210.0,
+            intensity: 185.0,
             ..default()
         },
         Projection::Perspective(PerspectiveProjection {
@@ -180,10 +145,32 @@ pub fn spawn(
             ..default()
         }),
         Transform::from_xyz(-2.4, 1.7, 0.0).looking_at(Vec3::Y * 0.8, Vec3::Y),
-        lighting_effects,
         post_process,
     ));
     room(&mut commands, &server, &mut meshes, &mut materials);
+}
+
+/// Attaches `NotShadowCaster` once to meshes spawned beneath any `NoShadowTree`
+/// root (e.g. the 63k-tri Q8 cabinet with baked floor AO and the overhead lamp).
+pub fn disable_tree_shadows(
+    mut commands: Commands,
+    added: Query<Entity, (Added<Mesh3d>, Without<NotShadowCaster>)>,
+    parents: Query<&ChildOf>,
+    no_shadow_roots: Query<(), With<NoShadowTree>>,
+) {
+    for entity in &added {
+        let mut cursor = entity;
+        loop {
+            if no_shadow_roots.contains(cursor) {
+                commands.entity(entity).insert(NotShadowCaster);
+                break;
+            }
+            match parents.get(cursor) {
+                Ok(parent) => cursor = parent.parent(),
+                Err(_) => break,
+            }
+        }
+    }
 }
 
 pub fn fixture_visibility(
@@ -295,9 +282,7 @@ fn spawn_box(
     ));
 }
 
-/// Sleek recessed architectural acoustic panel in layered grey tones:
-/// satin anodized-grey aluminum frame, mid-grey acoustic felt backing,
-/// pale weathered grey-ash ribs, brushed silver inlay, and soft cove glow.
+/// Sleek recessed architectural acoustic panel framing the championship gallery.
 #[allow(clippy::too_many_arguments)]
 fn spawn_architectural_panel(
     commands: &mut Commands,
@@ -332,7 +317,6 @@ fn spawn_architectural_panel(
 
     let ft = 0.028;
     let fd = 0.040;
-    // Satin architectural grey aluminum perimeter surround
     part(
         Vec3::new(width, ft, fd),
         Vec3::new(0.0, (height - ft) * 0.5, fd * 0.5),
@@ -354,7 +338,6 @@ fn spawn_architectural_panel(
         frame_mat,
     );
 
-    // Mid-grey matte acoustic interior backing
     let inner_w = width - ft * 2.0;
     let inner_h = height - ft * 2.0;
     part(
@@ -363,7 +346,6 @@ fn spawn_architectural_panel(
         backing_mat,
     );
 
-    // Vertical pale grey-ash architectural ribs inside the recessed bay
     let rib_count = 7;
     let span = inner_w * 0.80;
     for i in 0..rib_count {
@@ -379,7 +361,6 @@ fn spawn_architectural_panel(
         );
     }
 
-    // Minimal brushed-silver architectural centerline & top soft indirect LED lip
     part(
         Vec3::new(inner_w * 0.92, 0.010, 0.006),
         Vec3::new(0.0, 0.0, 0.036),
@@ -398,13 +379,12 @@ fn room(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
 ) {
-    // --- Modern White-Grey & Grey Architectural Billiards Gallery PBR Palette ---
-    // Keep room surfaces free of clearcoat and above the SSR roughness cutoff (0.24)
-    // so SSR and clearcoat stay reserved for the table hero assets (phenolic balls,
-    // milled walnut rails, brass/gold trim), preserving 60+ fps.
+    // --- Crisp, Deep Championship Billiards Club Palette ---
+    // Lower-key architectural room tones keep the brightly lit emerald cloth,
+    // glossy Aramith balls, and dark mahogany Joy Q8 table sharp and vivid.
     let carpet_orm = surface::texture(server, "materials/carpet-orm.ktx2", false);
     let rug_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.98, 0.98, 0.99),
+        base_color: Color::srgb(0.72, 0.74, 0.77),
         base_color_texture: Some(surface::texture(server, "materials/carpet.ktx2", true)),
         normal_map_texture: Some(surface::texture(
             server,
@@ -413,16 +393,9 @@ fn room(
         )),
         metallic_roughness_texture: Some(carpet_orm.clone()),
         occlusion_texture: Some(carpet_orm),
-        depth_map: Some(surface::texture(
-            server,
-            "materials/carpet-depth.ktx2",
-            false,
-        )),
-        parallax_depth_scale: 0.0022,
-        parallax_mapping_method: ParallaxMappingMethod::Occlusion,
         perceptual_roughness: 1.0,
         metallic: 0.0,
-        reflectance: 0.22,
+        reflectance: 0.18,
         uv_transform: Affine2::from_scale(Vec2::new(RUG_X, RUG_Z) / 0.58),
         ..default()
     });
@@ -431,29 +404,29 @@ fn room(
     let plaster_normal = surface::texture(server, "materials/plaster-normal.ktx2", false);
     let plaster_orm = surface::texture(server, "materials/plaster-orm.ktx2", false);
 
-    // Off-white / pale mineral-grey Venetian architectural plaster walls
+    // Refined calm architectural mineral-stone plaster walls (never bright milky fog).
     let plaster = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.99, 0.99, 1.0),
+        base_color: Color::srgb(0.84, 0.85, 0.87),
         base_color_texture: Some(plaster_color.clone()),
         normal_map_texture: Some(plaster_normal.clone()),
         metallic_roughness_texture: Some(plaster_orm.clone()),
         occlusion_texture: Some(plaster_orm.clone()),
         perceptual_roughness: 1.0,
         metallic: 0.0,
-        reflectance: 0.24,
+        reflectance: 0.22,
         ..default()
     });
 
-    // Crisp medium architectural stone-grey micro-cement dado wainscot & bench legs
+    // Deep charcoal-slate micro-cement dado wainscot & bench legs.
     let stone_dado = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.65, 0.67, 0.70),
+        base_color: Color::srgb(0.52, 0.54, 0.58),
         base_color_texture: Some(plaster_color),
         normal_map_texture: Some(plaster_normal),
         metallic_roughness_texture: Some(plaster_orm.clone()),
         occlusion_texture: Some(plaster_orm),
         perceptual_roughness: 1.0,
         metallic: 0.0,
-        reflectance: 0.28,
+        reflectance: 0.24,
         ..default()
     });
 
@@ -461,89 +434,88 @@ fn room(
     let oak_normal = surface::texture(server, "materials/oak-normal.ktx2", false);
     let oak_orm = surface::texture(server, "materials/oak-orm.ktx2", false);
 
-    // Pale weathered grey-ash architectural timber for slats, sills, ledges, and cue rack
+    // Warm smoked-ash architectural timber for slats, sills, ledges, and cue rack.
     let light_ash_grey = materials.add(StandardMaterial {
-        base_color: Color::srgb(1.0, 1.0, 1.0),
+        base_color: Color::srgb(0.78, 0.76, 0.73),
         base_color_texture: Some(oak_color.clone()),
         normal_map_texture: Some(oak_normal.clone()),
         metallic_roughness_texture: Some(oak_orm.clone()),
         occlusion_texture: Some(oak_orm.clone()),
         perceptual_roughness: 1.0,
         metallic: 0.0,
-        reflectance: 0.38,
+        reflectance: 0.32,
         ..default()
     });
 
-    // Staggered weathered silver-grey ash perimeter floorboards
+    // Staggered smoked-walnut / dark-ash perimeter floorboards.
     let hardwood_floor = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.90, 0.91, 0.93),
+        base_color: Color::srgb(0.72, 0.71, 0.70),
         base_color_texture: Some(oak_color),
         normal_map_texture: Some(oak_normal),
         metallic_roughness_texture: Some(oak_orm.clone()),
         occlusion_texture: Some(oak_orm),
-        perceptual_roughness: 0.90,
+        perceptual_roughness: 0.88,
         metallic: 0.0,
-        reflectance: 0.44,
+        reflectance: 0.36,
         ..default()
     });
 
-    // Dark walnut cue butt finish on the wall cue rack (natural wood contrast)
+    // Dark walnut cue butt finish on the wall cue rack.
     let cue_walnut = materials.add(StandardMaterial {
-        base_color: Color::srgb_u8(68, 42, 26),
-        perceptual_roughness: 0.30,
+        base_color: Color::srgb_u8(62, 36, 22),
+        perceptual_roughness: 0.28,
         metallic: 0.0,
         ..default()
     });
 
-    // Satin anodized architectural medium-grey aluminum for baseboards, pilasters, and mullions
+    // Crisp dark anodized charcoal-aluminum for baseboards, pilasters, and mullions.
     let graphite_trim = materials.add(StandardMaterial {
-        base_color: Color::srgb_u8(130, 134, 141),
+        base_color: Color::srgb_u8(84, 88, 96),
         perceptual_roughness: 0.36,
         metallic: 0.68,
         ..default()
     });
 
-    // Soft medium dove-grey acoustic felt backing behind the fluted grey-ash slats
+    // Deep charcoal acoustic felt backing behind the fluted timber slats.
     let acoustic_felt = materials.add(StandardMaterial {
-        base_color: Color::srgb_u8(152, 156, 162),
+        base_color: Color::srgb_u8(90, 94, 102),
         perceptual_roughness: 0.96,
         metallic: 0.0,
-        reflectance: 0.16,
+        reflectance: 0.14,
         ..default()
     });
 
-    // Crisp alabaster white-grey coffered ceiling
+    // Quiet architectural slate coffered ceiling so reflections stay crisp and deep.
     let ceiling_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb_u8(228, 231, 235),
+        base_color: Color::srgb_u8(162, 166, 174),
         perceptual_roughness: 0.92,
         metallic: 0.0,
-        reflectance: 0.22,
+        reflectance: 0.18,
         ..default()
     });
 
-    // Brushed satin silver-aluminum architectural inlay strips
+    // Brushed satin silver-aluminum architectural inlay strips.
     let satin_silver = materials.add(StandardMaterial {
-        base_color: Color::srgb_u8(204, 208, 214),
+        base_color: Color::srgb_u8(176, 180, 188),
         perceptual_roughness: 0.26,
         metallic: 0.90,
         ..default()
     });
 
-    // Soft overcast daylight architectural glazing (cool misty pale-grey sky,
-    // satin roughness above SSR threshold so windows stay bright without harsh glare)
+    // Clear architectural twilight glazing (cool dusk blue-slate, zero foggy glare).
     let daylight_glass = materials.add(StandardMaterial {
-        base_color: Color::srgb_u8(212, 217, 224),
-        emissive: LinearRgba::new(0.58, 0.62, 0.68, 1.0),
-        perceptual_roughness: 0.30,
+        base_color: Color::srgb_u8(176, 190, 208),
+        emissive: LinearRgba::new(0.42, 0.48, 0.56, 1.0),
+        perceptual_roughness: 0.24,
         metallic: 0.0,
-        reflectance: 0.50,
+        reflectance: 0.45,
         ..default()
     });
 
-    // Clean architectural neutral-warm 3500K linear cove LED strips
+    // Restrained warm 3200K linear architectural cove LED strips.
     let cove_glow = materials.add(StandardMaterial {
-        base_color: Color::srgb_u8(252, 248, 242),
-        emissive: LinearRgba::new(1.25, 1.18, 1.06, 1.0),
+        base_color: Color::srgb_u8(248, 240, 226),
+        emissive: LinearRgba::new(1.35, 1.24, 1.08, 1.0),
         perceptual_roughness: 0.38,
         metallic: 0.0,
         ..default()
@@ -551,7 +523,7 @@ fn room(
 
     let upholstery_orm = surface::texture(server, "materials/upholstery-orm.ktx2", false);
     let upholstery = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.84, 0.86, 0.89),
+        base_color: Color::srgb(0.72, 0.74, 0.78),
         base_color_texture: Some(surface::texture(
             server,
             "materials/upholstery-color.ktx2",
@@ -566,7 +538,7 @@ fn room(
         occlusion_texture: Some(upholstery_orm),
         perceptual_roughness: 1.0,
         metallic: 0.0,
-        reflectance: 0.24,
+        reflectance: 0.20,
         ..default()
     });
 
@@ -586,12 +558,12 @@ fn room(
     });
 
     let chalk_blue = materials.add(StandardMaterial {
-        base_color: Color::srgb_u8(42, 98, 128),
+        base_color: Color::srgb_u8(38, 92, 124),
         perceptual_roughness: 0.94,
         ..default()
     });
 
-    // --- 1. Coplanar Layered Floor (y = 0.0): Dove-Grey Carpet + Weathered Grey-Ash Planks ---
+    // --- 1. Coplanar Layered Floor (y = 0.0): Slate Carpet + Smoked Ash Planks ---
     commands.spawn((
         Mesh3d(meshes.add(with_tangents(
             Plane3d::default().mesh().size(RUG_X, RUG_Z).build(),
@@ -608,7 +580,6 @@ fn room(
         (side_x, RUG_Z, Vec3::new(-(RUG_X + side_x) * 0.5, 0.0, 0.0)),
         (side_x, RUG_Z, Vec3::new((RUG_X + side_x) * 0.5, 0.0, 0.0)),
     ] {
-        // 6 staggered planks per 0.84m tile -> authentic 14 cm x 144 cm floorboards
         commands.spawn((
             Mesh3d(meshes.add(floor_patch(w, d, 1.44, 0.84))),
             MeshMaterial3d(hardwood_floor.clone()),
@@ -617,7 +588,7 @@ fn room(
         ));
     }
 
-    // Flush brushed satin-silver aluminum border inlay framing the dove-grey carpet
+    // Flush brushed satin-silver aluminum border inlay framing the carpet
     let border_w = 0.022;
     for (size, pos) in [
         (
@@ -645,7 +616,7 @@ fn room(
         ));
     }
 
-    // --- 2. Off-White Plaster Walls (+X, -X, +Z) with Stone-Grey Architectural Dado ---
+    // --- 2. Plaster Walls (+X, -X, +Z) with Charcoal Architectural Dado ---
     let half_x = ROOM_X * 0.5;
     let half_z = ROOM_Z * 0.5;
     let build_wainscot_wall = |commands: &mut Commands,
@@ -686,9 +657,7 @@ fn room(
                 pos,
             );
         };
-        // Full off-white mineral plaster wall
         place(commands, meshes, 0.0, ROOM_H, -0.05, 0.10, 1.45, &plaster);
-        // Satin medium-graphite baseboard plinth
         place(
             commands,
             meshes,
@@ -699,7 +668,6 @@ fn room(
             0.80,
             &graphite_trim,
         );
-        // Architectural stone-grey micro-cement dado wainscot
         place(
             commands,
             meshes,
@@ -710,7 +678,6 @@ fn room(
             1.15,
             &stone_dado,
         );
-        // Slim brushed-silver reveal inlay directly beneath the dado cap
         place(
             commands,
             meshes,
@@ -721,7 +688,6 @@ fn room(
             0.80,
             &satin_silver,
         );
-        // Pale grey-ash dado cap ledge
         place(
             commands,
             meshes,
@@ -734,12 +700,10 @@ fn room(
         );
     };
 
-    // East (+X), West (-X), and South (+Z) walls
     build_wainscot_wall(commands, meshes, false, ROOM_Z, half_x, -1.0);
     build_wainscot_wall(commands, meshes, false, ROOM_Z, -half_x, 1.0);
     build_wainscot_wall(commands, meshes, true, ROOM_X, half_z, -1.0);
 
-    // Corner architectural grey-aluminum pilasters framing the gallery volume
     for sx in [-1.0, 1.0] {
         for sz in [-1.0, 1.0] {
             spawn_box(
@@ -754,7 +718,7 @@ fn room(
         }
     }
 
-    // --- 3. North (-Z) Soft-Daylight Architectural Gallery Window Wall ---
+    // --- 3. North (-Z) Architectural Gallery Window Wall ---
     let win_z = -half_z;
     let sill_y = 0.56;
     let head_y = 3.02;
@@ -820,7 +784,6 @@ fn room(
         );
     }
 
-    // Overcast daylight misty-grey glazing with satin graphite-grey mullions
     for (x0, x1) in bays {
         let cx = (x0 + x1) * 0.5;
         let w = x1 - x0;
@@ -835,7 +798,6 @@ fn room(
             NotShadowCaster,
         ));
 
-        // Clean architectural header valance glow tucked under the window head
         commands.spawn((
             Mesh3d(meshes.add(box_mesh(Vec3::new(w - 0.08, 0.022, 0.016), 1.0, false))),
             MeshMaterial3d(cove_glow.clone()),
@@ -877,10 +839,9 @@ fn room(
         }
     }
 
-    // --- 4. East Feature Wall (+X): Pale Grey-Ash Slats, Dove-Grey Banquette, Acoustic Bay & Cue Rack ---
+    // --- 4. East Feature Wall (+X): Timber Slats, Banquette, Acoustic Bay & Cue Rack ---
     let wall_x = half_x;
 
-    // Mid-slate acoustic felt backing behind the fluted grey-ash slat wall
     spawn_box(
         commands,
         meshes,
@@ -899,7 +860,6 @@ fn room(
             NotShadowCaster,
         ));
     }
-    // Satin graphite header & continuous neutral-warm linear grazing LED strip above slats
     spawn_box(
         commands,
         meshes,
@@ -916,7 +876,6 @@ fn room(
         NotShadowCaster,
     ));
 
-    // Low-profile architectural gallery banquette (stone-grey base + heathered dove-grey seating)
     for z in [-2.60, -0.86] {
         spawn_box(
             commands,
@@ -958,7 +917,6 @@ fn room(
         );
     }
 
-    // Architectural grey aluminum & pale ash acoustic bay
     spawn_architectural_panel(
         commands,
         meshes,
@@ -973,7 +931,6 @@ fn room(
         &cove_glow,
     );
 
-    // Wall-mounted pale grey-ash & brushed-silver cue rack + tournament cues + chalk
     let rack_rail = meshes.add(box_mesh(Vec3::new(0.10, 0.072, 0.82), 0.60, false));
     for y in [0.18, 1.24] {
         commands.spawn((
@@ -1055,7 +1012,6 @@ fn room(
         );
     }
 
-    // West (-X) wall: fluted pale grey-ash acoustic wall & daylight architectural clerestory
     spawn_box(
         commands,
         meshes,
@@ -1114,7 +1070,7 @@ fn room(
         ));
     }
 
-    // --- 6. Soft Alabaster White-Grey Coffered Architectural Ceiling (Hidden in Overview) ---
+    // --- 6. Coffered Architectural Ceiling (Hidden in Overview) ---
     let ceiling_root = commands
         .spawn((Ceiling, Transform::default(), Visibility::Inherited))
         .id();
@@ -1180,58 +1136,50 @@ fn room(
         spawn_ceiling_part(size, pos, &cove_glow);
     }
 
-    // --- 7. Focused Gallery Wall Washers & Compact Cabinet Fill (Zero Extra Shadows) ---
-    // Clean neutral-white architectural spots gently model the off-white plaster,
-    // pale grey-ash slats, and stone-grey dado while keeping light clusters lean.
+    // --- 7. Restrained Architectural Accents (Zero Extra Shadows, Lean Light Cluster) ---
+    // Warm architectural wall washers model the slats and cue rack without washing out
+    // the table's contrast, while a gentle cool window fill models the Q8 diamond legs.
     for (eye, target, color, intensity, range) in [
         (
-            Vec3::new(wall_x - 1.15, 2.80, -1.73),
-            Vec3::new(wall_x, 1.00, -1.73),
-            Color::srgb_u8(252, 250, 248),
-            6800.0,
-            4.5,
+            Vec3::new(wall_x - 1.25, 2.85, -1.60),
+            Vec3::new(wall_x, 1.10, -1.60),
+            Color::srgb_u8(255, 242, 226),
+            5800.0,
+            4.8,
         ),
         (
-            Vec3::new(wall_x - 1.15, 2.75, 1.25),
-            Vec3::new(wall_x, 1.00, 1.25),
-            Color::srgb_u8(252, 250, 248),
-            6400.0,
-            4.5,
+            Vec3::new(wall_x - 1.25, 2.75, 1.55),
+            Vec3::new(wall_x, 1.05, 1.55),
+            Color::srgb_u8(255, 244, 228),
+            5400.0,
+            4.8,
         ),
         (
-            Vec3::new(0.0, 2.75, half_z - 1.20),
-            Vec3::new(0.0, 1.05, half_z),
-            Color::srgb_u8(250, 249, 247),
-            5600.0,
-            4.5,
+            Vec3::new(-2.1, 2.35, win_z + 0.25),
+            Vec3::new(0.0, 0.55, 0.0),
+            Color::srgb_u8(224, 235, 252),
+            13500.0,
+            8.5,
+        ),
+        (
+            Vec3::new(0.8, 2.20, half_z - 0.35),
+            Vec3::new(0.0, 0.55, 0.0),
+            Color::srgb_u8(250, 242, 232),
+            7200.0,
+            8.0,
         ),
     ] {
         commands.spawn((
             SpotLight {
                 color,
                 intensity,
-                radius: 0.18,
+                radius: 0.22,
                 range,
-                inner_angle: 0.48,
-                outer_angle: 1.18,
+                inner_angle: 0.52,
+                outer_angle: 1.16,
                 ..default()
             },
             Transform::from_translation(eye).looking_at(target, Vec3::Y),
-        ));
-    }
-
-    // Compact low-level daylight bounce proxies below bed height so the Q8
-    // varnished wood cabinet aprons and brushed-gold legs sit cleanly in the bright gallery.
-    for z in [-1.85, 1.85] {
-        commands.spawn((
-            PointLight {
-                color: Color::srgb_u8(242, 245, 250),
-                intensity: 1050.0,
-                range: 3.2,
-                radius: 0.35,
-                ..default()
-            },
-            Transform::from_xyz(0.0, 0.58, z),
         ));
     }
 }
