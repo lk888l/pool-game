@@ -138,13 +138,6 @@ pub fn spawn(
             intensity: 185.0,
             ..default()
         },
-        Projection::Perspective(PerspectiveProjection {
-            fov: 46_f32.to_radians(),
-            near: 0.035,
-            far: 22.0,
-            ..default()
-        }),
-        Transform::from_xyz(-2.4, 1.7, 0.0).looking_at(Vec3::Y * 0.8, Vec3::Y),
         post_process,
     ));
     room(&mut commands, &server, &mut meshes, &mut materials);

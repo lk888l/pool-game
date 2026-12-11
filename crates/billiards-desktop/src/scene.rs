@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, io, path::Path};
 
-use bevy::{ecs::system::SystemParam, light::NotShadowCaster, prelude::*};
+use bevy::{camera::ScalingMode, ecs::system::SystemParam, light::NotShadowCaster, prelude::*};
 use billiards_domain::{BallRole, TableSpec};
 use billiards_game::{Session, SessionPhase};
 use billiards_sim::SimState;
@@ -414,14 +414,59 @@ pub fn update_balls(
     }
 }
 
+fn view_projection(table: &TableSpec, overview: bool) -> Projection {
+    const NEAR_M: f32 = 0.035;
+    const FAR_M: f32 = 22.0;
+    if overview {
+        // Fit the timber, not just the playing bed. AutoMin adds space on the
+        // non-limiting axis when the viewport changes, without stretching it.
+        // The two-line HUD cards above need more clearance than the hint below.
+        const TOP: f32 = 0.085;
+        const BOTTOM: f32 = 0.055;
+        let frame = surface::outer_rail_size(table) / Vec2::new(0.90, 1.0 - TOP - BOTTOM);
+        Projection::Orthographic(OrthographicProjection {
+            viewport_origin: Vec2::new(0.5, (1.0 - TOP + BOTTOM) * 0.5),
+            scaling_mode: ScalingMode::AutoMin {
+                min_width: frame.x,
+                min_height: frame.y,
+            },
+            near: NEAR_M,
+            far: FAR_M,
+            ..OrthographicProjection::default_3d()
+        })
+    } else {
+        Projection::Perspective(PerspectiveProjection {
+            fov: 46_f32.to_radians(),
+            near: NEAR_M,
+            far: FAR_M,
+            ..default()
+        })
+    }
+}
+
+fn view_pose(table: &TableSpec, anchor: Vec3, controls: &Controls) -> Transform {
+    if controls.overview {
+        return Transform::from_xyz(0.0, table.height_m + 2.0, 0.0)
+            .looking_to(Vec3::NEG_Y, Vec3::NEG_Z);
+    }
+    let direction = controls.direction();
+    let (rise, run) = controls.elevation.sin_cos();
+    let eye = anchor + (Vec3::Y * rise - direction * run) * controls.distance;
+    // Keep the ball at the same screen height when the player scrolls in or out.
+    let target = anchor + direction * (controls.distance * 0.4);
+    Transform::from_translation(eye).looking_at(target, Vec3::Y)
+}
+
+type PlayerCamera = (With<Camera3d>, Without<Cue>);
+
 pub fn update_view(
     session: Res<Session>,
     controls: Res<Controls>,
     sim: Res<SimState>,
-    window: Single<&Window>,
-    camera: Single<&mut Transform, (With<Camera3d>, Without<Cue>)>,
+    camera: Single<(&mut Transform, &mut Projection), PlayerCamera>,
     cue: Single<(&mut Transform, &mut Visibility), With<Cue>>,
     mut anchor: Local<Vec3>,
+    mut last_view: Local<Option<(bool, u64)>>,
 ) {
     let setup = session.setup();
     let table = &setup.table;
@@ -436,31 +481,101 @@ pub fn update_view(
         .get(&cue_ball.id)
         .map_or(cue_ball.position, |ball| ball.position);
     let ball = Vec3::new(pos.x, table.height_m + table.ball_radius_m, pos.z);
-    let direction = controls.direction();
     let ready = session.phase() == SessionPhase::Ready;
     if ready || *anchor == Vec3::ZERO {
         *anchor = ball;
     }
-    let mut camera = camera.into_inner();
-    if controls.overview {
-        let aspect = (window.width() / window.height().max(1.0)).max(0.2);
-        let distance = (table.width_m + 0.42).max((table.length_m + 0.48) / aspect) * 1.40;
-        let target = Vec3::Y * table.height_m;
-        *camera = Transform::from_translation(target + Vec3::new(0.0, distance, distance * 0.14))
-            .looking_at(target, Vec3::Y);
-    } else {
-        let eye = *anchor - direction * (controls.distance * controls.elevation.cos())
-            + Vec3::Y * (controls.distance * controls.elevation.sin());
-        *camera = Transform::from_translation(eye).looking_at(*anchor + direction * 0.39, Vec3::Y);
+    let (mut camera, mut projection) = camera.into_inner();
+    let view = (controls.overview, session.generation());
+    if *last_view != Some(view) {
+        *projection = view_projection(table, controls.overview);
+        *last_view = Some(view);
     }
+    *camera = view_pose(table, *anchor, &controls);
     let (mut cue, mut visible) = cue.into_inner();
     *visible = if ready && !controls.overview {
         Visibility::Visible
     } else {
         Visibility::Hidden
     };
-    let axis = (direction - Vec3::Y * 0.065).normalize();
+    let axis = (controls.direction() - Vec3::Y * 0.065).normalize();
     cue.translation =
         ball - axis * (table.ball_radius_m + 0.009 + controls.withdrawal().unwrap_or(0.0));
     cue.rotation = Quat::from_rotation_arc(Vec3::Y, axis);
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    fn table() -> TableSpec {
+        ron::from_str(include_str!("../../../assets/tables/chinese-nine-foot.ron")).unwrap()
+    }
+
+    fn clip_from_world(table: &TableSpec, ball: Vec3, controls: &Controls, viewport: Vec2) -> Mat4 {
+        let mut projection = view_projection(table, controls.overview);
+        projection.update(viewport.x, viewport.y);
+        projection.get_clip_from_view() * view_pose(table, ball, controls).to_matrix().inverse()
+    }
+
+    #[test]
+    fn default_address_frames_the_ball_and_far_rail() {
+        let table = table();
+        let mut controls = Controls::default();
+        let viewport = Vec2::new(1920.0, 1080.0);
+        let ball = Vec3::new(
+            -table.length_m / 4.0,
+            table.height_m + table.ball_radius_m,
+            0.0,
+        );
+        let clip = clip_from_world(&table, ball, &controls, viewport);
+        let center = clip.project_point3(ball);
+        let edge = clip.project_point3(ball + Vec3::Z * table.ball_radius_m);
+        let ball_diameter_in_frame_heights = (edge.x - center.x).abs() * viewport.x / viewport.y;
+        assert!((0.07..0.10).contains(&ball_diameter_in_frame_heights));
+        assert!((-0.5..-0.1).contains(&center.y));
+        for z in [-table.width_m / 2.0, table.width_m / 2.0] {
+            let far = clip.project_point3(Vec3::new(table.length_m / 2.0, ball.y, z));
+            assert!(far.x.abs() < 1.0 && (center.y..1.0).contains(&far.y));
+        }
+        for distance in [0.65, 2.60] {
+            controls.distance = distance;
+            let zoomed = clip_from_world(&table, ball, &controls, viewport).project_point3(ball);
+            assert!((zoomed.y - center.y).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn overview_fits_the_outer_rails_at_one_scale_on_both_axes() {
+        let mut table = table();
+        let mut controls = Controls::default();
+        controls.overview = true;
+        for length in [table.length_m, 3.1] {
+            table.length_m = length;
+            let outer = surface::outer_rail_size(&table);
+            for (w, h) in [
+                (1920.0, 1080.0),
+                (1024.0, 768.0),
+                (3440.0, 1440.0),
+                (720.0, 1280.0),
+            ] {
+                let viewport = Vec2::new(w, h);
+                let clip = clip_from_world(&table, Vec3::ZERO, &controls, viewport);
+                let corner = Vec3::new(outer.x / 2.0, table.height_m, -outer.y / 2.0);
+                let top_right = clip.project_point3(corner).truncate();
+                let bottom_left = clip
+                    .project_point3(Vec3::new(-corner.x, corner.y, -corner.z))
+                    .truncate();
+                assert!(top_right.max_element() < 1.0 && bottom_left.min_element() > -1.0);
+                let coverage = (top_right - bottom_left) * 0.5;
+                assert!(
+                    coverage.min_element() > 0.0 && (0.85..0.91).contains(&coverage.max_element())
+                );
+                let px_per_m = coverage * viewport / outer;
+                assert!((px_per_m.x / px_per_m.y - 1.0).abs() < 1e-5);
+                let at_ball_height = clip.project_point3(corner + Vec3::Y * table.ball_radius_m);
+                assert!((at_ball_height.truncate() - top_right).length() < 1e-5);
+            }
+        }
+    }
 }

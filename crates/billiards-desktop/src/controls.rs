@@ -7,8 +7,9 @@ use bevy::{
 use billiards_domain::{Point, ShotCommand};
 use billiards_game::{Session, SessionPhase};
 
-const DEFAULT_ELEVATION: f32 = 0.54;
-const DEFAULT_DISTANCE: f32 = 1.60;
+// At address the eye is about 0.80 m behind the cue ball and 0.35 m above the cloth.
+const DEFAULT_ELEVATION: f32 = 22.0_f32.to_radians();
+const DEFAULT_DISTANCE: f32 = 0.86;
 
 /// Distances are metres along the horizontal cue axis. The timer is used only
 /// for converting the player's forward hand motion into a cue speed.

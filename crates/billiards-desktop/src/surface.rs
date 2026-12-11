@@ -18,6 +18,8 @@ use crate::{
 const RAIL_CROWN: f32 = 0.052;
 const HIDE_CROWN: f32 = RAIL_CROWN - 0.0007;
 // Plan dimensions from the *straight nose*, not widths measured along the sloping cloth.
+const END_RAIL_RUN: f32 = 0.140;
+const SIDE_RAIL_RUN: f32 = 0.135;
 const CLOTH_RUN: f32 = 0.060;
 const SHOULDER_RUN: f32 = 0.008;
 const SHOULDER_Y: f32 = 0.0405;
@@ -264,6 +266,13 @@ fn point(p: Point, y: f32) -> Vec3 {
     Vec3::new(p.x, y, p.z)
 }
 
+pub fn outer_rail_size(table: &TableSpec) -> Vec2 {
+    Vec2::new(
+        table.length_m + 2.0 * END_RAIL_RUN,
+        table.width_m + 2.0 * SIDE_RAIL_RUN,
+    )
+}
+
 struct RailTop {
     seam: [Vec3; 2], // At bed height, for offsets shared by cloth, wood and pocket hide.
     axis: Vec3,
@@ -284,7 +293,11 @@ impl RailTop {
         let offset = outward * (nose + CLOTH_RUN);
         // The leather laps the ends, not the full width of a second cushion facing.
         let lap = axis * 0.010;
-        let total_run = if outward.x.abs() > 0.5 { 0.140 } else { 0.135 };
+        let total_run = if outward.x.abs() > 0.5 {
+            END_RAIL_RUN
+        } else {
+            SIDE_RAIL_RUN
+        };
         Self {
             seam: [a + offset + lap, b + offset - lap],
             axis,

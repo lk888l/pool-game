@@ -248,7 +248,22 @@ pub fn refresh(
             }
             Label::Phase => phase_label(&lang, &controls, session.phase()).to_owned(),
             Label::Readout => readout(&lang, &controls, &session),
-            Label::Hint => hint(&lang, &controls, session.phase()).to_owned(),
+            Label::Hint => {
+                let hint = hint(&lang, &controls, session.phase());
+                if controls.overview && controls.engaged && !controls.help {
+                    let table = &session.setup().table;
+                    format!(
+                        "{} {:.0} × {:.0} mm  ·  {} Ø{:.2} mm     |     {hint}",
+                        lang.text("库鼻内沿", "Playing area"),
+                        table.length_m * 1000.0,
+                        table.width_m * 1000.0,
+                        lang.text("球", "Ball"),
+                        table.ball_radius_m * 2000.0,
+                    )
+                } else {
+                    hint.to_owned()
+                }
+            }
         };
         if text.0 != value {
             text.0 = value;
