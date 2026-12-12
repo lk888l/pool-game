@@ -10,8 +10,9 @@ use bevy::{
     window::{CursorGrabMode, CursorOptions, PrimaryWindow},
     winit::WinitSettings,
 };
-use billiards_domain::{BallRole, FactKind};
+use billiards_domain::{BallRole, FactKind, Point};
 use billiards_game::{Session, SessionPhase};
+use billiards_sim::SimState;
 use std::{fs, path::PathBuf};
 
 pub struct VisualReview;
@@ -21,7 +22,18 @@ impl Plugin for VisualReview {
             .init_resource::<Review>()
             // Inject a single frame of input after the platform events, before
             // both the settings UI and the normal cue controls can consume it.
-            .add_systems(PreUpdate, input.after(bevy::input::InputSystems))
+            .add_systems(
+                PreUpdate,
+                (
+                    input,
+                    free_play,
+                    #[cfg(feature = "review-spin")]
+                    spin_review,
+                )
+                    .chain()
+                    .after(bevy::input::InputSystems)
+                    .before(bevy::ui::UiSystems::Focus),
+            )
             .add_systems(Update, review_view.after(scene::update_view))
             .add_systems(Last, release_pointer);
         if app.world().resource::<Review>().mode == "views" {
@@ -100,8 +112,305 @@ fn frame(commands: &mut Commands, review: &Review, name: String) {
 
 fn release_pointer(mut win: Single<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>) {
     win.0.focused = false;
+    // Never forward a simulated cursor position to the desktop.
+    win.0.set_cursor_position(None);
     win.1.grab_mode = CursorGrabMode::None;
     win.1.visible = true;
+}
+
+// Use the rendered camera and actual UI hit test, including the tray label's
+// computed position. Do not directly edit the table or synthesize pocket facts.
+fn free_play(
+    mut review: ResMut<Review>,
+    mut window: Single<&mut Window, With<PrimaryWindow>>,
+    camera: Single<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>,
+    captions: Query<(&Text, &UiGlobalTransform)>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut buttons: ResMut<ButtonInput<MouseButton>>,
+    mut motion: ResMut<AccumulatedMouseMotion>,
+    mut controls: ResMut<controls::Controls>,
+    session: Res<Session>,
+    sim: Res<SimState>,
+    mut cue_before_shuffle: Local<Option<Point>>,
+    mut commands: Commands,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if review.mode != "free" || !review.full_size || review.elapsed < 8. {
+        return;
+    }
+    keys.reset_all();
+    let mut drag = |p: Point, down| {
+        let at = Vec3::new(p.x, 0.83, p.z);
+        window.set_cursor_position(Some(camera.0.world_to_viewport(camera.1, at).unwrap()));
+        if down {
+            buttons.press(MouseButton::Left);
+        } else {
+            buttons.release(MouseButton::Left);
+        }
+    };
+    let cue = sim.balls["cue"].position;
+    let target = &sim.balls["9"];
+    let start = Point::new(0., 0.28);
+    let object = Point::new(0., 0.46);
+    // Move well beyond the click tolerance from the previous shot's stop point.
+    let scratch = Point::new(0., 0.55);
+    match review.snapshots {
+        0 => {
+            assert_eq!(session.practice_count(), 1);
+            assert_eq!(sim.balls.len(), 16);
+            frame(&mut commands, &review, "free-opening".into());
+        }
+        1 => buttons.press(MouseButton::Left),
+        2 => motion.delta = Vec2::new(80., -160.),
+        3 => {
+            assert_eq!(controls.yaw, 0.);
+            let Projection::Perspective(lens) = &*camera.2 else {
+                panic!("lost cue view")
+            };
+            assert!((22.0..23.0).contains(&lens.fov.to_degrees()));
+            frame(&mut commands, &review, "free-zoom".into());
+        }
+        4 => buttons.release(MouseButton::Left),
+        5 => keys.press(KeyCode::KeyM),
+        6 => {
+            motion.delta = Vec2::new(80., -120.);
+            frame(&mut commands, &review, "free-move".into());
+        }
+        7 => keys.press(KeyCode::KeyM),
+        8 => {
+            assert!(!controls.overview && (cue - Point::new(-0.46, 0.12)).length() < 0.0001);
+            keys.press(KeyCode::KeyO);
+        }
+        9 => drag(cue, true),
+        10 => drag(start, false),
+        11 => drag(target.position, true),
+        12 => drag(object, false),
+        13 => {
+            assert!(
+                (cue - start).length() < 0.0001 && (target.position - object).length() < 0.0001
+            );
+            controls.yaw = std::f32::consts::FRAC_PI_2;
+            keys.press(KeyCode::KeyT);
+        }
+        14 | 21 if session.phase() == SessionPhase::InMotion => return,
+        14 => {
+            assert!(target.pocketed && session.phase() == SessionPhase::Ready);
+            frame(&mut commands, &review, "free-pocket".into());
+        }
+        15 => {
+            let (_, pose) = captions.iter().find(|(text, _)| text.0 == "9").unwrap();
+            window.set_cursor_position(Some(pose.translation));
+            buttons.press(MouseButton::Left);
+        }
+        16 => {
+            drag(Point::default(), true);
+            frame(&mut commands, &review, "free-drag".into());
+        }
+        17 => drag(Point::default(), false),
+        18 => {
+            assert!(!target.pocketed && target.position.length() < 0.0001);
+            drag(cue, true);
+        }
+        19 => drag(scratch, false),
+        20 => {
+            assert!(
+                (cue - scratch).length() < 0.0001,
+                "unexpected cue position {cue:?}"
+            );
+            keys.press(KeyCode::KeyT);
+        }
+        21 => {
+            assert!(
+                session
+                    .last_report()
+                    .unwrap()
+                    .facts
+                    .iter()
+                    .any(|f| matches!(&f.kind, FactKind::Pocketed {ball, ..} if ball == "cue"))
+            );
+            assert!(!sim.balls["cue"].pocketed && (0.057..0.08).contains(&cue.length()));
+            frame(&mut commands, &review, "free-return".into());
+        }
+        22 => {
+            *cue_before_shuffle = Some(cue);
+            keys.press(KeyCode::F3);
+        }
+        23 => {
+            assert!(controls.overview && session.phase() == SessionPhase::Ready);
+            assert_eq!(Some(cue), *cue_before_shuffle);
+            assert!(sim.balls.values().all(|ball| !ball.pocketed));
+            assert!(
+                session
+                    .setup()
+                    .practice
+                    .balls
+                    .iter()
+                    .filter(|ball| ball.role == BallRole::Object)
+                    .all(|ball| sim.balls[&ball.id].position != ball.position)
+            );
+            frame(&mut commands, &review, "free-shuffle".into());
+            review.timer = 0.;
+        }
+        _ => {
+            if review.timer > 1. && review.output.join("free-shuffle.rgba").exists() {
+                exit.write(AppExit::Success);
+            }
+            return;
+        }
+    }
+    review.snapshots += 1;
+}
+
+// Drive actual input in the isolated review window, including the E-to-S handoff.
+#[cfg(feature = "review-spin")]
+fn spin_review(
+    mut review: ResMut<Review>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut buttons: ResMut<ButtonInput<MouseButton>>,
+    mut motion: ResMut<AccumulatedMouseMotion>,
+    (controls, session): (Res<controls::Controls>, Res<Session>),
+    time: Res<Time<Real>>,
+    mut commands: Commands,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if review.mode != "spin" || !review.full_size || review.elapsed < 8. {
+        return;
+    }
+    // Trace two continuous figures of eight, without any screenshot readbacks
+    // while timing. Use elapsed time, so the gesture is the same at every FPS.
+    if review.snapshots == 24 {
+        let path = |t: f32| {
+            let a = t.clamp(0., 6.) * std::f32::consts::TAU / 3.;
+            Vec2::new(110. * a.sin(), 87. * (2. * a).sin())
+        };
+        let t = review.timer;
+        let dt = time.delta_secs();
+        motion.delta = path(t) - path(t - dt);
+        assert!(controls.adjusting_tip() && controls.tip().is_valid());
+        assert!(controls.yaw.abs() < 1e-5);
+        if (0.5..6.).contains(&t) {
+            review.samples.push(time.delta_secs_f64() * 1000.);
+        }
+        if t > 6.3 {
+            let tip = controls.tip();
+            assert!(
+                tip.side.hypot(tip.height) < 0.001,
+                "drifting after a loop: {tip:?}"
+            );
+            review.samples.sort_by(f64::total_cmp);
+            let n = review.samples.len();
+            println!(
+                "QA tip motion: {n} frames, {:.1} FPS, p95 {:.2} ms, p99 {:.2} ms",
+                1000. * n as f64 / review.samples.iter().sum::<f64>(),
+                review.samples[n * 95 / 100],
+                review.samples[n * 99 / 100]
+            );
+            review.snapshots += 1;
+        }
+        return;
+    }
+    if review.timer < 0.40 && review.snapshots != 15 {
+        return;
+    }
+    use KeyCode::*;
+    let capture = |commands: &mut Commands, name: &str| {
+        frame(commands, &review, format!("spin-{name}"));
+    };
+    if !matches!(review.snapshots, 13 | 14) {
+        keys.reset_all();
+    }
+    buttons.reset_all();
+    assert!(controls.yaw.abs() < 1e-5, "tip input changed aim");
+    match review.snapshots {
+        0 => keys.press(KeyE),
+        1 => {
+            keys.press(KeyE);
+            capture(&mut commands, "center");
+        }
+        2 => {
+            keys.press(KeyE);
+            motion.delta = Vec2::new(96., -96.);
+        }
+        3 => {
+            keys.press(KeyE);
+            assert!(controls.adjusting_tip() && (controls.tip().side - 0.3).abs() < 1e-4);
+            capture(&mut commands, "high-right");
+        }
+        4 => {}
+        5 => {
+            assert!(!controls.adjusting_tip() && (controls.tip().height - 0.3).abs() < 1e-4);
+            capture(&mut commands, "locked");
+        }
+        6 => {
+            keys.press(KeyC);
+            keys.press(KeyE);
+            buttons.press(MouseButton::Right);
+        }
+        7 => {
+            assert_eq!(controls.tip(), Default::default());
+            keys.press(KeyE);
+            motion.delta = Vec2::new(-80., 104.);
+        }
+        8 => {
+            keys.press(KeyE);
+            assert!(controls.tip().side < 0. && controls.tip().height < 0.);
+            capture(&mut commands, "low-left");
+        }
+        9 => {
+            keys.press(KeyC);
+            keys.press(KeyE);
+            motion.delta = Vec2::new(-500., 500.);
+        }
+        10 => {
+            keys.press(KeyE);
+            let tip = controls.tip();
+            assert!((tip.side.hypot(tip.height) - 0.5).abs() < 1e-4);
+            capture(&mut commands, "limit");
+        }
+        11 => {}
+        12 => {
+            keys.press(KeyS);
+            motion.delta.y = 32.;
+        }
+        13 => {
+            // Hold the key, retaining the original backswing.
+            keys.press(KeyS);
+            capture(&mut commands, "backswing");
+        }
+        14 => {
+            keys.press(KeyS);
+            motion.delta.y = -96.;
+        }
+        15 => {
+            assert_eq!(session.phase(), SessionPhase::InMotion);
+            assert_eq!(controls.tip(), Default::default());
+            let tip = controls.last_shot.unwrap().tip;
+            assert!(tip.side < 0. && tip.height < 0.);
+            capture(&mut commands, "strike");
+        }
+        16 => keys.press(KeyR),
+        17 => keys.press(F2),
+        18 => keys.press(Tab),
+        19 => {
+            keys.press(Tab);
+            keys.press(ArrowUp);
+        }
+        20 => capture(&mut commands, "settings"),
+        21 => keys.press(Escape),
+        22 => {
+            keys.press(KeyH);
+            capture(&mut commands, "help");
+        }
+        23 => keys.press(KeyE),
+        _ => {
+            if review.output.join("spin-help.rgba").exists() {
+                exit.write(AppExit::Success);
+            }
+            return;
+        }
+    }
+    review.timer = 0.;
+    review.snapshots += 1;
 }
 
 fn input(
@@ -168,12 +477,15 @@ fn input(
             (25.2, KeyCode::Tab),
             (25.6, KeyCode::Tab),
             (26.4, KeyCode::Escape),
-            (26.8, KeyCode::Digit5),
-            (28.4, KeyCode::Digit4),
         ] {
             if elapsed >= time && review.timer < time {
                 keys.reset(key);
                 keys.press(key);
+            }
+        }
+        for (time, index) in [(26.8, 6), (28.4, 5)] {
+            if elapsed >= time && review.timer < time {
+                assert!(session.select(index));
             }
         }
         review.timer = elapsed;
@@ -199,7 +511,56 @@ fn input(
             return;
         }
     }
-    if review.elapsed < 8. {
+    if review.elapsed < 8. || matches!(review.mode.as_str(), "free" | "spin") {
+        return;
+    }
+    #[cfg(feature = "review-spin")]
+    if review.mode == "spin-demo" {
+        // Record the real free-play renderer at a fixed cadence, separately
+        // from the uncapped spin timing run. Readback time must not change
+        // the backswing speed, selected tip, or number of physics steps.
+        let i = review.snapshots;
+        if i == 0 {
+            commands.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(40),
+            ));
+            assert_eq!(session.setup().practice.balls.len(), 16);
+        }
+        if i >= 125 {
+            if review.output.join("tip-124.rgba").exists() {
+                exit.write(AppExit::Success);
+            }
+            return;
+        }
+        let path = |frame: usize| {
+            let ease = |start: f32, duration: f32| {
+                let t = ((frame as f32 - start) / duration).clamp(0., 1.);
+                t * t * (3. - 2. * t)
+            };
+            let turn = std::f32::consts::PI * ease(34., 30.);
+            Vec2::from_angle(turn).rotate(Vec2::new(96., -96.)) * ease(10., 17.)
+        };
+        match i {
+            5 => keys.press(KeyCode::KeyE),
+            6..=73 => motion.delta = path(i) - path(i - 1),
+            74 => keys.release(KeyCode::KeyE),
+            85..=94 => {
+                keys.press(KeyCode::KeyS);
+                motion.delta.y = 10.;
+            }
+            95 => motion.delta.y = -130.,
+            96 => {
+                keys.release(KeyCode::KeyS);
+                let shot = controls.last_shot.unwrap();
+                assert_eq!(session.phase(), SessionPhase::InMotion);
+                assert!((shot.tip.side + 0.3).abs() < 1e-5);
+                assert!((shot.tip.height + 0.3).abs() < 1e-5);
+                assert!((3.5..3.7).contains(&shot.speed_mps));
+            }
+            _ => {}
+        }
+        frame(&mut commands, &review, format!("tip-{i:03}"));
+        review.snapshots += 1;
         return;
     }
     if review.mode == "calibrate" {
@@ -209,7 +570,7 @@ fn input(
         keys.reset_all();
         match review.stage {
             Stage::Load => {
-                keys.press(KeyCode::Digit3);
+                assert!(session.select(2));
                 review.stage = Stage::Aim;
                 review.timer = 0.;
             }
@@ -266,8 +627,8 @@ fn input(
         controls.overview = true;
         match review.stage {
             Stage::Load => {
-                assert!(session.select(3));
-                assert_eq!(session.setup().practice.id, "rack");
+                assert!(session.select(5));
+                assert_eq!(session.setup().practice.balls.len(), 16);
                 keys.reset_all();
                 review.stage = Stage::Aim;
                 review.timer = 0.;

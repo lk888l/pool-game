@@ -97,7 +97,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 studio::disable_tree_shadows,
                 studio::fixture_visibility,
                 hud::refresh,
+                hud::update_tip,
                 panel::refresh,
+                hud::drop_ring,
             )
                 .chain(),
         )

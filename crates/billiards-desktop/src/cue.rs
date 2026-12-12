@@ -1,5 +1,5 @@
 //! Three complete cues, in metres, with +Y pointing at the chalked face.
-//! All share one address transform, so swapping cues never moves the aim line.
+//! Each crown is placed tangent to the selected point without moving the aim line.
 use crate::{settings::CueKind, surface::Palette};
 use bevy::{
     asset::RenderAssetUsages,
@@ -155,9 +155,11 @@ pub fn spawn(
             position = end;
             radius = bottom;
         };
-        section(0.0004, tip * 0.62, &palette.chalk);
-        section(0.0011, tip * 0.94, &palette.chalk);
-        section(0.0015, tip, &palette.chalk);
+        let crown = kind.crown_radius();
+        for i in 1..=6 {
+            let r = tip * (i as f32 / 6.);
+            section(crown - (crown * crown - r * r).sqrt(), r, &palette.chalk);
+        }
         section(0.0049, tip, &palette.leather);
         match kind {
             CueKind::Chinese => {

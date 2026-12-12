@@ -6,7 +6,7 @@ use std::{
 };
 
 use bevy::prelude::*;
-use billiards_domain::ClothSpec;
+use billiards_domain::{ClothSpec, ShotCommand};
 use billiards_game::Session;
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +47,12 @@ impl CueKind {
             Self::American => 12.5,
         }
     }
+
+    /// The rounded chalked face is a spherical cap. The edge subtends just
+    /// over 30 degrees, enough for the full permitted contact circle.
+    pub fn crown_radius(self) -> f32 {
+        1.8 * self.tip_mm() * 0.0005
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -57,6 +63,7 @@ pub struct Aim {
     pub fine_scale: f32,
     pub smoothing_ms: f32,
     pub stroke_scale: f32,
+    pub squirt_scale: f32,
 }
 
 impl Default for Aim {
@@ -67,6 +74,7 @@ impl Default for Aim {
             fine_scale: 0.16,
             smoothing_ms: 12.0,
             stroke_scale: 1.0,
+            squirt_scale: 1.0,
         }
     }
 }
@@ -87,6 +95,7 @@ impl Preferences {
             && (0.02..=1.0).contains(&a.fine_scale)
             && (0.0..=60.0).contains(&a.smoothing_ms)
             && (0.25..=2.0).contains(&a.stroke_scale)
+            && (0.0..=ShotCommand::MAX_SQUIRT_SCALE).contains(&a.squirt_scale)
             && self
                 .cloths
                 .iter()
@@ -231,13 +240,22 @@ mod tests {
     fn player_file_round_trips_and_rejects_invalid_controls() {
         let path = std::env::temp_dir().join(format!("billiards-{}-prefs.ron", std::process::id()));
         let mut prefs = Preferences::default();
+        let legacy: Preferences =
+            ron::from_str("(cue: Snooker, aim: (stroke_scale: 1.4))").unwrap();
+        assert!(legacy.valid());
+        assert_eq!(legacy.aim.squirt_scale, 1.);
+        assert_eq!(legacy.aim.stroke_scale, 1.4);
+        assert_eq!(legacy.cue, CueKind::Snooker);
         let cloth: ClothSpec =
             ron::from_str(include_str!("../../../assets/cloths/chinese-cloth.ron")).unwrap();
         prefs.cloths.insert(cloth.id.clone(), cloth);
         prefs.write(&path).unwrap();
         prefs.cue = CueKind::Snooker;
+        prefs.aim.squirt_scale = 1.25;
         prefs.write(&path).unwrap();
         assert_eq!(Preferences::read(&path).unwrap(), prefs);
+        fs::write(&path, "(aim: (squirt_scale: 2.5))").unwrap();
+        assert!(Preferences::read(&path).is_err());
         fs::write(&path, "(aim: (yaw_mrad: NaN))").unwrap();
         assert!(Preferences::read(&path).is_err());
         fs::remove_file(&path).unwrap();

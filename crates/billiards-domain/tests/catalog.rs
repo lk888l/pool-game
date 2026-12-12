@@ -10,14 +10,12 @@ fn assets() -> PathBuf {
 }
 
 #[test]
-fn default_equipment_and_practices() {
+fn free_play_starts_with_a_complete_set() {
     let catalog = Catalog::load(assets().join("catalog.ron")).unwrap();
-    let ids: Vec<_> = (0..catalog.practice_count())
-        .map(|i| catalog.setup(i).unwrap().practice.id)
-        .collect();
-    assert_eq!(ids, ["straight", "cut", "cushion", "rack", "spread"]);
-    assert!(catalog.setup(catalog.practice_count()).is_none());
+    assert_eq!(catalog.practice_count(), 1);
+    assert!(catalog.setup(1).is_none());
     let setup = catalog.setup(0).unwrap();
+    assert_eq!(setup.practice.id, "free");
     let t = &setup.table;
     assert_eq!((t.length_m, t.width_m, t.height_m), (2.540, 1.270, 0.798));
     assert_eq!((t.ball_radius_m * 2.0, t.ball_mass_kg), (0.05715, 0.165));
@@ -27,19 +25,18 @@ fn default_equipment_and_practices() {
     assert_eq!(setup.cloth.rail_friction, 0.30);
     assert_eq!(setup.cloth.rail_roll_loss_scale, 1.0);
     assert_eq!(setup.cloth.ball_friction, BallFriction::Alciatore);
-    for index in 0..catalog.practice_count() {
-        let practice = catalog.setup(index).unwrap().practice;
-        assert_eq!(practice.balls.len(), if index < 3 { 2 } else { 16 });
-        assert_eq!(
+    let practice = setup.practice;
+    assert_eq!(practice.balls.len(), 16);
+    assert_eq!(practice.cue_ball().id, "cue");
+    for n in 1..=15 {
+        assert!(
             practice
                 .balls
                 .iter()
-                .filter(|b| b.role == BallRole::Cue)
-                .count(),
-            1
+                .any(|b| b.role == BallRole::Object && b.id == n.to_string())
         );
-        assert!((practice.aim.length() - 1.0).abs() < 1e-5);
     }
+    assert!((practice.aim.length() - 1.0).abs() < 1e-5);
 }
 
 #[test]
@@ -138,10 +135,21 @@ impl Fixture {
         for (src, dest) in [
             ("tables/chinese-nine-foot.ron", "t"),
             ("cloths/chinese-cloth.ron", "c"),
-            ("practices/straight.ron", "p"),
         ] {
             fs::copy(assets().join(src), fixture.0.join(dest)).unwrap();
         }
+        fixture.set(
+            "p",
+            r#"(
+            id: "straight", name: "Validation fixture",
+            table: "chinese-nine-foot", cloth: "chinese-cloth",
+            balls: [
+                (id: "cue", role: Cue, position: (x: -0.64, z: 0.0)),
+                (id: "object", role: Object, position: (x: 0.24, z: 0.0)),
+            ],
+            aim: (x: 1.0, z: 0.0),
+        )"#,
+        );
         fixture
     }
 

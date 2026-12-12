@@ -1,14 +1,15 @@
 use std::{collections::BTreeMap, io, path::Path};
 
 use bevy::{camera::ScalingMode, ecs::system::SystemParam, light::NotShadowCaster, prelude::*};
-use billiards_domain::{BallRole, TableSpec};
+use billiards_domain::{BallRole, CUE_SLOPE, CueTipOffset, TableSpec};
 use billiards_game::{Session, SessionPhase};
 use billiards_sim::{BallState, SimState};
 use serde::Deserialize;
 
 use crate::{
-    controls::{Controls, Zoom},
+    controls::Controls,
     occlusion::{BallShade, ContactPatches, PocketMouths},
+    settings::{CueKind, Settings},
     shaders::{BaizeMaterial, ResinBallMaterial},
     studio::NoShadowTree,
     surface::{self, Palette},
@@ -380,6 +381,7 @@ fn sample_pose(ball: &BallState, y: f32, alpha: f32) -> (Vec3, Quat) {
 
 pub fn update_balls(
     session: Res<Session>,
+    controls: Res<Controls>,
     sim: Res<SimState>,
     time: Res<Time>,
     fixed: Res<Time<Fixed>>,
@@ -405,7 +407,12 @@ pub fn update_balls(
         };
         let (p, rotation) = sample_pose(ball, center_y, alpha);
         transform.rotation = rotation * visual.initial;
-        if ball.pocketed {
+        if let Some(at) = controls.preview(&visual.id) {
+            // Keep the original drop time. Cancelling a tray drag must not
+            // replay the old pocket animation.
+            transform.translation = Vec3::new(at.x, center_y, at.z);
+            *visible = Visibility::Visible;
+        } else if ball.pocketed {
             // A pocket fact ends the simulated body. Let the rendered ball pass
             // beneath the lining before hiding it; resetting clears this pose.
             let drop = visual.drop.get_or_insert_with(|| {
@@ -453,7 +460,9 @@ pub fn update_reflections(
     for (ball, pose, material) in &balls {
         neighbours.clear();
         for (other, other_pose, _) in &balls {
-            if other.drop.is_some() || other.id == ball.id {
+            if other_pose.translation.y < session.setup().table.height_m + radius
+                || other.id == ball.id
+            {
                 continue;
             }
             let distance = pose.translation.distance_squared(other_pose.translation);
@@ -537,29 +546,8 @@ type PlayerCamera = (With<Camera3d>, Without<Cue>);
 #[derive(Default)]
 pub struct ViewState {
     anchor: Vec3,
-    projection: Option<(bool, u64)>,
-    zoom_progress: f32,
+    projection: Option<(bool, u64, f32)>,
     strike_time: Option<f64>,
-}
-
-impl ViewState {
-    fn advance_zoom(&mut self, zoom: Zoom, dt: f32) -> f32 {
-        const ZOOM_SECONDS: f32 = 0.16;
-        let target = match zoom {
-            Zoom::Wide => -1.0,
-            Zoom::Normal => 0.0,
-            Zoom::Close => 1.0,
-        };
-        let step = dt / ZOOM_SECONDS;
-        self.zoom_progress += (target - self.zoom_progress).clamp(-step, step);
-        let t = self.zoom_progress.abs();
-        let scale = 1.0 + t * t * (3.0 - 2.0 * t);
-        if self.zoom_progress < 0.0 {
-            scale.recip()
-        } else {
-            scale
-        }
-    }
 }
 
 // The cue coasts a short distance past its original point of contact, then
@@ -574,26 +562,62 @@ fn follow_through(elapsed: f32, speed: f32) -> Option<f32> {
     Some(reach * release * (2. - release) - 0.62 * pull * pull * (3. - 2. * pull))
 }
 
-/// Keep the tip behind a cue ball that has checked up against a nearby object.
-fn limit_advance(advance: f32, anchor: Vec3, dir: Vec3, radius: f32, sim: &SimState) -> f32 {
-    let mut limit = advance;
-    for state in sim.balls.values().filter(|b| !b.pocketed) {
-        for at in [state.previous_position, state.position] {
-            let delta = Vec3::new(at.x - anchor.x, 0., at.z - anchor.z);
-            let along = delta.dot(dir);
-            let side_sq = (delta - dir * along).length_squared();
-            let reach_sq = (radius + 0.004).powi(2) - side_sq;
-            if along >= 0.0 && reach_sq > 0.0 {
-                limit = limit.min((along + radius - reach_sq.sqrt()).max(0.));
-            }
+struct CueLine {
+    axis: Vec3,
+    /// Offset from the original ball centre to the centre of the rounded
+    /// chalk cap at contact. The cue model's origin is the apex of that cap.
+    crown: Vec3,
+    radius: f32,
+    kind: CueKind,
+}
+
+impl CueLine {
+    fn new(dir: Vec3, radius: f32, tip: CueTipOffset, kind: CueKind) -> Self {
+        let axis = (dir - Vec3::Y * CUE_SLOPE).normalize();
+        let right = dir.cross(Vec3::Y);
+        let up = right.cross(axis);
+        let depth = (1. - tip.side * tip.side - tip.height * tip.height).sqrt();
+        let normal = right * tip.side + up * tip.height - axis * depth;
+        Self {
+            axis,
+            crown: normal * (radius + kind.crown_radius()),
+            radius,
+            kind,
         }
     }
-    limit
+
+    fn apex(&self, advance: f32) -> Vec3 {
+        self.crown + self.axis * (self.kind.crown_radius() + advance)
+    }
+
+    /// Sweep the rounded tip down its actual offset line, testing both ends
+    /// of the rendered interpolation interval. A draw can push the limit back
+    /// past zero before the player starts withdrawing the cue.
+    fn limit_advance(&self, advance: f32, anchor: Vec3, sim: &SimState, cue_id: &str) -> f32 {
+        let clearance = self.radius + self.apex(0.).y - self.kind.tip_mm() * 0.0005;
+        let mut limit = advance.min(clearance / -self.axis.y);
+        let reach = self.radius + self.kind.crown_radius();
+        for (id, state) in sim.balls.iter().filter(|(_, b)| !b.pocketed) {
+            for at in [state.previous_position, state.position] {
+                let center = Vec3::new(at.x - anchor.x, 0., at.z - anchor.z);
+                if id != cue_id && center.dot(self.axis) < 0. {
+                    continue;
+                }
+                let delta = center - self.crown;
+                let along = delta.dot(self.axis);
+                let depth_sq = reach * reach - (delta - self.axis * along).length_squared();
+                if depth_sq > 0. {
+                    limit = limit.min(along - depth_sq.sqrt());
+                }
+            }
+        }
+        limit
+    }
 }
 
 pub fn update_view(
     session: Res<Session>,
-    controls: Res<Controls>,
+    (controls, settings): (Res<Controls>, Res<Settings>),
     sim: Res<SimState>,
     time: Res<Time>,
     camera: Single<(&mut Transform, &mut Projection), PlayerCamera>,
@@ -602,51 +626,53 @@ pub fn update_view(
 ) {
     let setup = session.setup();
     let table = &setup.table;
-    let cue_ball = setup
-        .practice
-        .balls
-        .iter()
-        .find(|ball| ball.role == BallRole::Cue)
-        .expect("validated cue ball");
-    let pos = sim
-        .balls
-        .get(&cue_ball.id)
-        .filter(|_| !session.reset_pending())
-        .map_or(cue_ball.position, |ball| ball.position);
+    let cue_ball = setup.practice.cue_ball();
+    let pos = controls.preview(&cue_ball.id).unwrap_or_else(|| {
+        sim.balls
+            .get(&cue_ball.id)
+            .filter(|_| !session.reset_pending())
+            .map_or(cue_ball.position, |ball| ball.position)
+    });
     let ball = Vec3::new(pos.x, table.height_m + table.ball_radius_m, pos.z);
     let ready = session.phase() == SessionPhase::Ready;
     if ready || state.anchor == Vec3::ZERO {
         state.anchor = ball;
     }
     let (mut camera, mut projection) = camera.into_inner();
-    let view = (controls.overview, session.generation());
-    let previous_zoom = state.zoom_progress;
-    let zoom = state.advance_zoom(controls.zoom, time.delta_secs());
-    if state.projection != Some(view) || state.zoom_progress != previous_zoom {
+    let zoom = controls.zoom;
+    let view = (controls.overview, session.generation(), zoom);
+    if state.projection != Some(view) {
         *projection = view_projection(table, controls.overview, zoom);
         state.projection = Some(view);
     }
     *camera = view_pose(table, state.anchor, &controls, zoom);
     let (mut cue, mut visible) = cue.into_inner();
     let dir = controls.direction();
-    let advance = if session.phase() == SessionPhase::InMotion {
+    let moving = session.phase() == SessionPhase::InMotion;
+    let tip = if moving {
+        controls.last_shot.map(|shot| shot.tip).unwrap_or_default()
+    } else {
+        controls.tip()
+    };
+    let line = CueLine::new(dir, table.ball_radius_m, tip, settings.cue());
+    let advance = if moving {
         let now = time.elapsed_secs_f64();
         let elapsed = (now - *state.strike_time.get_or_insert(now)) as f32;
         controls
-            .last_speed
-            .and_then(|speed| follow_through(elapsed, speed))
-            .map(|s| limit_advance(s, state.anchor, dir, table.ball_radius_m, &sim))
+            .last_shot
+            .and_then(|shot| follow_through(elapsed, shot.speed_mps))
+            .map(|s| line.limit_advance(s, state.anchor, &sim, &cue_ball.id))
     } else {
         state.strike_time = None;
         ready.then(|| -0.009 - controls.withdrawal().unwrap_or(0.0))
     };
-    *visible = if advance.is_some() && !controls.overview {
+    *visible = if advance.is_some() && !controls.overview && controls.placement.is_none() {
         Visibility::Visible
     } else {
         Visibility::Hidden
     };
-    let axis = (dir - Vec3::Y * 0.065).normalize();
-    cue.translation = state.anchor - axis * (table.ball_radius_m - advance.unwrap_or_default());
+    let axis = line.axis;
+    cue.translation = state.anchor + line.apex(advance.unwrap_or_default());
     let side = Vec3::Y.cross(axis).normalize();
     cue.rotation = Quat::from_mat3(&Mat3::from_cols(axis.cross(side), axis, side));
 }
@@ -679,6 +705,32 @@ mod view_tests {
     }
 
     #[test]
+    fn the_rounded_crown_is_tangent_to_the_same_selected_point_for_every_cue() {
+        let radius = table().ball_radius_m;
+        for kind in CueKind::ALL {
+            for dir in [Vec3::X, Vec3::Z, Vec3::new(-0.8, 0., -0.6)] {
+                let right = dir.cross(Vec3::Y);
+                for (side, height) in [(0., 0.), (0.3, 0.4), (-0.4, -0.3), (0., -0.5)] {
+                    let line = CueLine::new(dir, radius, CueTipOffset { side, height }, kind);
+                    let normal = line.crown.normalize();
+                    let contact = normal * radius;
+                    assert!((normal.dot(right) - side).abs() < 1e-6);
+                    assert!((normal.dot(right.cross(line.axis)) - height).abs() < 1e-6);
+                    assert!((line.crown.distance(contact) - kind.crown_radius()).abs() < 1e-6);
+                    assert!(line.apex(-0.009).length() > radius);
+                    assert!(
+                        (line.apex(-0.08) - line.apex(0.)).abs_diff_eq(-line.axis * 0.08, 1e-6)
+                    );
+                    // The entire chalk rim clears the cloth, even on a low power draw.
+                    let advance =
+                        line.limit_advance(0.105, Vec3::ZERO, &SimState::default(), "cue");
+                    assert!(radius + line.apex(advance).y >= kind.tip_mm() * 0.0005 - 1e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn follow_through_uses_speed_and_cannot_push_through_a_checked_ball() {
         assert_eq!(follow_through(0., 4.5), Some(0.));
         let hard = follow_through(0.12, 4.5).unwrap();
@@ -699,12 +751,36 @@ mod view_tests {
                 pocketed: false,
             },
         );
-        let stop = limit_advance(hard, Vec3::ZERO, Vec3::X, table().ball_radius_m, &sim);
-        assert!((0.0..=0.012).contains(&stop));
-        assert_eq!(
-            limit_advance(hard, Vec3::ZERO, Vec3::NEG_X, table().ball_radius_m, &sim),
-            hard
+        let line = CueLine::new(
+            Vec3::X,
+            table().ball_radius_m,
+            CueTipOffset::CENTER,
+            CueKind::Chinese,
         );
+        let stop = line.limit_advance(hard, Vec3::ZERO, &sim, "cue");
+        assert!((0.011..=0.0121).contains(&stop));
+        let away = CueLine::new(
+            Vec3::NEG_X,
+            table().ball_radius_m,
+            CueTipOffset::CENTER,
+            CueKind::Chinese,
+        );
+        assert_eq!(away.limit_advance(hard, Vec3::ZERO, &sim, "other"), hard);
+        assert!(away.limit_advance(hard, Vec3::ZERO, &sim, "cue") < 0.);
+        for kind in CueKind::ALL {
+            let line = CueLine::new(
+                Vec3::X,
+                table().ball_radius_m,
+                CueTipOffset {
+                    side: 0.3,
+                    height: -0.4,
+                },
+                kind,
+            );
+            let stop = line.limit_advance(hard, Vec3::ZERO, &sim, "cue");
+            let distance = (line.crown + line.axis * stop).distance(Vec3::X * 0.012);
+            assert!((distance - line.radius - kind.crown_radius()).abs() < 1e-6);
+        }
     }
 
     fn clip_from_world(
@@ -751,22 +827,17 @@ mod view_tests {
     }
 
     #[test]
-    fn zoom_changes_scale_in_both_directions_and_restores_the_original_framing() {
-        let mut state = ViewState::default();
+    fn drag_zoom_changes_projection_continuously_in_both_directions() {
         let table = table();
         let controls = Controls::default();
         let viewport = Vec2::new(1920.0, 1080.0);
         let frame = |zoom| clip_from_world(&table, Vec3::ZERO, &controls, viewport, zoom);
         let edge = Vec3::Z * table.ball_radius_m;
         let normal = frame(1.0);
-        for (mode, expected) in [(Zoom::Wide, 0.5_f32), (Zoom::Close, 2.0)] {
-            let halfway = state.advance_zoom(mode, 0.08);
-            assert!(halfway > expected.min(1.0) && halfway < expected.max(1.0));
-            let zoomed = frame(state.advance_zoom(mode, 0.08));
+        for expected in [0.5, 0.68, 0.95, 1.0, 1.21, 1.61, 2.0] {
+            let zoomed = frame(expected);
             let scale = zoomed.project_point3(edge).x / normal.project_point3(edge).x;
             assert!((scale - expected).abs() < 0.02);
-            assert_eq!(state.advance_zoom(Zoom::Normal, 0.08), halfway);
-            assert_eq!(frame(state.advance_zoom(Zoom::Normal, 0.08)), normal);
         }
     }
 

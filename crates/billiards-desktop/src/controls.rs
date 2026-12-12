@@ -1,3 +1,7 @@
+mod placement;
+
+pub use placement::{Placement, TableInput};
+
 use crate::settings::{Aim, Settings};
 use bevy::{
     ecs::system::SystemParam,
@@ -5,7 +9,7 @@ use bevy::{
     prelude::*,
     window::{CursorGrabMode, CursorOptions, PrimaryWindow},
 };
-use billiards_domain::{Point, ShotCommand};
+use billiards_domain::{CueTipOffset, Point, ShotCommand};
 use billiards_game::{Session, SessionPhase};
 
 // At address the eye is about 0.84 m behind the cue ball and 0.20 m above the cloth.
@@ -47,8 +51,8 @@ impl Stroke {
     }
 }
 
-/// Integrate a first-order filter of angular velocity over the real frame
-/// interval. Unapplied displacement is carried forward in radians, so splitting
+/// Integrate a first-order velocity filter over the real frame interval.
+/// Unapplied displacement stays in the caller's units, so splitting
 /// a movement into more frames changes neither travel nor the filter duration.
 #[derive(Default)]
 struct AimFilter {
@@ -62,12 +66,15 @@ impl AimFilter {
         } else {
             Vec2::new(aim.yaw_mrad, aim.pitch_mrad)
         };
-        let travel = delta * scale * 0.001;
-        if aim.smoothing_ms <= 0.0 || dt <= 0.0 {
+        self.smooth(delta * scale * 0.001, dt, aim.smoothing_ms)
+    }
+
+    fn smooth(&mut self, travel: Vec2, dt: f32, smoothing_ms: f32) -> Vec2 {
+        if smoothing_ms <= 0.0 || dt <= 0.0 {
             self.pending = Vec2::ZERO;
             return travel;
         }
-        let ratio = 1000.0 * dt / aim.smoothing_ms;
+        let ratio = 1000.0 * dt / smoothing_ms;
         let decay = (-ratio).exp();
         let next = self.pending * decay + travel * (-(-ratio).exp_m1() / ratio);
         let applied = self.pending + travel - next;
@@ -76,11 +83,40 @@ impl AimFilter {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Zoom {
-    Wide,
-    Normal,
-    Close,
+struct TipEdit {
+    target: Vec2,
+    filter: AimFilter,
+}
+
+impl TipEdit {
+    fn new(tip: CueTipOffset) -> Self {
+        Self {
+            target: Vec2::new(tip.side, tip.height),
+            filter: default(),
+        }
+    }
+
+    fn advance(&mut self, delta: Vec2, dt: f32, aim: Aim, fine: bool) {
+        let gain = CueTipOffset::MAX_RADIUS / 160. * if fine { aim.fine_scale } else { 1. };
+        let travel = Vec2::new(delta.x, -delta.y) * gain;
+        let target = (self.target + travel).clamp_length_max(CueTipOffset::MAX_RADIUS);
+        // Only the distance inside the playable circle enters the filter. No
+        // stored overshoot has to be unwound when reversing from the rim.
+        self.filter
+            .smooth(target - self.target, dt, aim.smoothing_ms);
+        // A fast flick must not leave the displayed contact several millimetres
+        // behind the value committed on release (at most 0.45 mm on a 57 mm ball).
+        self.filter.pending = self.filter.pending.clamp_length_max(1. / 64.);
+        self.target = target;
+    }
+
+    fn preview(&self) -> CueTipOffset {
+        let pos = self.target - self.filter.pending;
+        CueTipOffset {
+            side: pos.x,
+            height: pos.y,
+        }
+    }
 }
 
 #[derive(Resource)]
@@ -88,13 +124,17 @@ pub struct Controls {
     pub yaw: f32,
     pub elevation: f32,
     pub distance: f32,
-    pub zoom: Zoom,
+    pub zoom: f32,
+    pub zooming: bool,
+    pub placement: Option<Placement>,
     pub overview: bool,
     pub engaged: bool,
     pub help: bool,
     pub fine: bool,
     filter: AimFilter,
-    pub last_speed: Option<f32>,
+    pub last_shot: Option<ShotCommand>,
+    tip: CueTipOffset,
+    tip_edit: Option<TipEdit>,
     generation: Option<u64>,
     stroke: Option<Stroke>,
 }
@@ -105,13 +145,17 @@ impl Default for Controls {
             yaw: 0.0,
             elevation: DEFAULT_ELEVATION,
             distance: DEFAULT_DISTANCE,
-            zoom: Zoom::Normal,
+            zoom: 1.0,
+            zooming: false,
+            placement: None,
             overview: false,
             engaged: true,
             help: false,
             fine: false,
             filter: AimFilter::default(),
-            last_speed: None,
+            last_shot: None,
+            tip: CueTipOffset::CENTER,
+            tip_edit: None,
             generation: None,
             stroke: None,
         }
@@ -127,15 +171,35 @@ impl Controls {
         self.stroke.as_ref().map(|stroke| stroke.withdrawn)
     }
 
+    pub fn tip(&self) -> CueTipOffset {
+        self.tip_edit.as_ref().map_or(self.tip, TipEdit::preview)
+    }
+
+    pub fn adjusting_tip(&self) -> bool {
+        self.tip_edit.is_some()
+    }
+
+    pub fn preview(&self, id: &str) -> Option<Point> {
+        self.placement.as_ref().filter(|p| p.id == id)?.preview
+    }
+
+    fn stop_aiming(&mut self) {
+        self.stroke = None;
+        self.tip_edit = None;
+        self.zooming = false;
+        self.fine = false;
+        self.filter = AimFilter::default();
+    }
+
     fn align(&mut self, session: &Session) {
         let aim = session.setup().practice.aim;
         self.yaw = aim.z.atan2(aim.x);
         self.elevation = DEFAULT_ELEVATION;
         self.distance = DEFAULT_DISTANCE;
-        self.stroke = None;
-        self.last_speed = None;
-        self.fine = false;
-        self.filter = AimFilter::default();
+        self.stop_aiming();
+        self.placement = None;
+        self.last_shot = None;
+        self.tip = CueTipOffset::CENTER;
         self.generation = Some(session.generation());
     }
 }
@@ -150,6 +214,7 @@ pub struct Pointer<'w> {
 
 pub fn read_input(
     input: Pointer,
+    mut table: TableInput,
     time: Res<Time<Real>>,
     window: Single<(&Window, &mut CursorOptions), With<PrimaryWindow>>,
     mut controls: ResMut<Controls>,
@@ -159,15 +224,19 @@ pub fn read_input(
     let (window, mut cursor) = window.into_inner();
     let configuring = settings.draft.is_some() || settings.consumed;
     let left_click = input.buttons.just_pressed(MouseButton::Left);
-    // The click that recaptures the mouse after Esc or focus loss only resumes input.
-    let zoom_click = left_click && controls.engaged;
-    if !window.focused || (!configuring && input.keys.just_pressed(KeyCode::Escape)) {
+    let escape = input.keys.just_pressed(KeyCode::Escape);
+    let recapture = left_click && !controls.engaged;
+    let cancel_tip = escape && controls.adjusting_tip();
+    if !window.focused || (!configuring && escape && controls.placement.is_none() && !cancel_tip) {
         controls.engaged = false;
-        controls.stroke = None;
     } else if !configuring && left_click {
         controls.engaged = true;
     }
-    let grab = if controls.engaged && settings.draft.is_none() {
+    let toggle_view = controls.engaged && !configuring && input.keys.just_pressed(KeyCode::KeyO);
+    if toggle_view {
+        controls.overview = !controls.overview;
+    }
+    let grab = if controls.engaged && !controls.overview && settings.draft.is_none() {
         CursorGrabMode::Locked
     } else {
         CursorGrabMode::None
@@ -183,42 +252,11 @@ pub fn read_input(
         settings.apply_to(&mut session);
         controls.align(&session);
     }
-    if !controls.engaged || configuring {
-        controls.stroke = None;
-        controls.filter = AimFilter::default();
-        controls.fine = false;
+    // The click that recaptures the mouse after Esc or focus loss only resumes input.
+    if !controls.engaged || configuring || recapture || toggle_view || cancel_tip {
+        controls.stop_aiming();
+        controls.placement = None;
         controls.help = false;
-        return;
-    }
-    let count = session.practice_count();
-    let current = session.practice_index();
-    let selection = [
-        KeyCode::Digit1,
-        KeyCode::Digit2,
-        KeyCode::Digit3,
-        KeyCode::Digit4,
-        KeyCode::Digit5,
-    ]
-    .into_iter()
-    .position(|key| input.keys.just_pressed(key))
-    .or_else(|| {
-        input
-            .keys
-            .just_pressed(KeyCode::BracketRight)
-            .then(|| (current + 1) % count)
-    })
-    .or_else(|| {
-        input
-            .keys
-            .just_pressed(KeyCode::BracketLeft)
-            .then(|| (current + count - 1) % count)
-    });
-    if let Some(index) = selection {
-        if session.select(index) {
-            settings.apply_to(&mut session);
-            controls.align(&session);
-            info!("Selected practice {}", session.setup().practice.id);
-        }
         return;
     }
     if input.keys.just_pressed(KeyCode::KeyR) {
@@ -227,42 +265,38 @@ pub fn read_input(
         info!("Reset practice {}", session.setup().practice.id);
         return;
     }
-    if input.keys.just_pressed(KeyCode::KeyO) {
-        controls.overview = !controls.overview;
-        controls.stroke = None;
-        info!("Overview {}", controls.overview);
-    }
     if input.keys.just_pressed(KeyCode::KeyC) && controls.stroke.is_none() {
         settings.cycle_cue();
     }
     controls.help = input.keys.pressed(KeyCode::KeyH);
     let test_stroke = input.keys.just_pressed(KeyCode::KeyT);
-    if (controls.overview && !test_stroke) || session.phase() != SessionPhase::Ready {
-        controls.stroke = None;
-        controls.filter = AimFilter::default();
-        controls.fine = false;
+    if session.phase() != SessionPhase::Ready {
+        if input.keys.just_pressed(KeyCode::Space) {
+            session.skip_spin(&mut table.sim);
+        }
+        controls.stop_aiming();
+        controls.placement = None;
         return;
     }
-    if !controls.overview {
-        if zoom_click {
-            let ctrl = input
-                .keys
-                .any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
-            controls.zoom = match controls.zoom {
-                Zoom::Normal if ctrl => Zoom::Close,
-                Zoom::Normal => Zoom::Wide,
-                Zoom::Wide | Zoom::Close => Zoom::Normal,
-            };
-        }
-        if input.keys.just_pressed(KeyCode::KeyS) {
-            controls.stroke = Some(Stroke::default());
-        }
+    if input.keys.just_pressed(KeyCode::F3) {
+        controls.stop_aiming();
+        controls.placement = None;
+        session.shuffle_objects(&mut table.sim);
+        return;
     }
-    if !input.keys.pressed(KeyCode::KeyS) {
-        controls.stroke = None;
+    if controls.placement.is_some()
+        || input.keys.just_pressed(KeyCode::KeyM)
+        || (controls.overview && left_click)
+    {
+        controls.stop_aiming();
+        table.edit(&mut controls, &session, &input, window.cursor_position());
+        return;
     }
-    // Ignore click jitter when aiming, but never drop part of a stroke.
-    let delta = if new_setup || grab_changed || (left_click && controls.stroke.is_none()) {
+    if controls.overview && !test_stroke {
+        controls.stop_aiming();
+        return;
+    }
+    let mut delta = if new_setup || grab_changed {
         Vec2::ZERO
     } else {
         input.motion.delta
@@ -271,16 +305,65 @@ pub fn read_input(
     let shift = input
         .keys
         .any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
-    let fine = shift || input.buttons.pressed(MouseButton::Right);
     let stroking = input.keys.pressed(KeyCode::KeyS);
+    if !stroking {
+        controls.stroke = None;
+    }
+    if !controls.overview
+        && controls.stroke.is_none()
+        && !controls.adjusting_tip()
+        && input.keys.just_pressed(KeyCode::KeyE)
+    {
+        controls.stop_aiming();
+        controls.tip_edit = Some(TipEdit::new(controls.tip));
+    }
+    if let Some(edit) = &mut controls.tip_edit {
+        if input.keys.pressed(KeyCode::KeyE) {
+            if input.buttons.pressed(MouseButton::Right) {
+                *edit = TipEdit::new(CueTipOffset::CENTER);
+            } else {
+                edit.advance(delta, time.delta_secs(), aim, shift);
+            }
+            return;
+        }
+        // Commit the complete hand movement even on a quick flick. Never feed
+        // the release frame or the filter tail back to aim or backswing.
+        controls.tip = CueTipOffset {
+            side: edit.target.x,
+            height: edit.target.y,
+        };
+        controls.tip_edit = None;
+        if !test_stroke && !input.keys.just_pressed(KeyCode::KeyS) {
+            return;
+        }
+        delta = Vec2::ZERO;
+    }
+    if !controls.overview && input.keys.just_pressed(KeyCode::KeyS) {
+        controls.stroke = Some(Stroke::default());
+    }
+    let fine = shift || input.buttons.pressed(MouseButton::Right);
+    // Only start a drag in cue view. Recapture, placing a ball and stroking
+    // cannot turn into a zoom even if the left button is still held.
+    if !controls.overview && !stroking && (left_click || controls.zooming) {
+        controls.stop_aiming();
+        controls.zooming = input.buttons.pressed(MouseButton::Left);
+        if controls.zooming {
+            controls.zoom = (controls.zoom * (-delta.y / 320.0).exp2()).clamp(0.5, 2.0);
+        }
+        return;
+    }
+    controls.zooming = false;
     if fine != controls.fine || stroking || grab_changed {
         // Lock the direction actually on screen as soon as the stroke begins.
         controls.filter = AimFilter::default();
     }
     controls.fine = fine && !stroking;
     let max_speed = session.setup().cloth.max_speed_mps;
+    let tip = controls.tip;
     let speed = if let Some(stroke) = &mut controls.stroke {
-        stroke.advance(delta.y * aim.stroke_scale, time.delta_secs(), max_speed)
+        stroke
+            .advance(delta.y * aim.stroke_scale, time.delta_secs(), max_speed)
+            .map(|speed| speed * tip.speed_factor(session.setup().table.ball_mass_kg))
     } else if !stroking && test_stroke {
         // Repeatable reference strokes for comparing settings after a reset.
         Some(max_speed.min(if shift { 4.5 } else { 2.0 }))
@@ -302,16 +385,22 @@ pub fn read_input(
     };
     if let Some(speed) = speed {
         let dir = controls.direction();
-        if session.shoot(ShotCommand {
+        let shot = ShotCommand {
             direction: Point { x: dir.x, z: dir.z },
             speed_mps: speed,
-        }) {
-            controls.last_speed = Some(speed);
+            tip,
+            squirt_scale: aim.squirt_scale,
+        };
+        if session.shoot(shot) {
+            controls.last_shot = Some(shot);
+            controls.tip = CueTipOffset::CENTER;
             info!(
-                "Strike practice={} speed_mps={speed:.2} x={:.3} z={:.3}",
+                "Strike practice={} speed_mps={speed:.2} x={:.3} z={:.3} tip=({:.3},{:.3})",
                 session.setup().practice.id,
                 dir.x,
-                dir.z
+                dir.z,
+                tip.side,
+                tip.height
             );
         }
         controls.filter = AimFilter::default();
@@ -323,118 +412,545 @@ pub fn read_input(
 mod tests {
     use super::*;
 
+    use billiards_sim::SimState;
+
+    struct Player {
+        app: App,
+        camera: Entity,
+        window: Entity,
+    }
+
+    impl Player {
+        fn new() -> Self {
+            let path = crate::bundled_file("catalog.ron");
+            let catalog = billiards_domain::Catalog::load(&path).unwrap();
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, billiards_game::GamePlugin::new(catalog)))
+                .init_resource::<Controls>()
+                .init_resource::<ButtonInput<KeyCode>>()
+                .init_resource::<ButtonInput<MouseButton>>()
+                .init_resource::<AccumulatedMouseMotion>()
+                .init_resource::<AccumulatedMouseScroll>()
+                .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                    std::time::Duration::from_millis(20),
+                ))
+                // The player's custom mouse calibration must not affect these gestures.
+                .insert_resource(Settings::load(
+                    &std::env::temp_dir()
+                        .join(format!("billiards-input-{}.ron", std::process::id())),
+                ))
+                .add_systems(
+                    Update,
+                    (crate::panel::input, read_input, crate::scene::update_view).chain(),
+                );
+            let camera = app.world_mut().spawn(Camera3d::default()).id();
+            app.world_mut()
+                .spawn((crate::scene::Cue, Transform::default(), Visibility::Visible));
+            let window = app
+                .world_mut()
+                .spawn((
+                    Window {
+                        resolution: (1280, 800).into(),
+                        focused: true,
+                        ..default()
+                    },
+                    PrimaryWindow,
+                ))
+                .id();
+            app.update();
+            app.update();
+            Self {
+                app,
+                camera,
+                window,
+            }
+        }
+
+        fn controls(&self) -> &Controls {
+            self.app.world().resource()
+        }
+
+        fn ball(&self, id: &str) -> Point {
+            self.app.world().resource::<SimState>().balls[id].position
+        }
+
+        fn frame(&mut self, keys: &[KeyCode], left: bool, delta: Vec2) {
+            let world = self.app.world_mut();
+            world.resource_mut::<AccumulatedMouseMotion>().delta = delta;
+            let mut input = world.resource_mut::<ButtonInput<KeyCode>>();
+            input.reset_all();
+            for &key in keys {
+                input.press(key);
+            }
+            let mut buttons = world.resource_mut::<ButtonInput<MouseButton>>();
+            buttons.clear();
+            if left {
+                buttons.press(MouseButton::Left);
+            } else {
+                buttons.release(MouseButton::Left);
+            }
+            self.app.update();
+        }
+
+        fn key(&mut self, key: KeyCode) {
+            self.frame(&[key], false, Vec2::ZERO);
+        }
+
+        fn held_motion(&mut self, delta: Vec2) {
+            let world = self.app.world_mut();
+            world.resource_mut::<ButtonInput<KeyCode>>().clear();
+            world.resource_mut::<AccumulatedMouseMotion>().delta = delta;
+            self.app.update();
+        }
+
+        fn overview(&mut self) {
+            self.key(KeyCode::KeyO);
+            let world = self.app.world_mut();
+            // Headless host: supply the viewport that the render plugin normally sets.
+            let mut projection = world.get_mut::<Projection>(self.camera).unwrap();
+            projection.update(1280., 800.);
+            let clip = projection.get_clip_from_view();
+            let mut camera = world.get_mut::<Camera>(self.camera).unwrap();
+            camera.computed.target_info = Some(bevy::camera::RenderTargetInfo {
+                physical_size: UVec2::new(1280, 800),
+                scale_factor: 1.,
+            });
+            camera.computed.clip_from_view = clip;
+            let cursor = world.get::<CursorOptions>(self.window).unwrap();
+            assert!(cursor.visible && cursor.grab_mode == CursorGrabMode::None);
+        }
+
+        fn point_at(&mut self, at: Point, left: bool) {
+            let world = self.app.world_mut();
+            let camera = world.get::<Camera>(self.camera).unwrap();
+            let transform = world.get::<GlobalTransform>(self.camera).unwrap();
+            let pos = camera
+                .world_to_viewport(transform, Vec3::new(at.x, 0.83, at.z))
+                .unwrap();
+            world
+                .get_mut::<Window>(self.window)
+                .unwrap()
+                .set_cursor_position(Some(pos));
+            self.frame(&[], left, Vec2::ZERO);
+        }
+    }
+
     #[test]
-    fn only_a_deliberate_click_in_cue_view_changes_zoom() {
-        let path = crate::bundled_file("catalog.ron");
-        let catalog = billiards_domain::Catalog::load(&path).unwrap();
-        let mut app = App::new();
-        app.add_plugins((MinimalPlugins, billiards_game::GamePlugin::new(catalog)))
-            .init_resource::<Controls>()
-            .init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<ButtonInput<MouseButton>>()
-            .init_resource::<AccumulatedMouseMotion>()
-            .init_resource::<AccumulatedMouseScroll>()
-            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
-                std::time::Duration::from_millis(20),
-            ))
-            .insert_resource(Settings::load(&path))
-            .add_systems(
-                Update,
-                (crate::panel::input, read_input, crate::scene::update_view).chain(),
-            );
-        let camera = app.world_mut().spawn(Camera3d::default()).id();
-        app.world_mut()
-            .spawn((crate::scene::Cue, Transform::default(), Visibility::Visible));
-        app.world_mut().spawn((
-            Window {
-                focused: true,
-                ..default()
+    fn tip_adjustment_is_framerate_independent_and_clamps_to_a_circle() {
+        for fine in [false, true] {
+            let aim = Aim::default();
+            for fps in [30, 60, 144, 240] {
+                let mut edit = TipEdit::new(CueTipOffset::CENTER);
+                let dt = 1. / fps as f32;
+                for _ in 0..fps / 2 {
+                    edit.advance(Vec2::new(192., -256.) * dt, dt, aim, fine);
+                }
+                let gain = if fine { aim.fine_scale } else { 1. };
+                let point = edit.preview();
+                // Exact integration of the first-order filter for a constant input.
+                let response = 1. - aim.smoothing_ms / 500.;
+                assert!((point.side - gain * 0.3 * response).abs() < 1e-5);
+                assert!((point.height - gain * 0.4 * response).abs() < 1e-5);
+                for _ in 0..fps / 2 {
+                    edit.advance(Vec2::ZERO, dt, aim, fine);
+                }
+                assert!(edit.preview().is_valid());
+                assert!((edit.preview().side - gain * 0.3).abs() < 1e-5);
+            }
+        }
+        let mut edit = TipEdit::new(CueTipOffset::CENTER);
+        let aim = Aim {
+            smoothing_ms: 0.,
+            ..default()
+        };
+        edit.advance(Vec2::splat(5000.), 0.01, aim, false);
+        let rim = edit.preview();
+        assert!(rim.is_valid() && rim.side > 0.35 && rim.height < -0.35);
+        edit.advance(Vec2::splat(-1.), 0.01, aim, false);
+        assert!(edit.preview().side < rim.side && edit.preview().height > rim.height);
+    }
+
+    #[test]
+    fn e_locks_the_camera_and_the_release_never_leaks_into_aim_or_stroke() {
+        let mut player = Player::new();
+        player.frame(&[], false, Vec2::new(14., -20.));
+        let view = *player.app.world().get::<Transform>(player.camera).unwrap();
+        let zoom = player.controls().zoom;
+        player.frame(
+            &[KeyCode::KeyE, KeyCode::KeyS, KeyCode::KeyT],
+            true,
+            Vec2::new(80., -64.),
+        );
+        assert!(player.controls().adjusting_tip());
+        let preview = player.controls().tip();
+        assert!(preview.side > 0. && preview.height > 0.);
+        assert!(player.controls().last_shot.is_none() && player.controls().withdrawal().is_none());
+        assert!(!player.controls().zooming && player.controls().zoom == zoom);
+        player.frame(&[], false, Vec2::splat(800.));
+        let tip = player.controls().tip();
+        assert!(!player.controls().adjusting_tip());
+        assert!((tip.side - 0.25).abs() < 1e-6 && (tip.height - 0.20).abs() < 1e-6);
+        player.frame(&[], false, Vec2::ZERO);
+        assert_eq!(
+            *player.app.world().get::<Transform>(player.camera).unwrap(),
+            view
+        );
+        player.frame(&[KeyCode::KeyE], false, Vec2::new(30., 30.));
+        player.key(KeyCode::Escape);
+        assert!(player.controls().engaged && player.controls().tip() == tip);
+        player.frame(&[KeyCode::KeyE], false, Vec2::splat(-55.));
+        player.key(KeyCode::F2);
+        assert_eq!(player.controls().tip(), tip);
+        player.key(KeyCode::Escape);
+        player
+            .app
+            .world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Right);
+        player.key(KeyCode::KeyE);
+        player.frame(&[], false, Vec2::ZERO);
+        assert_eq!(player.controls().tip(), CueTipOffset::CENTER);
+    }
+
+    #[test]
+    fn committed_tip_survives_cancelling_a_stroke_but_resets_on_accepted_shots() {
+        let mut player = Player::new();
+        player.frame(&[KeyCode::KeyE], false, Vec2::new(-96., 128.));
+        player.frame(&[], false, Vec2::ZERO);
+        let tip = player.controls().tip();
+        assert!(tip.side < 0. && tip.height < 0.);
+        player.frame(&[KeyCode::KeyS], false, Vec2::Y * 30.);
+        player.frame(&[], false, Vec2::ZERO);
+        assert_eq!(player.controls().tip(), tip);
+        player.frame(&[KeyCode::KeyS], false, Vec2::Y * 30.);
+        player.held_motion(-Vec2::Y * 40.);
+        let shot = player.controls().last_shot.unwrap();
+        assert_eq!(shot.tip, tip);
+        assert!((shot.speed_mps - 3. * 0.6738).abs() < 1e-4);
+        assert_eq!(player.controls().tip(), CueTipOffset::CENTER);
+        player.frame(&[KeyCode::KeyE], false, Vec2::X * 100.);
+        assert!(!player.controls().adjusting_tip());
+        let velocity = player.app.world().resource::<SimState>().balls["cue"].angular_velocity;
+        assert!(velocity[1] < 0. && velocity[2] > 0.);
+
+        for hard in [false, true] {
+            player.key(KeyCode::KeyR);
+            if player.controls().overview {
+                player.key(KeyCode::KeyO);
+            }
+            player.frame(&[KeyCode::KeyE], false, Vec2::new(-96., 128.));
+            player.frame(&[], false, Vec2::ZERO);
+            if hard {
+                player.overview();
+                player.frame(&[KeyCode::ShiftLeft, KeyCode::KeyT], false, Vec2::ZERO);
+            } else {
+                player.key(KeyCode::KeyT);
+            }
+            let shot = player.controls().last_shot.unwrap();
+            assert_eq!(shot.tip, tip);
+            assert_eq!(shot.speed_mps, if hard { 4.5 } else { 2. });
+            assert_eq!(player.controls().tip(), CueTipOffset::CENTER);
+        }
+    }
+
+    #[test]
+    fn space_only_skips_the_stationary_tail_of_a_real_side_shot() {
+        let mut player = Player::new();
+        let mut session = player.app.world_mut().resource_mut::<Session>();
+        let mut cloth = session.original_cloth();
+        cloth.roll_friction = 0.03;
+        cloth.spin_decel_rad_s2 = 2.;
+        assert!(session.set_cloth(cloth));
+        player.frame(&[KeyCode::KeyE], false, Vec2::X * 160.);
+        player.frame(&[], false, Vec2::ZERO);
+        player.frame(&[KeyCode::KeyS], false, Vec2::Y * 8.);
+        player.held_motion(-Vec2::Y * 8.);
+        player.key(KeyCode::Space);
+        for _ in 0..100 {
+            if player.app.world().resource::<SimState>().only_spinning() {
+                break;
+            }
+            player.frame(&[], false, Vec2::ZERO);
+        }
+        assert!(player.app.world().resource::<SimState>().only_spinning());
+        let at = player.ball("cue");
+        player.key(KeyCode::Space);
+        player.frame(&[], false, Vec2::ZERO);
+        assert_eq!(
+            player.app.world().resource::<Session>().phase(),
+            SessionPhase::Ready
+        );
+        assert_eq!(player.ball("cue"), at);
+    }
+
+    #[test]
+    fn interrupted_tip_edits_revert_to_the_last_confirmed_contact() {
+        let mut player = Player::new();
+        player.frame(&[KeyCode::KeyE], false, Vec2::Y * 48.);
+        player.frame(&[], false, Vec2::ZERO);
+        let saved = player.controls().tip();
+        for interrupt in [KeyCode::KeyO, KeyCode::KeyM, KeyCode::F3] {
+            player.frame(&[KeyCode::KeyE], false, Vec2::X * 80.);
+            assert!(player.controls().adjusting_tip());
+            player.key(interrupt);
+            assert!(!player.controls().adjusting_tip());
+            assert_eq!(player.controls().tip(), saved);
+            if player.controls().overview {
+                player.key(KeyCode::KeyO);
+            }
+            if player.controls().placement.is_some() {
+                player.key(KeyCode::Escape);
+            }
+        }
+        player.frame(&[KeyCode::KeyE], false, Vec2::X * 80.);
+        player
+            .app
+            .world_mut()
+            .get_mut::<Window>(player.window)
+            .unwrap()
+            .focused = false;
+        player.frame(&[], false, Vec2::ZERO);
+        assert!(!player.controls().engaged);
+        assert_eq!(player.controls().tip(), saved);
+    }
+
+    #[test]
+    fn drag_zoom_preserves_aim_and_ignores_recapture_clicks_and_strokes() {
+        let mut player = Player::new();
+        player.key(KeyCode::Escape);
+        player.frame(&[], true, Vec2::splat(25.0));
+        assert!(player.controls().engaged);
+        assert_eq!(player.controls().zoom, 1.);
+        player.frame(&[], false, Vec2::ZERO);
+        player.frame(&[KeyCode::ControlLeft], true, Vec2::ZERO);
+        assert_eq!(player.controls().zoom, 1.);
+        player.frame(&[], true, Vec2::new(150., -160.));
+        let mid = player.controls().zoom;
+        assert!((mid - std::f32::consts::SQRT_2).abs() < 1e-5);
+        player.frame(&[], true, Vec2::new(0., -400.));
+        assert_eq!(player.controls().zoom, 2.);
+        player.frame(&[], true, Vec2::new(100., 920.));
+        assert_eq!(player.controls().zoom, 0.5);
+        player.frame(&[], false, Vec2::ZERO);
+        assert_eq!(player.controls().yaw, 0.);
+        assert_eq!(player.controls().elevation, DEFAULT_ELEVATION);
+        assert_eq!(player.controls().distance, DEFAULT_DISTANCE);
+        player.frame(&[KeyCode::KeyS], true, Vec2::new(0., 32.));
+        assert!(player.controls().withdrawal().unwrap() > 0.);
+        player.key(KeyCode::KeyO);
+        player.frame(&[], true, Vec2::splat(100.));
+        player.key(KeyCode::KeyO);
+        assert_eq!(player.controls().zoom, 0.5);
+    }
+
+    #[test]
+    fn f3_shuffles_once_per_press_in_both_views_without_realigning_the_player() {
+        let mut player = Player::new();
+        player.key(KeyCode::KeyM);
+        player.frame(&[], false, Vec2::new(55., -75.));
+        player.key(KeyCode::KeyM);
+        let cue = player.ball("cue");
+        let opening = player.ball("8");
+        {
+            let mut controls = player.app.world_mut().resource_mut::<Controls>();
+            controls.zoom = 1.4;
+            controls.yaw = -0.5;
+        }
+        player.key(KeyCode::F3);
+        let first = player.ball("8");
+        assert_ne!(first, opening);
+        assert_eq!(player.ball("cue"), cue);
+        assert!(!player.controls().overview);
+        // Hold F3 for a second frame without a new keydown.
+        player
+            .app
+            .world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+        player.app.update();
+        assert_eq!(player.ball("8"), first);
+        player.overview();
+        player.point_at(first, true);
+        player.point_at(Point::default(), true);
+        assert!(player.controls().placement.is_some());
+        player.key(KeyCode::F3);
+        let second = player.ball("8");
+        assert_ne!(second, first);
+        assert!(player.controls().overview && player.controls().placement.is_none());
+        assert_eq!(player.controls().zoom, 1.4);
+        assert_eq!(player.controls().yaw, -0.5);
+        assert_eq!(player.ball("cue"), cue);
+        player.key(KeyCode::F2);
+        player.key(KeyCode::F3);
+        assert_eq!(player.ball("8"), second);
+        player.key(KeyCode::Escape);
+        player.key(KeyCode::KeyR);
+        player.frame(&[], false, Vec2::ZERO);
+        assert_eq!(player.ball("8"), opening);
+    }
+
+    #[test]
+    fn m_moves_in_camera_space_without_switching_view_and_can_be_cancelled() {
+        let mut player = Player::new();
+        let before = player.ball("cue");
+        player.app.world_mut().resource_mut::<Controls>().yaw = std::f32::consts::FRAC_PI_2;
+        player.key(KeyCode::KeyM);
+        player.frame(&[KeyCode::KeyT], false, Vec2::new(100., -200.));
+        let target = before + Point::new(-0.15, 0.30);
+        assert!((player.controls().preview("cue").unwrap() - target).length() < 1e-5);
+        assert!(!player.controls().overview);
+        assert_eq!(player.ball("cue"), before);
+        assert_eq!(
+            player.app.world().resource::<Session>().phase(),
+            SessionPhase::Ready
+        );
+        player.key(KeyCode::Escape);
+        assert!(player.controls().engaged && player.controls().placement.is_none());
+        assert_eq!(player.ball("cue"), before);
+        player.key(KeyCode::KeyM);
+        player.frame(&[], false, Vec2::new(100., -200.));
+        player.frame(&[], true, Vec2::ZERO);
+        assert!((player.ball("cue") - target).length() < 1e-5);
+        assert!(!player.controls().zooming);
+        assert_eq!(player.controls().yaw, std::f32::consts::FRAC_PI_2);
+        player.key(KeyCode::KeyM);
+        player.frame(&[], false, Vec2::splat(-10000.));
+        player.key(KeyCode::KeyM);
+        assert!(player.controls().placement.is_none());
+        assert!(player.ball("cue").x < 1.27 && player.ball("cue").z < 0.635);
+        assert!(player.ball("cue").x > 1.0);
+        assert!(
+            player
+                .app
+                .world()
+                .resource::<SimState>()
+                .can_place("cue", player.ball("cue"))
+        );
+    }
+
+    #[test]
+    fn overview_supports_drag_and_two_click_placement_and_rejects_overlap() {
+        let mut player = Player::new();
+        player.overview();
+        let original = player.ball("8");
+        let target = Point::new(-0.10, 0.23);
+        player.point_at(original, true);
+        player.point_at(target, true);
+        assert_eq!(player.ball("8"), original);
+        assert!((player.controls().preview("8").unwrap() - target).length() < 1e-5);
+        player.point_at(target, false);
+        assert!((player.ball("8") - target).length() < 1e-5);
+        player.point_at(target, true);
+        player.point_at(player.ball("cue"), false);
+        assert!((player.ball("8") - target).length() < 1e-5);
+        assert!(player.controls().placement.is_none());
+        let cue = player.ball("cue");
+        player.point_at(cue, true);
+        player.point_at(cue, false);
+        player.point_at(Point::default(), false);
+        player.point_at(Point::default(), true);
+        assert!(player.ball("cue").length() < 1e-5);
+        player.key(KeyCode::KeyO);
+        let options = player
+            .app
+            .world()
+            .get::<CursorOptions>(player.window)
+            .unwrap();
+        assert!(!options.visible && options.grab_mode == CursorGrabMode::Locked);
+    }
+
+    #[test]
+    fn switching_view_settings_or_focus_aborts_a_preview_without_committing() {
+        let mut player = Player::new();
+        let start = player.ball("cue");
+        player.key(KeyCode::KeyM);
+        player.frame(&[], false, Vec2::splat(60.));
+        player.overview();
+        assert_eq!(player.ball("cue"), start);
+        assert!(player.controls().placement.is_none());
+        player.point_at(start, true);
+        player.point_at(Point::default(), true);
+        player.key(KeyCode::F2);
+        assert!(player.controls().placement.is_none());
+        assert_eq!(player.ball("cue"), start);
+        player.key(KeyCode::Escape);
+        assert!(player.controls().engaged && player.controls().overview);
+        player.point_at(start, true);
+        player.point_at(Point::default(), true);
+        player
+            .app
+            .world_mut()
+            .get_mut::<Window>(player.window)
+            .unwrap()
+            .focused = false;
+        player.frame(&[], false, Vec2::ZERO);
+        assert!(!player.controls().engaged && player.controls().placement.is_none());
+        assert_eq!(player.ball("cue"), start);
+    }
+
+    #[test]
+    fn a_shot_blocks_edits_and_reset_discards_pending_moves() {
+        let mut player = Player::new();
+        let start = player.ball("cue");
+        player.key(KeyCode::KeyT);
+        player.key(KeyCode::KeyM);
+        assert!(player.controls().placement.is_none());
+        player.overview();
+        player.point_at(player.ball("8"), true);
+        assert!(player.controls().placement.is_none());
+        player.key(KeyCode::KeyR);
+        player.frame(&[], false, Vec2::ZERO);
+        player.point_at(start, true);
+        player.point_at(Point::default(), true);
+        assert!(player.controls().placement.is_some());
+        player.key(KeyCode::KeyR);
+        player.frame(&[], false, Vec2::ZERO);
+        assert_eq!(player.ball("cue"), start);
+        assert!(player.controls().placement.is_none());
+    }
+
+    #[test]
+    fn pocket_tray_restores_the_selected_ball_without_resetting_the_others() {
+        let mut player = Player::new();
+        player.overview();
+        let other = player.ball("12");
+        let world = player.app.world_mut();
+        world
+            .resource_mut::<SimState>()
+            .balls
+            .get_mut("9")
+            .unwrap()
+            .pocketed = true;
+        world.spawn((
+            crate::hud::PocketBall("9".into()),
+            bevy::ui::RelativeCursorPosition {
+                cursor_over: true,
+                normalized: Some(Vec2::ZERO),
             },
-            PrimaryWindow,
         ));
-        app.update();
-
-        let fov = |app: &App| match app.world().get::<Projection>(camera).unwrap() {
-            Projection::Perspective(lens) => lens.fov,
-            _ => panic!("Expected the cue view"),
-        };
-        let normal_fov = fov(&app);
-        let frame = |app: &mut App, key: Option<KeyCode>, click: bool| {
-            if let Some(key) = key {
-                app.world_mut()
-                    .resource_mut::<ButtonInput<KeyCode>>()
-                    .press(key);
-            }
-            if click {
-                app.world_mut()
-                    .resource_mut::<ButtonInput<MouseButton>>()
-                    .press(MouseButton::Left);
-            }
-            app.update();
-            app.world_mut()
-                .resource_mut::<ButtonInput<KeyCode>>()
-                .reset_all();
-            app.world_mut()
-                .resource_mut::<ButtonInput<MouseButton>>()
-                .reset_all();
-            app.world().resource::<Controls>().zoom
-        };
-
-        assert_eq!(frame(&mut app, Some(KeyCode::Escape), false), Zoom::Normal);
-        assert_eq!(frame(&mut app, None, true), Zoom::Normal); // Recapture only.
-        assert!(app.world().resource::<Controls>().engaged);
-        assert_eq!(frame(&mut app, Some(KeyCode::F2), true), Zoom::Normal);
-        assert_eq!(frame(&mut app, Some(KeyCode::Escape), true), Zoom::Normal);
-
-        app.world_mut()
-            .resource_mut::<AccumulatedMouseScroll>()
-            .delta
-            .y = -2.;
-        frame(&mut app, None, false);
-        app.world_mut()
-            .resource_mut::<AccumulatedMouseScroll>()
-            .delta = Vec2::ZERO;
-        let distance = app.world().resource::<Controls>().distance;
-        assert_eq!(frame(&mut app, None, true), Zoom::Wide);
-        assert_eq!(frame(&mut app, None, true), Zoom::Normal);
-        assert_eq!(app.world().resource::<Controls>().distance, distance);
-        assert_eq!(
-            frame(&mut app, Some(KeyCode::ControlLeft), true),
-            Zoom::Close
+        let tray = Point::new(0., -0.79);
+        player.point_at(tray, true);
+        player.point_at(other, true);
+        assert!(
+            player
+                .controls()
+                .placement
+                .as_ref()
+                .unwrap()
+                .blocked
+                .is_some()
         );
-        assert_eq!(frame(&mut app, Some(KeyCode::KeyT), false), Zoom::Close);
-        assert_eq!(frame(&mut app, Some(KeyCode::KeyR), false), Zoom::Close);
-        assert_eq!(frame(&mut app, None, true), Zoom::Normal);
-
-        // Zooming during a backswing must preserve the hand movement.
-        app.world_mut()
-            .resource_mut::<AccumulatedMouseMotion>()
-            .delta
-            .y = 32.;
-        assert_eq!(frame(&mut app, Some(KeyCode::KeyS), true), Zoom::Wide);
-        assert!(app.world().resource::<Controls>().withdrawal().unwrap() > 0.);
-        app.world_mut()
-            .resource_mut::<AccumulatedMouseMotion>()
-            .delta = Vec2::ZERO;
-        for _ in 0..10 {
-            app.update();
-        }
-        let wide_fov = fov(&app);
-        assert!(wide_fov > normal_fov);
-        assert_eq!(frame(&mut app, Some(KeyCode::KeyO), false), Zoom::Wide);
-        assert_eq!(frame(&mut app, None, true), Zoom::Wide);
-        // Check the first frame after switching back, before a second zoom
-        // animation could hide a transient return to the default lens.
-        for key in [KeyCode::KeyO, KeyCode::KeyR, KeyCode::Digit2, KeyCode::KeyT] {
-            assert_eq!(frame(&mut app, Some(key), false), Zoom::Wide);
-            assert_eq!(fov(&app), wide_fov);
-        }
-        assert_eq!(
-            app.world().resource::<Session>().phase(),
-            SessionPhase::InMotion
-        );
-        assert_eq!(frame(&mut app, None, true), Zoom::Wide);
-        assert_eq!(fov(&app), wide_fov);
+        player.point_at(other, false);
+        assert!(player.app.world().resource::<SimState>().balls["9"].pocketed);
+        player.point_at(tray, true);
+        let target = Point::new(-0.80, 0.12);
+        player.point_at(target, true);
+        assert!((player.controls().preview("9").unwrap() - target).length() < 1e-5);
+        player.point_at(target, false);
+        assert!(!player.app.world().resource::<SimState>().balls["9"].pocketed);
+        assert!((player.ball("9") - target).length() < 1e-5);
+        assert_eq!(player.ball("12"), other);
+        assert_eq!(player.controls().zoom, 1.);
     }
 
     #[test]

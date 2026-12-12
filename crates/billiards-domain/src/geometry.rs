@@ -34,7 +34,8 @@ pub struct Pocket {
 pub(crate) const PLACEMENT_TOLERANCE: f32 = 1e-6;
 
 impl TableGeometry {
-    pub(crate) fn supports_ball(&self, center: Point, radius: f32) -> bool {
+    /// The same bed cutouts and cushion faces constrain initial and in-game placement.
+    pub fn supports_ball(&self, center: Point, radius: f32) -> bool {
         center.x.is_finite()
             && center.z.is_finite()
             && contains(&self.bed_outline, center)

@@ -1,6 +1,6 @@
 (
-    id: "rack",
-    name: "三角开球",
+    id: "free",
+    name: "自由模式",
     table: "chinese-nine-foot",
     cloth: "chinese-cloth",
     balls: [

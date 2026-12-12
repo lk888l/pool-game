@@ -1,11 +1,5 @@
 (
     tables: ["tables/chinese-nine-foot.ron"],
     cloths: ["cloths/chinese-cloth.ron"],
-    practices: [
-        "practices/straight.ron",
-        "practices/cut.ron",
-        "practices/cushion.ron",
-        "practices/rack.ron",
-        "practices/spread.ron",
-    ],
+    practices: ["practices/free.ron"],
 )

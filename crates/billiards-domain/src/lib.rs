@@ -164,6 +164,15 @@ pub struct PracticeSpec {
     pub aim: Point,
 }
 
+impl PracticeSpec {
+    pub fn cue_ball(&self) -> &BallSpec {
+        self.balls
+            .iter()
+            .find(|ball| ball.role == BallRole::Cue)
+            .expect("a validated practice has a cue ball")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Setup {
     pub table: TableSpec,
@@ -171,10 +180,70 @@ pub struct Setup {
     pub practice: PracticeSpec,
 }
 
+/// Rise of the butt per metre along the table, shared by the cue pose and strike.
+pub const CUE_SLOPE: f32 = 0.065;
+
+/// Contact point on the ball, viewed down the shaft, in units of ball radius.
+/// Positive values mean right english and follow respectively.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CueTipOffset {
+    pub side: f32,
+    pub height: f32,
+}
+
+impl CueTipOffset {
+    pub const CENTER: Self = Self {
+        side: 0.,
+        height: 0.,
+    };
+    pub const MAX_RADIUS: f32 = 0.5;
+
+    pub fn is_valid(self) -> bool {
+        // Normalizing a diagonal mouse movement to the circle can round up one ulp.
+        self.side.hypot(self.height) <= Self::MAX_RADIUS + f32::EPSILON
+    }
+
+    /// At equal shaft speed, a larger lever arm sends more energy into rotation.
+    /// Normalize to the existing centre-ball calibration. Fixed-speed shots bypass this.
+    pub fn speed_factor(self, ball_mass_kg: f32) -> f32 {
+        const CUE_MASS_KG: f32 = 0.567;
+        let center = 1.0 + ball_mass_kg / CUE_MASS_KG;
+        center / (center + 2.5 * (self.side * self.side + self.height * self.height))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShotCommand {
+    /// Horizontal shaft direction before squirt.
     pub direction: Point,
+    /// Actual initial ball speed on the cloth, after accounting for the tip offset.
     pub speed_mps: f32,
+    pub tip: CueTipOffset,
+    /// Scales the initial deflection angle only.
+    pub squirt_scale: f32,
+}
+
+impl ShotCommand {
+    pub const MAX_SQUIRT_SCALE: f32 = 2.0;
+
+    pub const fn centered(direction: Point, speed_mps: f32) -> Self {
+        Self {
+            direction,
+            speed_mps,
+            tip: CueTipOffset::CENTER,
+            squirt_scale: 1.0,
+        }
+    }
+
+    pub fn is_valid(self) -> bool {
+        let length = self.direction.length();
+        length.is_finite()
+            && length > f32::EPSILON
+            && self.speed_mps.is_finite()
+            && self.speed_mps > 0.0
+            && self.tip.is_valid()
+            && (0.0..=Self::MAX_SQUIRT_SCALE).contains(&self.squirt_scale)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

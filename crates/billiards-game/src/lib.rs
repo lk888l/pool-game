@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use bevy::prelude::*;
-use billiards_domain::{BallRole, Catalog, ClothSpec, FactKind, Setup, ShotCommand, ShotFact};
+use billiards_domain::{
+    Catalog, ClothSpec, FactKind, Point, Setup, ShotCommand, ShotFact, TableSpec,
+};
 use billiards_sim::{SimControl, SimSet, SimState, SimulationPlugin};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,16 +43,8 @@ pub trait RuleSet: Send + Sync + 'static {
 pub struct TrainingRules;
 
 impl RuleSet for TrainingRules {
-    fn adjudicate(&mut self, _setup: &Setup, report: &ShotReport) -> Ruling {
-        if report
-            .facts
-            .iter()
-            .any(|f| matches!(f.kind, FactKind::Pocketed { .. }))
-        {
-            Ruling::AwaitReset
-        } else {
-            Ruling::Continue
-        }
+    fn adjudicate(&mut self, _setup: &Setup, _report: &ShotReport) -> Ruling {
+        Ruling::Continue
     }
 }
 
@@ -133,24 +127,52 @@ impl Session {
         self.last_report.as_ref()
     }
 
+    /// Edits are only allowed between strokes on the currently published table.
+    pub fn place_ball(&self, sim: &mut SimState, id: &str, at: Point) -> bool {
+        self.phase == SessionPhase::Ready && !self.reset_pending && sim.place_ball(id, at)
+    }
+
+    /// Scatter every target, including pocketed balls, around the stationary cue.
+    pub fn shuffle_objects(&self, sim: &mut SimState) -> bool {
+        if self.phase != SessionPhase::Ready || self.reset_pending {
+            return false;
+        }
+        let table = &self.setup.table;
+        let diameter = 2.0 * table.ball_radius_m;
+        let length = table.length_m - diameter;
+        let width = table.width_m - diameter;
+        let practice = &self.setup.practice;
+        // Bound sampling for unusually crowded custom tables. The simulation
+        // accepts a complete layout or keeps the previous one intact.
+        let candidates = (0..64 * practice.balls.len()).map(|_| {
+            Point::new(
+                (fastrand::f32() - 0.5) * length,
+                (fastrand::f32() - 0.5) * width,
+            )
+        });
+        sim.place_object_balls(&practice.cue_ball().id, candidates)
+    }
+
     /// Queue exactly one physical shot. Invalid or out-of-turn input has no effect.
     pub fn shoot(&mut self, mut command: ShotCommand) -> bool {
         if self.phase != SessionPhase::Ready
-            || !command.speed_mps.is_finite()
-            || command.speed_mps <= 0.0
+            || !command.is_valid()
             || command.speed_mps > self.setup.cloth.max_speed_mps
         {
             return false;
         }
-        let length = command.direction.x.hypot(command.direction.z);
-        if !length.is_finite() || length <= f32::EPSILON {
-            return false;
-        }
+        let length = command.direction.length();
         command.direction.x /= length;
         command.direction.z /= length;
         self.queued_shot = Some(command);
         self.phase = SessionPhase::InMotion;
         true
+    }
+
+    /// Finish a shot which no longer has any translation or rolling spin.
+    /// The usual fixed step will publish Settled and adjudicate the shot.
+    pub fn skip_spin(&self, sim: &mut SimState) -> bool {
+        self.active_shot.is_some() && sim.request_skip_spin()
     }
 
     /// Restore the selected practice, cancelling in-flight and unconsumed commands.
@@ -232,23 +254,37 @@ fn submit<R: RuleSet>(
     }
 }
 
+/// Search outwards only after all the other balls have finished moving.
+fn respot_cue(sim: &mut SimState, table: &TableSpec, id: &str) -> bool {
+    if sim.place_ball(id, Point::default()) {
+        return true;
+    }
+    let step = table.ball_radius_m * 0.5;
+    let limit = (table.length_m.hypot(table.width_m) * 0.5 / step).ceil() as usize;
+    for ring in 1..=limit {
+        let radius = ring as f32 * step;
+        let samples = 8 * ring;
+        for i in 0..samples {
+            let angle = std::f32::consts::TAU * i as f32 / samples as f32;
+            if sim.place_ball(id, Point::new(angle.cos(), angle.sin()) * radius) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn collect<R: RuleSet>(
     mut session: ResMut<Session>,
-    sim: Res<SimState>,
+    mut sim: ResMut<SimState>,
     mut rules: ResMut<Rules<R>>,
 ) {
     let session = &mut *session;
     let Some(report) = &mut session.active_shot else {
         return;
     };
-    if let Some(cue) = session
-        .setup
-        .practice
-        .balls
-        .iter()
-        .find(|b| b.role == BallRole::Cue)
-        && let Some(pose) = sim.balls.get(&cue.id)
-    {
+    let cue = session.setup.practice.cue_ball();
+    if let Some(pose) = sim.balls.get(&cue.id) {
         if report.first_cue_rail_mps.is_none()
             && !pose.pocketed
             && let Some(impact) = sim.facts.iter().find(|event|
@@ -279,15 +315,10 @@ fn collect<R: RuleSet>(
     {
         let report = session.active_shot.take().unwrap();
         let ruling = rules.0.adjudicate(&session.setup, &report);
-        // A cue ball must be on the bed before any rule may grant another stroke.
-        let cue_available = session
-            .setup
-            .practice
-            .balls
-            .iter()
-            .filter(|b| b.role == BallRole::Cue)
-            .any(|b| sim.balls.get(&b.id).is_some_and(|state| !state.pocketed));
-        session.phase = if ruling == Ruling::Continue && cue_available {
+        // Record the actual pocket first. Re-spotting is outside the measured shot.
+        session.phase = if ruling == Ruling::Continue
+            && (!sim.balls[&cue.id].pocketed || respot_cue(&mut sim, &session.setup.table, &cue.id))
+        {
             SessionPhase::Ready
         } else {
             SessionPhase::AwaitReset

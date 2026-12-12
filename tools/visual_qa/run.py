@@ -4,7 +4,7 @@
     python tools/visual_qa/run.py . after
 
 Requires Rust, Python 3.10+ and Pillow. Output is saved in target/visual-qa/<label>.
-All instrumentation and the two extra shot layouts are installed in an isolated copy.
+All instrumentation and reference trajectories are installed in an isolated copy.
 """
 import argparse
 import json
@@ -23,6 +23,14 @@ ROOT = Path(__file__).resolve().parents[2]
 TEMP = ROOT / "target/visual-qa"
 SIZE = (1920, 1080)
 MODES = ("views", "bench", "shots", "motion")
+# Capture counts and frame durations in milliseconds.
+CLIPS = {
+    "motion": (("pan", 16, 100), ("roll", 20, 100)),
+    "break": (("break", 30, 80),),
+    "spin-demo": (("tip", 125, 40),),
+}
+FREE_VIEWS = ("opening", "zoom", "move", "pocket", "drag", "return", "shuffle")
+SPIN_VIEWS = ("center", "high-right", "locked", "low-left", "limit", "backswing", "strike", "settings", "help")
 VIEW_NAMES = (
     "aim", "overview", "pocket", "corner", "side",
     "nap-with", "nap-against", "resin-ball", "resin-cue",
@@ -38,23 +46,40 @@ WINDOW_SETTINGS = """resolution: bevy::window::WindowResolution::new(1920, 1080)
 
 
 def add_review_layouts(assets):
-    for layout, x in [("jaw", 0.0435), ("side-pocket", 0.0)]:
+    # Reference trajectories belong to the isolated QA workspace. The game
+    # ships only its free-play opening and has no practice selection keys.
+    folder = assets / "practices"
+    for layout, cue, target, aim in [
+        ("straight", (-0.64, 0.0), (0.24, 0.0), (1.0, 0.0)),
+        ("cut", (-0.64, 0.0), (0.24, 0.033), (1.0, 0.0)),
+        ("cushion", (-0.56, -0.14), (0.56, -0.30), (0.8, 0.6)),
+        ("jaw", (0.0435, 0.475), (-0.8, -0.42), (0.0, 1.0)),
+        ("side-pocket", (0.0, 0.475), (-0.8, -0.42), (0.0, 1.0)),
+    ]:
         fixture = f"""(
     id: "{layout}", name: "{layout}",
     table: "chinese-nine-foot", cloth: "chinese-cloth",
     balls: [
-        (id: "cue", role: Cue, position: (x: {x}, z: 0.475)),
-        (id: "object", role: Object, position: (x: -0.8, z: -0.42)),
+        (id: "cue", role: Cue, position: (x: {cue[0]}, z: {cue[1]})),
+        (id: "object", role: Object, position: (x: {target[0]}, z: {target[1]})),
     ],
-    aim: (x: 0.0, z: 1.0),
+    aim: (x: {aim[0]}, z: {aim[1]}),
 )"""
-        (assets / f"practices/{layout}.ron").write_text(fixture, encoding="utf-8")
+        (folder / f"{layout}.ron").write_text(fixture, encoding="utf-8")
+    opening = "free" if (folder / "free.ron").is_file() else "rack"
+    if not (folder / "spread.ron").is_file():
+        # Expose all 15 pigments to the camera for the material review.
+        layout = (folder / "free.ron").read_text(encoding="utf-8")
+        layout = layout.replace('id: "free"', 'id: "spread"')
+        def scatter(match):
+            i = int(match[2]) - 1
+            return f"{match[1]}(x: {-0.35 + 0.31 * (i % 5):.3f}, z: {-0.38 + 0.19 * ((i * 3 + i // 5) % 5):.3f})"
+        layout = re.sub(r'(id: "(\d+)", role: Object, position: )\([^)]+\)', scatter, layout)
+        (folder / "spread.ron").write_text(layout, encoding="utf-8")
+    names = ["straight", "cut", "cushion", "jaw", "side-pocket", opening, "spread"]
+    paths = ", ".join(f'"practices/{name}.ron"' for name in names)
     catalog = (assets / "catalog.ron").read_text(encoding="utf-8")
-    references = '"practices/cushion.ron",'
-    assert references in catalog, "expected the three production training layouts"
-    catalog = catalog.replace(
-        references, references + ' "practices/jaw.ron", "practices/side-pocket.ron",', 1
-    )
+    catalog = re.sub(r"practices:\s*\[[^\]]*\]", f"practices: [{paths}]", catalog)
     (assets / "qa-catalog.ron").write_text(catalog, encoding="utf-8")
 
 
@@ -76,6 +101,10 @@ def prepare(source, work):
     shutil.copy2(Path(__file__).with_name("driver.rs"), desktop / "src/visual_review.rs")
     with (desktop / "Cargo.toml").open("a", encoding="utf-8") as manifest:
         manifest.write('\n[[bin]]\nname="billiards-visual-review"\npath="src/review.rs"\n')
+        # The comparative view and timing passes also build pre-spin versions.
+        manifest.write('\n[features]\nreview-spin=[]\n')
+        if 'fn adjusting_tip(' in (desktop / "src/controls.rs").read_text(encoding="utf-8"):
+            manifest.write('default=["review-spin"]\n')
     add_review_layouts(work / "assets")
 
 
@@ -83,22 +112,27 @@ def export_frames(output, mode):
     def open_frame(raw):
         return Image.frombytes("RGBA", SIZE, raw.read_bytes()).convert("RGB")
 
-    if mode in ("motion", "break"):
-        for take in (("break",) if mode == "break" else ("pan", "roll")):
+    if mode in CLIPS:
+        for take, count, duration in CLIPS[mode]:
             sequence = sorted(output.glob(take + "-*.rgba"))
-            assert len(sequence) == {"pan": 16, "roll": 20, "break": 30}[take], "missing motion frames"
+            assert len(sequence) == count, "missing motion frames"
             frames = [
                 open_frame(raw).resize((960, 540), Image.Resampling.LANCZOS) for raw in sequence
             ]
             frames[0].save(
                 output / (take + ".webp"), save_all=True, append_images=frames[1:],
-                duration=80 if mode == "break" else 100, loop=0, quality=88,
+                duration=duration, loop=0, quality=88,
             )
             for raw in sequence:
                 raw.unlink()
         return
-    if mode == "calibrate":
-        for key in ("bank-default", "bank-softer"):
+    if mode in ("calibrate", "free", "spin"):
+        names = {
+            "calibrate": ("bank-default", "bank-softer"),
+            "free": [f"free-{s}" for s in FREE_VIEWS],
+            "spin": [f"spin-{s}" for s in SPIN_VIEWS],
+        }[mode]
+        for key in names:
             raw = output / (key + ".rgba")
             open_frame(raw).save(raw.with_suffix(".png"))
             raw.unlink()
@@ -123,12 +157,14 @@ def clear_outputs(output, mode):
         names = ["perf.json", "frame-ms.csv"]
     elif mode == "shots":
         names = ["shot-*.rgba", "shot-*.png"]
-    elif mode == "break":
-        names = ["break-*.rgba", "break.webp"]
+    elif mode in CLIPS:
+        names = [take + suffix for take, _, _ in CLIPS[mode] for suffix in ("-*.rgba", ".webp")]
     elif mode == "calibrate":
         names = ["bank-*.rgba", "bank-*.png"]
+    elif mode in ("free", "spin"):
+        names = [f"{mode}-*.rgba", f"{mode}-*.png"]
     else:
-        names = ["pan-*.rgba", "roll-*.rgba", "pan.webp", "roll.webp"]
+        raise ValueError(mode)
     for pattern in names:
         for path in output.glob(pattern):
             path.unlink()
@@ -158,8 +194,8 @@ def summarize(output, log):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("label", choices=["before", "after", "review", "control", "feel"])
-    parser.add_argument("--modes", nargs="+", default=MODES, choices=(*MODES, "break", "calibrate"))
+    parser.add_argument("label", choices=["before", "after", "review", "control", "feel", "free", "spin"])
+    parser.add_argument("--modes", nargs="+", default=MODES, choices=(*MODES, "break", "calibrate", "free", "spin", "spin-demo"))
     parser.add_argument("--reuse-exe", action="store_true", help="rerun a previously prepared copy")
     parser.add_argument("--adapter", help="require a specific GPU name or substring")
     args = parser.parse_args()
@@ -197,7 +233,7 @@ def main():
         if args.adapter:
             env["WGPU_ADAPTER_NAME"] = args.adapter
         log_path = output / (mode + ".log")
-        catalog = "qa-catalog.ron" if mode == "shots" else "catalog.ron"
+        catalog = "catalog.ron" if mode in ("free", "spin", "spin-demo") else "qa-catalog.ron"
         with log_path.open("w", encoding="utf-8") as log:
             result = subprocess.run(
                 [str(exe), str(work / "assets" / catalog)], cwd=work,

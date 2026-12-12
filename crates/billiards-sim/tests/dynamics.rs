@@ -2,12 +2,17 @@ use std::path::Path;
 
 use bevy::prelude::*;
 use bevy_rapier3d::prelude::{PhysicsSet, RapierBevyComponentApply, Velocity};
-use billiards_domain::{BallFriction, BallRole, Catalog, FactKind, Point, Setup, ShotCommand};
+use billiards_domain::{
+    BallFriction, BallRole, Catalog, CueTipOffset, FactKind, Point, Setup, ShotCommand,
+};
 use billiards_sim::{BallState, HZ, SimControl, SimState, SimulationPlugin};
 
 fn equipment() -> Setup {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/catalog.ron");
-    Catalog::load(&path).unwrap().setup(0).unwrap()
+    let mut setup = Catalog::load(&path).unwrap().setup(0).unwrap();
+    // Individual impact tests use only the cue ball and one target.
+    setup.practice.balls.truncate(2);
+    setup
 }
 
 struct Table {
@@ -17,7 +22,11 @@ struct Table {
 }
 
 impl Table {
-    fn start(mut setup: Setup, cue: Point, object: Point, direction: Point, speed: f32) -> Self {
+    fn start(setup: Setup, cue: Point, object: Point, direction: Point, speed: f32) -> Self {
+        Self::play(setup, cue, object, ShotCommand::centered(direction, speed))
+    }
+
+    fn play(mut setup: Setup, cue: Point, object: Point, shot: ShotCommand) -> Self {
         let mut cue_id = None;
         let mut object_id = None;
         for ball in &mut setup.practice.balls {
@@ -35,12 +44,7 @@ impl Table {
         app.update();
         app.world_mut().resource_mut::<SimControl>().reset(setup);
         app.world_mut().run_schedule(FixedUpdate);
-        app.world_mut()
-            .resource_mut::<SimControl>()
-            .strike(ShotCommand {
-                direction,
-                speed_mps: speed,
-            });
+        app.world_mut().resource_mut::<SimControl>().strike(shot);
         Self {
             app,
             cue: cue_id.unwrap(),
@@ -87,6 +91,109 @@ impl Table {
 
 const AWAY: Point = Point::new(-0.8, -0.42);
 const EAST: Point = Point::new(1.0, 0.0);
+
+#[test]
+fn follow_and_draw_work_through_a_real_contact_and_long_draw_wears_off() {
+    let travel = |height: f32, distance: f32| {
+        let shot = ShotCommand {
+            tip: CueTipOffset { side: 0., height },
+            ..ShotCommand::centered(EAST, 2.)
+        };
+        let mut table = Table::play(
+            equipment(),
+            Point::new(-0.8, 0.),
+            Point::new(distance - 0.8, 0.),
+            shot,
+        );
+        for _ in 0..400 {
+            table.tick();
+            if table
+                .state()
+                .facts
+                .iter()
+                .any(|f| matches!(f.kind, FactKind::BallContact { .. }))
+            {
+                let x = table.state().balls[&table.cue].position.x;
+                for _ in 0..48 {
+                    table.tick();
+                }
+                let cue = &table.state().balls[&table.cue];
+                assert!(cue.position.z.abs() < 1e-5);
+                return cue.position.x - x;
+            }
+        }
+        panic!("no head-on impact");
+    };
+    let [draw, center, follow] = [-0.4, 0., 0.4].map(|height| travel(height, 0.18));
+    let long = travel(-0.4, 1.4);
+    println!(
+        "Cue travel 0.20 s after impact: draw {draw:.4}, center {center:.4}, follow {follow:.4}, long draw {long:.4}"
+    );
+    assert!(draw < -0.02 && center > draw && center < follow && follow > 0.03);
+    assert!(long > 0.01);
+}
+
+#[test]
+fn squirt_and_swerve_are_mirrored_and_faster_shots_bend_later() {
+    let run = |speed: f32, side: f32| {
+        let shot = ShotCommand {
+            tip: CueTipOffset { side, height: 0. },
+            ..ShotCommand::centered(EAST, speed)
+        };
+        let mut setup = equipment();
+        setup.cloth.ball_friction = BallFriction::Frictionless;
+        let mut table = Table::play(setup, Point::new(-0.5, 0.), AWAY, shot);
+        let mut first_angle = 0.;
+        for tick in 1..=260 {
+            table.tick();
+            let cue = &table.state().balls[&table.cue];
+            let angle = cue.velocity.z.atan2(cue.velocity.x).to_degrees();
+            if tick == 1 {
+                first_angle = angle;
+                assert!(angle * side < -0.85 && cue.angular_velocity[1] * side > 0.);
+            }
+            if cue.position.x >= 0. {
+                assert!((angle - first_angle) * side > 0.05);
+                return cue.position.z;
+            }
+        }
+        panic!("cue did not travel 0.5 m");
+    };
+    let [slow, medium, fast] = [1., 2., 4.5].map(|speed| {
+        let left = run(speed, -0.5);
+        let right = run(speed, 0.5);
+        assert!((left + right).abs() < 1e-5 && right < 0.);
+        left
+    });
+    println!("Full side deflection at 0.5 m: {slow:.5}, {medium:.5}, {fast:.5} m");
+    assert!(slow < 0.005 && (0.008..0.012).contains(&medium) && fast > 0.014);
+}
+
+#[test]
+fn side_applied_by_the_tip_changes_the_cushion_exit_angle() {
+    let [reverse, plain, running] = [-0.35, 0., 0.35].map(|side| {
+        let shot = ShotCommand {
+            tip: CueTipOffset { side, height: 0. },
+            ..ShotCommand::centered(Point::new(0.6, -0.8), 2.)
+        };
+        let mut table = Table::play(equipment(), Point::new(0.3, -0.4), AWAY, shot);
+        for _ in 0..60 {
+            table.tick();
+            if table
+                .state()
+                .facts
+                .iter()
+                .any(|f| matches!(f.kind, FactKind::RailContact { .. }))
+            {
+                let v = table.state().balls[&table.cue].velocity;
+                return v.x.atan2(v.z).to_degrees();
+            }
+        }
+        panic!("no rail impact");
+    });
+    println!("Reverse/center/running angles: {reverse:.2}, {plain:.2}, {running:.2}");
+    assert!(reverse < plain - 3. && plain < running - 3.);
+}
 
 #[test]
 fn sliding_center_hit_reaches_pure_rolling_at_the_analytical_time_and_speed() {
@@ -197,6 +304,47 @@ fn fast_thin_cut_is_insensitive_to_where_contact_falls_in_a_substep() {
 }
 
 #[test]
+fn fast_spinning_cuts_keep_the_same_normal_transfer_across_contact_phases() {
+    let setup = equipment();
+    let r = setup.table.ball_radius_m;
+    let mut worst = 0.0_f32;
+    let mut position_error = 0.0_f32;
+    for offset in [0.5_f32, 0.9, 0.975] {
+        let normal = Point::new((1.0 - offset * offset).sqrt(), offset);
+        let closing = 5. * normal.x;
+        let restitution = setup.cloth.ball_restitution
+            - setup.cloth.impact_loss_fraction(closing) * setup.cloth.ball_restitution_drop;
+        let expected = closing * 0.5 * (1. + restitution);
+        for phase in 1..=7 {
+            let start = normal * (-2. * r) - EAST * (phase as f32 * 0.00036);
+            for spin in [-180., 180.] {
+                let mut table = Table::start(setup.clone(), start, Point::default(), EAST, 5.);
+                table.impact_tick(
+                    Velocity {
+                        linear: Vec3::X * 5.,
+                        angular: Vec3::Y * spin,
+                    },
+                    Vec3::ZERO,
+                );
+                let object = &table.state().balls[&table.object];
+                let given = object.velocity.dot(normal);
+                worst = worst.max((given - expected).abs());
+                let remaining = 1. / HZ as f32 - phase as f32 * 0.00036 / 5.;
+                position_error =
+                    position_error.max((object.position - object.velocity * remaining).length());
+            }
+        }
+    }
+    println!("Worst error in normal transfer on a fast spinning cut: {worst:.6} m/s");
+    assert!(worst < 0.005);
+    println!(
+        "Worst target displacement error: {:.4} mm",
+        position_error * 1000.
+    );
+    assert!(position_error < 0.00005);
+}
+
+#[test]
 fn mirrored_stun_cuts_throw_the_object_ball_towards_the_incoming_line() {
     let mut setup = equipment();
     setup.cloth.ball_friction_scale = 1.0;
@@ -212,6 +360,80 @@ fn mirrored_stun_cuts_throw_the_object_ball_towards_the_incoming_line() {
         // At 1 m/s of tangential slip, TP A-14 gives mu ~0.046, or ~2.65 deg of throw.
         assert!((throw - 2.65).abs() < 0.6, "throw {throw} deg: {object:?}");
         assert!(side * object.angular_velocity[1] < -1.0);
+    }
+}
+
+#[test]
+fn side_transfers_opposite_spin_and_throw_with_grip_only() {
+    // Nearly frozen pair. The gap is small enough that squirt changes the
+    // impact normal by less than 0.01 degrees, but both balls start separated.
+    for side in [-0.2, 0.2] {
+        for grip in [0., 1.] {
+            let mut setup = equipment();
+            setup.cloth.ball_friction_scale = grip;
+            let radius = setup.table.ball_radius_m;
+            let shot = ShotCommand {
+                tip: CueTipOffset { side, height: 0. },
+                ..ShotCommand::centered(EAST, 2.)
+            };
+            let mut table = Table::play(
+                setup,
+                Point::new(-2. * radius - 0.0003, 0.),
+                Point::default(),
+                shot,
+            );
+            table.tick();
+            let cue = &table.state().balls[&table.cue];
+            let target = &table.state().balls[&table.object];
+            assert!(target.velocity.x > 1.8 && cue.angular_velocity[1] * side > 0.);
+            if grip == 0. {
+                assert!(target.velocity.z.abs() < 0.001);
+                assert!(target.angular_velocity[1].abs() < 0.001, "{target:?}");
+                assert!(cue.velocity.z * side < -0.003);
+            } else {
+                assert!(target.velocity.z * side < -0.01);
+                assert!(target.angular_velocity[1] * side < -0.5);
+                assert!(
+                    (target.angular_velocity[1] * radius - 2.5 * target.velocity.z).abs() < 0.001
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn gearing_outside_english_cancels_then_reverses_cut_throw_on_both_sides() {
+    // Compare at exactly the same 30° cut, independent of how the approach
+    // changed the line of aim. At gearing, R * omega = -v * sin(cut).
+    let setup = equipment();
+    let r = setup.table.ball_radius_m;
+    for sign in [-1., 1.] {
+        let normal = Point::new(30_f32.to_radians().cos(), sign * 0.5);
+        let tangent = Point::new(-normal.z, normal.x);
+        let [under, gearing, over] = [0.6, 1., 1.4].map(|factor| {
+            let start = normal * (-2. * r) - EAST * 0.0005;
+            let mut table = Table::start(setup.clone(), start, Point::default(), EAST, 2.);
+            table.impact_tick(
+                Velocity {
+                    linear: Vec3::X * 2.,
+                    angular: Vec3::Y * (-sign * factor / r),
+                },
+                Vec3::ZERO,
+            );
+            let target = &table.state().balls[&table.object];
+            let speed = target.velocity.dot(tangent);
+            assert!(target.velocity.dot(normal) > 1.5);
+            assert!(
+                (target.angular_velocity[1] * r - 2.5 * speed).abs() < 1e-4,
+                "factor {factor} speed {speed} spin tangential speed {} {target:?}",
+                target.angular_velocity[1] * r
+            );
+            speed * sign
+        });
+        assert!(
+            under < -0.04 && gearing.abs() < 1e-4 && over > 0.04,
+            "tangential velocities {under} {gearing} {over}"
+        );
     }
 }
 
@@ -805,6 +1027,46 @@ fn off_center_shot_near_side_pocket_contacts_the_rounded_jaw() {
         }
     }
     panic!("no jaw contact");
+}
+
+#[test]
+fn spin_skip_rejects_a_draw_turnaround_even_if_the_cue_center_is_stationary() {
+    let mut table = Table::start(equipment(), Point::default(), AWAY, EAST, 1.);
+    table.tick();
+    let mut sim = table.app.world_mut().resource_mut::<SimState>();
+    assert!(!sim.request_skip_spin());
+    let ball = sim.balls.get_mut(&table.cue).unwrap();
+    ball.velocity = Point::default();
+    ball.angular_velocity = [0., 20., 10.];
+    assert!(!sim.only_spinning() && !sim.request_skip_spin());
+    sim.balls.get_mut(&table.cue).unwrap().angular_velocity = [0., 20., 0.];
+    sim.balls.get_mut(&table.object).unwrap().velocity = Point::new(0.001, 0.);
+    assert!(!sim.request_skip_spin());
+    sim.balls.get_mut(&table.object).unwrap().velocity = Point::default();
+    assert!(sim.request_skip_spin());
+}
+
+#[test]
+fn an_invalid_tip_is_also_rejected_by_the_direct_simulation_api() {
+    for tip in [
+        CueTipOffset {
+            side: 0.4,
+            height: 0.4,
+        },
+        CueTipOffset {
+            side: f32::NAN,
+            height: 0.,
+        },
+    ] {
+        let shot = ShotCommand {
+            tip,
+            ..ShotCommand::centered(EAST, 1.)
+        };
+        let mut table = Table::play(equipment(), Point::default(), AWAY, shot);
+        table.tick();
+        assert!(!table.state().moving && table.state().facts.is_empty());
+        assert_eq!(table.state().balls[&table.cue].position, Point::default());
+    }
 }
 
 #[test]

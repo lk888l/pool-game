@@ -1,6 +1,6 @@
 //! Mouse and keyboard editor for the active training table.
 use bevy::{prelude::*, text::FontWeight, ui::RelativeCursorPosition, window::PrimaryWindow};
-use billiards_domain::BallFriction;
+use billiards_domain::{BallFriction, ShotCommand};
 use billiards_game::{Session, SessionPhase};
 
 use crate::{
@@ -178,6 +178,13 @@ const PAGES: [&[Slider]; 3] = [
             step: 0.01,
             field: Field::Scalar(|d| &mut d.aim.stroke_scale),
         },
+        Slider {
+            label: ["出杆偏移倍率", "Squirt scale"],
+            min: 0.0,
+            max: ShotCommand::MAX_SQUIRT_SCALE,
+            step: 0.05,
+            field: Field::Scalar(|d| &mut d.aim.squirt_scale),
+        },
     ],
 ];
 
@@ -284,7 +291,7 @@ pub fn spawn(commands: &mut Commands, lang: &Language, font: impl Fn(f32, FontWe
                 for (i, label) in [
                     lang.text("碰撞", "Impact"),
                     lang.text("台面与球速", "Cloth & speed"),
-                    lang.text("鼠标", "Mouse"),
+                    lang.text("鼠标与出杆", "Mouse & cue"),
                 ]
                 .into_iter()
                 .enumerate()
@@ -575,6 +582,12 @@ pub fn refresh(
                     "More drag shortens roll. Loss uses normal speed.",
                 )
                 .to_owned(),
+            Caption::Summary if d.page == 2 && d.row == 5 => lang
+                .text(
+                    "只调加塞时的初始偏角。设为 0 仍有回弯和碰球抛掷。",
+                    "Only scales deflection. At zero, swerve and throw still apply.",
+                )
+                .to_owned(),
             Caption::Summary => lang
                 .text(
                     "Shift 或右键锁定俯仰精瞄。平滑设为 0 可关闭。",
@@ -630,7 +643,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_cancel_drag_save_reset_and_switch_practices() {
+    fn preview_cancel_drag_save_and_reset() {
         let catalog = Catalog::load(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/catalog.ron"),
         )
@@ -707,12 +720,16 @@ mod tests {
             key(&mut app, KeyCode::ArrowDown);
         }
         key(&mut app, KeyCode::ArrowLeft);
+        key(&mut app, KeyCode::Tab);
+        key(&mut app, KeyCode::ArrowUp);
+        key(&mut app, KeyCode::ArrowRight);
         key(&mut app, KeyCode::F2);
         assert!((read(&app) - 0.625).abs() < 1e-6);
         let saved = Settings::load(&path);
         assert_eq!(saved.cue(), CueKind::Snooker);
+        assert!((saved.aim().squirt_scale - 1.05).abs() < 1e-6);
         app.insert_resource(saved);
-        key(&mut app, KeyCode::Digit3);
+        key(&mut app, KeyCode::KeyR);
         assert!((read(&app) - 0.625).abs() < 1e-6);
         let cloth = &app.world().resource::<Session>().setup().cloth;
         assert_eq!(cloth.spin_decel_rad_s2, 0.1);
@@ -724,6 +741,7 @@ mod tests {
         let cloth = &app.world().resource::<Session>().setup().cloth;
         assert_eq!(cloth.rail_roll_loss_scale, 1.0);
         assert_eq!(Settings::load(&path).cue(), CueKind::Chinese);
+        assert_eq!(Settings::load(&path).aim().squirt_scale, 1.);
         std::fs::remove_file(path.with_extension("player.ron")).unwrap();
     }
 }

@@ -1687,6 +1687,7 @@ dependencies = [
  "bevy",
  "billiards-domain",
  "billiards-sim",
+ "fastrand",
  "ron",
  "tempfile",
 ]
