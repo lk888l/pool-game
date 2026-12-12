@@ -10,15 +10,30 @@ mod settings;
 mod shaders;
 mod studio;
 mod surface;
+mod table_light;
 
 use std::path::PathBuf;
 
 use bevy::{
-    image::{ImagePlugin, ImageSamplerDescriptor},
     prelude::*,
+    window::{MonitorSelection, PrimaryWindow, WindowMode},
 };
 use billiards_domain::Catalog;
 use billiards_game::GamePlugin;
+
+/// A maximized window reserves space for the taskbar. Borderless mode uses
+/// the monitor's native pixels without changing its display mode or refresh.
+fn toggle_fullscreen(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut window: Single<&mut Window, With<PrimaryWindow>>,
+) {
+    if keys.just_pressed(KeyCode::F11) {
+        window.mode = match window.mode {
+            WindowMode::Windowed => WindowMode::BorderlessFullscreen(MonitorSelection::Current),
+            _ => WindowMode::Windowed,
+        };
+    }
+}
 
 fn bundled_file(name: &str) -> PathBuf {
     let relative = PathBuf::from("assets").join(name);
@@ -68,33 +83,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     file_path: art_root.to_string_lossy().into_owned(),
                     ..default()
                 })
-                .set(ImagePlugin {
-                    default_sampler: ImageSamplerDescriptor {
-                        anisotropy_clamp: 8,
-                        ..ImageSamplerDescriptor::linear()
-                    },
-                })
                 .set(WindowPlugin {
                     primary_window: Some(window),
                     ..default()
                 }),
         )
-        .add_plugins((GamePlugin::new(catalog), shaders::BilliardsMaterialsPlugin))
+        .add_plugins((
+            GamePlugin::new(catalog),
+            shaders::BilliardsMaterialsPlugin,
+            hud::warmup::WarmupPlugin,
+        ))
         .init_resource::<controls::Controls>()
         .add_systems(Startup, (studio::spawn, scene::equipment, hud::spawn))
         .add_systems(
             Update,
             (
-                panel::input,
-                controls::read_input,
+                toggle_fullscreen,
+                (panel::input, controls::read_input)
+                    .chain()
+                    .run_if(hud::warmup::ready),
                 scene::update_table,
                 scene::spawn_balls,
                 scene::update_balls,
-                scene::update_reflections,
-                occlusion::update_ball_shades,
                 scene::update_view,
                 cue::select,
-                studio::disable_tree_shadows,
+                table_light::upload,
+                studio::finish_gallery,
                 studio::fixture_visibility,
                 hud::refresh,
                 hud::update_tip,

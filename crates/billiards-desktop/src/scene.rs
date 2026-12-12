@@ -8,11 +8,11 @@ use serde::Deserialize;
 
 use crate::{
     controls::Controls,
-    occlusion::{BallShade, ContactPatches, PocketMouths},
+    occlusion::ContactPatches,
     settings::{CueKind, Settings},
     shaders::{BaizeMaterial, ResinBallMaterial},
-    studio::NoShadowTree,
     surface::{self, Palette},
+    table_light::TableLight,
 };
 
 #[derive(Component)]
@@ -21,7 +21,7 @@ pub struct BallVisual {
     drop: Option<PocketDrop>,
     start: Vec3,
     initial: Quat,
-    number: usize,
+    pub(crate) number: usize,
 }
 
 struct PocketDrop {
@@ -56,7 +56,6 @@ pub struct TableArt<'w> {
     server: Res<'w, AssetServer>,
     patches: Res<'w, ContactPatches>,
     materials: ResMut<'w, Assets<StandardMaterial>>,
-    ball_materials: ResMut<'w, Assets<ResinBallMaterial>>,
 }
 
 impl TableSkins {
@@ -127,17 +126,23 @@ pub fn equipment(
     server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut baize_materials: ResMut<Assets<BaizeMaterial>>,
-    mut ball_materials: ResMut<Assets<ResinBallMaterial>>,
+    (mut baize_materials, mut ball_materials): (
+        ResMut<Assets<BaizeMaterial>>,
+        ResMut<Assets<ResinBallMaterial>>,
+    ),
     mut images: ResMut<Assets<Image>>,
+    mut buffers: ResMut<Assets<bevy::render::storage::ShaderBuffer>>,
 ) {
+    let scene = TableLight::new(&mut buffers);
     let palette = Palette::new(
         &server,
         &mut materials,
         &mut baize_materials,
         &mut ball_materials,
         images.add(crate::ball_set::numbers()),
+        scene.0.clone(),
     );
+    commands.insert_resource(scene);
     commands.insert_resource(ContactPatches::new(&mut meshes, &mut materials));
     let root = commands
         .spawn((Cue, Transform::default(), Visibility::Hidden))
@@ -168,13 +173,6 @@ pub fn update_table(
     if let Some((_, entity)) = loaded.take() {
         commands.entity(entity).despawn();
     }
-    for handle in &palette.balls {
-        if let Some(mut mat) = art.ball_materials.get_mut(handle) {
-            mat.extension.params.ball_metrics.x = table.height_m;
-            mat.extension.params.ball_metrics.y = table.ball_radius_m;
-            mat.extension.params.bed_half_extents = Vec2::new(table.length_m, table.width_m) * 0.5;
-        }
-    }
     let parent = commands
         .spawn((
             Name::new("Billiard table"),
@@ -183,20 +181,11 @@ pub fn update_table(
         ))
         .id();
     surface::build_surface(&mut commands, &mut meshes, &palette, parent, table);
-    commands.insert_resource(PocketMouths(
-        table
-            .geometry()
-            .pockets
-            .iter()
-            .map(|p| (p.mouth[0] + p.mouth[1]) * 0.5)
-            .collect(),
-    ));
     if let Some(skin) = art.skins.0.get(&table.id) {
         let scale = Vec3::new(table.length_m, table.height_m, table.width_m)
             / Vec3::from_array(skin.reference_m);
         commands.spawn((
             ChildOf(parent),
-            NoShadowTree,
             WorldAssetRoot(
                 art.server
                     .load(GltfAssetLabel::Scene(0).from_asset(skin.cabinet.clone())),
@@ -278,8 +267,6 @@ pub fn spawn_balls(
     palette: Res<Palette>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut practice: Local<Option<(usize, Entity)>>,
-    patches: Res<ContactPatches>,
-    mut materials: ResMut<Assets<ResinBallMaterial>>,
 ) {
     if practice
         .as_ref()
@@ -307,17 +294,10 @@ pub fn spawn_balls(
             .expect("ball sphere generates tangents"),
     );
     let mut ordinal = 0;
-    let mut used = [false; 16];
     for ball in &setup.practice.balls {
         let number = crate::ball_set::number(ball.role, &ball.id, ordinal);
         ordinal += usize::from(ball.role == BallRole::Object);
-        let mut material = palette.balls[number].clone();
-        if std::mem::replace(&mut used[number], true) {
-            // A custom practice can use the same number twice. Its balls
-            // still require independent reflection uniforms.
-            let duplicate = materials.get(&material).expect("ball material").clone();
-            material = materials.add(duplicate);
-        }
+        let material = palette.balls[number].clone();
         let initial = if number == 0 {
             Quat::from_rotation_z(0.42) * Quat::from_rotation_y(std::f32::consts::FRAC_PI_4)
         } else if setup.practice.balls.len() <= 2 {
@@ -335,31 +315,18 @@ pub fn spawn_balls(
             Quat::from_euler(EulerRot::YZX, azimuth, tilt, n * 0.71)
         };
         let start = Vec3::new(ball.position.x, center_y, ball.position.z);
-        let entity = commands
-            .spawn((
-                ChildOf(parent),
-                BallVisual {
-                    id: ball.id.clone(),
-                    drop: None,
-                    start,
-                    initial,
-                    number,
-                },
-                Mesh3d(sphere.clone()),
-                MeshMaterial3d(material),
-                Transform::from_translation(start),
-            ))
-            .id();
         commands.spawn((
             ChildOf(parent),
-            BallShade(entity),
-            patches.patch(),
-            Transform::from_xyz(
-                ball.position.x,
-                setup.table.height_m + 0.00024,
-                ball.position.z,
-            ),
-            Visibility::Hidden,
+            BallVisual {
+                id: ball.id.clone(),
+                drop: None,
+                start,
+                initial,
+                number,
+            },
+            Mesh3d(sphere.clone()),
+            MeshMaterial3d(material),
+            Transform::from_translation(start),
         ));
     }
     *practice = Some((session.practice_index(), parent));
@@ -448,49 +415,6 @@ pub fn update_balls(
     }
 }
 
-/// Update only the four closest silhouettes within six radii. Updating a
-/// material every idle frame would unnecessarily rebuild its GPU bind group.
-pub fn update_reflections(
-    session: Res<Session>,
-    balls: Query<(&BallVisual, &Transform, &MeshMaterial3d<ResinBallMaterial>)>,
-    mut materials: ResMut<Assets<ResinBallMaterial>>,
-    mut neighbours: Local<Vec<(f32, Vec3, usize)>>,
-) {
-    let radius = session.setup().table.ball_radius_m;
-    for (ball, pose, material) in &balls {
-        neighbours.clear();
-        for (other, other_pose, _) in &balls {
-            if other_pose.translation.y < session.setup().table.height_m + radius
-                || other.id == ball.id
-            {
-                continue;
-            }
-            let distance = pose.translation.distance_squared(other_pose.translation);
-            if distance < (6.0 * radius).powi(2) {
-                neighbours.push((distance, other_pose.translation, other.number));
-            }
-        }
-        neighbours.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let mut nearby = [Vec4::ZERO; 4];
-        let mut pigments = [Vec4::ZERO; 4];
-        for (i, &(_, center, n)) in neighbours.iter().take(4).enumerate() {
-            nearby[i] = center.extend(radius);
-            let mut tint = crate::ball_set::color(n).to_linear().to_vec3();
-            if n > 8 {
-                tint = tint.lerp(Vec3::ONE, 0.32);
-            }
-            pigments[i] = tint.extend(1.);
-        }
-        if let Some(mat) = materials.get(&material.0)
-            && (mat.extension.params.nearby != nearby || mat.extension.params.pigments != pigments)
-            && let Some(mut mat) = materials.get_mut(&material.0)
-        {
-            mat.extension.params.nearby = nearby;
-            mat.extension.params.pigments = pigments;
-        }
-    }
-}
-
 // Perspective screen distances are proportional to the tangent of the angle.
 fn zoom_angle(angle: f32, zoom: f32) -> f32 {
     (angle.tan() / zoom).atan()
@@ -499,6 +423,10 @@ fn zoom_angle(angle: f32, zoom: f32) -> f32 {
 fn view_projection(table: &TableSpec, overview: bool, zoom: f32) -> Projection {
     const NEAR_M: f32 = 0.035;
     const FAR_M: f32 = 22.0;
+    // Use Bevy's general matrix path for both of its stock lenses. This shares
+    // the mesh and depth pipelines across the two views. With separate lens
+    // specializations, the first O during a shot could show just the balls
+    // while the orthographic cloth and room shaders were still compiling.
     if overview {
         // Fit the timber, not just the playing bed. AutoMin adds space on the
         // non-limiting axis when the viewport changes, without stretching it.
@@ -506,7 +434,7 @@ fn view_projection(table: &TableSpec, overview: bool, zoom: f32) -> Projection {
         const TOP: f32 = 0.085;
         const BOTTOM: f32 = 0.055;
         let frame = surface::outer_rail_size(table) / Vec2::new(0.90, 1.0 - TOP - BOTTOM);
-        Projection::Orthographic(OrthographicProjection {
+        Projection::custom(OrthographicProjection {
             viewport_origin: Vec2::new(0.5, (1.0 - TOP + BOTTOM) * 0.5),
             scaling_mode: ScalingMode::AutoMin {
                 min_width: frame.x,
@@ -517,7 +445,7 @@ fn view_projection(table: &TableSpec, overview: bool, zoom: f32) -> Projection {
             ..OrthographicProjection::default_3d()
         })
     } else {
-        Projection::Perspective(PerspectiveProjection {
+        Projection::custom(PerspectiveProjection {
             fov: 2.0 * zoom_angle(31.5_f32.to_radians() * 0.5, zoom),
             near: NEAR_M,
             far: FAR_M,
@@ -794,6 +722,28 @@ mod view_tests {
         projection.update(viewport.x, viewport.y);
         projection.get_clip_from_view()
             * view_pose(table, ball, controls, zoom).to_matrix().inverse()
+    }
+
+    #[test]
+    fn switching_views_reuses_the_pipeline_with_distinct_lens_matrices() {
+        let table = table();
+        let mut cue = view_projection(&table, false, 1.);
+        let mut overhead = view_projection(&table, true, 1.);
+        assert!(matches!(cue, Projection::Custom(_)));
+        assert!(matches!(overhead, Projection::Custom(_)));
+        for size in [Vec2::new(1920., 991.), Vec2::new(1920., 1080.)] {
+            cue.update(size.x, size.y);
+            overhead.update(size.x, size.y);
+            assert!(cue.is_perspective());
+            assert!(!overhead.is_perspective());
+            for lens in [&cue, &overhead] {
+                let projection = lens.get_clip_from_view();
+                let sample = Vec3::new(0.63, -0.44, -2.0);
+                let screen = projection.project_point3(sample);
+                let point = projection.inverse().project_point3(screen);
+                assert!(point.abs_diff_eq(sample, 0.00001));
+            }
+        }
     }
 
     #[test]

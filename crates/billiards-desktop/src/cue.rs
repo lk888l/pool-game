@@ -4,9 +4,18 @@ use crate::{settings::CueKind, surface::Palette};
 use bevy::{
     asset::RenderAssetUsages,
     image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
+    mesh::VertexAttributeValues,
     prelude::*,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
+
+/// Each entry describes the very same lathed section used for the mesh.
+/// Store the axial interval, both radii, mean linear tint and metallic weight.
+#[derive(Component)]
+pub struct CueSections {
+    pub tip: f32,
+    pub pieces: Vec<[[f32; 4]; 2]>,
+}
 
 /// The lathe's local +X is the top of the shaft. Intersect the taper with
 /// slightly inclined growth layers. On the crown, each layer first appears
@@ -83,7 +92,7 @@ fn ash_grain() -> Image {
     image.data = Some(pixels);
     image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
         address_mode_u: ImageAddressMode::Repeat,
-        anisotropy_clamp: 8,
+        anisotropy_clamp: 16,
         ..ImageSamplerDescriptor::linear()
     });
     image
@@ -97,13 +106,6 @@ pub fn spawn(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
 ) {
-    let graphite = materials.add(StandardMaterial {
-        base_color: Color::srgb_u8(41, 45, 48),
-        perceptual_roughness: 0.37,
-        reflectance: 0.39,
-        anisotropy_strength: 0.45,
-        ..default()
-    });
     let ebony = materials.add(StandardMaterial {
         base_color: Color::srgb_u8(26, 19, 16),
         perceptual_roughness: 0.25,
@@ -135,17 +137,55 @@ pub fn spawn(
         let mut position = 0.0;
         let tip = kind.tip_mm() * 0.0005;
         let mut radius = 0.0005;
+        let mut pieces = Vec::new();
+        const SIDES: u32 = 48;
         let mut section = |end: f32, bottom: f32, material: &Handle<StandardMaterial>| {
-            let piece = ConicalFrustum {
+            let finish = materials.get(material).expect("cue finish");
+            let tint = if *material == palette.graphite {
+                Color::srgb_u8(41, 45, 48)
+            } else if *material == ash {
+                Color::srgb_u8(221, 181, 128)
+            } else if *material == palette.maple {
+                Color::srgb_u8(234, 202, 154)
+            } else if *material == palette.walnut {
+                Color::srgb_u8(82, 34, 35)
+            } else if *material == palette.chalk {
+                Color::srgb_u8(49, 100, 126)
+            } else {
+                finish.base_color
+            };
+            pieces.push([
+                [position, end, radius, bottom],
+                tint.to_linear()
+                    .to_vec3()
+                    .extend(finish.metallic)
+                    .to_array(),
+            ]);
+            let mut piece = ConicalFrustum {
                 radius_top: radius,
                 radius_bottom: bottom,
                 height: end - position,
             }
             .mesh()
-            .resolution(48)
-            .build()
-            .with_generated_tangents()
-            .expect("cue tangents");
+            .resolution(SIDES)
+            .build();
+            // Longitudinal fibres span the joint between the two tapers.
+            // Use a single polar projection across all six chalk rings.
+            if let Some(VertexAttributeValues::Float32x2(uvs)) =
+                piece.attribute_mut(Mesh::ATTRIBUTE_UV_0)
+            {
+                for [u, v] in uvs.iter_mut().take(2 * (SIDES as usize + 1)) {
+                    if *material == palette.graphite {
+                        *v = 1. - (end - *v * (end - position)) / 0.29;
+                    } else if *material == palette.chalk {
+                        let r = (bottom + *v * (radius - bottom)) / (2. * tip);
+                        let (sin, cos) = (*u * std::f32::consts::TAU).sin_cos();
+                        *u = 0.5 + r * cos;
+                        *v = 0.5 - r * sin;
+                    }
+                }
+            }
+            let piece = piece.with_generated_tangents().expect("cue tangents");
             commands.spawn((
                 ChildOf(cue),
                 Mesh3d(meshes.add(piece)),
@@ -165,8 +205,8 @@ pub fn spawn(
             CueKind::Chinese => {
                 section(0.0057, tip, &palette.ivory);
                 section(0.014, 0.00535, &ebony);
-                section(0.30, 0.00655, &graphite);
-                section(0.84, 0.0109, &graphite);
+                section(0.30, 0.00655, &palette.graphite);
+                section(0.84, 0.0109, &palette.graphite);
                 section(0.843, 0.011, &palette.brass);
                 section(1.057, 0.0126, &ebony);
                 section(1.065, 0.0127, &palette.chrome);
@@ -201,6 +241,7 @@ pub fn spawn(
                 section(1.445, 0.0148, &palette.wrap);
             }
         }
+        commands.entity(cue).insert(CueSections { tip, pieces });
     }
 }
 

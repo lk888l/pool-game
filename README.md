@@ -2,7 +2,7 @@
 
 这个 Rust 工作区提供可独立运行的台球仿真、练习会话和 Windows 3D 桌面游戏。启动后直接进入自由模式，母球和 15 颗号码球已经摆好，可以开球，也可以自行摆球。游戏与无窗口回归测试共用球桌、击球命令、Rapier 求解器和规则接口。
 
-[按住 E 调打点、松开后用 S 开球](docs/visual-review/cue-tip.webp) · [斯诺克杆瞄准时的剑纹](docs/visual-review/snooker-ash.webp) · [前节与铜先角近景](docs/visual-review/snooker-ferrule.webp) · [TV 配色散球](docs/visual-review/tv-spread.webp) · [整架开球动图](docs/visual-review/tv-break.webp)
+[写实球房与 1080p 实测](docs/visual-review/studio.md) · [同机位对照](docs/visual-review/studio-pairs.webp) · [按住 E 调打点、松开后用 S 开球](docs/visual-review/studio-tip.webp) · [整架开球动图](docs/visual-review/studio-break.webp)
 
 ## 启动与操作
 
@@ -12,7 +12,7 @@
 cargo run --release
 ```
 
-也可以向程序传入内容清单的路径，例如 `cargo run --release -- assets/catalog.ron`。省略参数时，程序依次在当前目录、可执行文件所在目录和源码开发目录查找 `assets/catalog.ron`。将构建好的 EXE 和整份 `assets` 目录放在一起即可分发。
+也可以向程序传入内容清单的路径，例如 `cargo run --release -- assets/catalog.ron`。省略参数时，程序依次在当前目录、可执行文件所在目录和源码开发目录查找 `assets/catalog.ron`。分发时将 `target/release/billiards-desktop.exe` 和 `assets` 放在一起，复制资源时排除个人设置 `*.player.ron`。按 `F11` 可以在窗口和当前显示器的原生全屏之间切换。
 
 | 操作 | 输入 |
 | --- | --- |
@@ -32,6 +32,7 @@ cargo run --release
 | 取消摆球 | 右键或 `Esc`。切换视角、打开设置或切出窗口也会取消尚未放下的球 |
 | 一键打乱号码球 | 全台停稳后按 `F3`，将所有号码球（包括已落袋的球）随机摆回台面。母球、瞄准方向和倍率保持不变。杆后和俯视下均可反复使用 |
 | 重新开球 | `R` 恢复整副球，运动中也可以复位 |
+| 切换无边框全屏与窗口 | `F11`，沿用当前显示器的原生分辨率和刷新率 |
 | 查看操作、释放或重新捕获鼠标 | 按住 `H` 查看帮助，`Esc` 释放，单击窗口重新捕获 |
 
 每次全台停稳后都能继续击球或摆球，杆数不限。母球落袋后会在停球时自动回到台心，台心被占用时会向周围寻找空位。号码球落袋后留在球栏，随时可以在下一杆前取回。全台摆球时，松手的位置若越界、压库或与其他球重叠，球会留在原处。
@@ -50,7 +51,7 @@ cargo run --release
 
 停稳后，杆后视角右上角和 `F2` 面板下方会显示上一杆的母球路程，以及母球第一次碰库前后的球速。路程按每个物理步的球心位移累加，不含入袋后的下落和重新摆球的位移。碰库读数包含沿库速度，斜入库时不能直接用出入速比推算回弹系数。想对比两组参数，保存后用 `R` 复位，保持瞄准方向和试杆力度一致。
 
-碰库验收用例的出杆方向为 (0.8, 0.6)，出球速度为 2.0 m/s。两次只改动「库边回弹」，实际运行结果如下。
+碰库验收用例的出杆方向为 (0.8, 0.6)，出球速度为 2.0 m/s。下表记录写实版在本机的验收结果，两次只改动「库边回弹」。
 
 | 库边回弹 | 第一次入库 | 第一次离库 | 碰库次数 | 母球路程 |
 | ---: | ---: | ---: | ---: | ---: |
@@ -77,23 +78,34 @@ cargo run --release
 
 库边宽度按俯视投影、从直库鼻线向外计算。当前模型的包布段为 60 mm，其外长边有 75 mm 木沿、端边有 80 mm 木沿。这是参照实机 ShootersPool 的乔氏桌和厂方照片做的美术取值，不是厂方公布的截面数据。包布从库鼻向木沿缓升，接缝在袋口处绕过木沿的圆角，碰撞鼻线与袋口捕获线不随美术截面移动。
 
-乔氏配置表列出的台呢为利百文 8848。台面采用 2048² 的颜色、法线和粗糙度贴图，每块纹理覆盖 96 mm，附完整 mip 链和 8 倍各向异性过滤。短绒的纤维方向沿台面长轴，各条库布沿自身长轴包覆库鼻。着色器对矩形灯面采样，按入射方向、观察方向和倒伏绒毛的角度计算掠射光泽。材质参数按厂方照片调校。[利百文中式 8848](https://www.liberwintex.com/Chinese/76.html) · [Filament 布料反射模型](https://google.github.io/filament/main/filament.html#materialsystem/clothmodel)
+乔氏配置表列出的台呢为利百文 8848。台面采用 2048² 的颜色、法线和粗糙度贴图，每块纹理覆盖 96 mm，附完整 mip 链和 16 倍各向异性过滤。短绒的纤维方向沿台面长轴，各条库布沿自身长轴包覆库鼻。着色器沿七块灯面计算直射光，用 Charlie 分布和 Neubelt 可见性表现短绒的掠射光泽。开球线和三个球点参与同一套光照，球影从线上经过时白线也会变暗。[利百文中式 8848](https://www.liberwintex.com/Chinese/76.html) · [Filament 布料反射模型](https://google.github.io/filament/main/filament.html#materialsystem/clothmodel)
 
-桌面程序默认最大化，以原生窗口像素前向渲染，使用 2× MSAA。球组参考 [Aramith Tournament Pro-Cup TV](https://aramith.com/regular-range-pool/) 和 [TV 配色说明](https://www.pooldawg.com/pool-table-accessories/pool-and-billiard-balls/billiards-snooker-and-pool-ball-sets/aramith-tournament-pro-cup-tv-set)。母球六红点，4/12 粉色，7/15 棕色，9–15 为条纹球。自制数字图集、双色嵌圈和条纹随物理姿态旋转。球面使用同一层抛光树脂，法线采用线性 RGBA16F，粗糙度包含稀疏微磨痕。顶灯由两条长灯和五条横灯组成，球面单独求解七条灯的反射。台呢、房间和最近四颗球也会参与反射与遮蔽。邻球使用简化的球形和平均色，未逐个反射邻球号码。
+桌面程序默认最大化，以原生窗口像素前向渲染，采用单一写实档、深度预通道、4× MSAA 和轻量 HDR 辉光。球组参考 [Aramith Tournament Pro-Cup TV](https://aramith.com/regular-range-pool/) 和 [TV 配色说明](https://www.pooldawg.com/pool-table-accessories/pool-and-billiard-balls/billiards-snooker-and-pool-ball-sets/aramith-tournament-pro-cup-tv-set)。母球六红点，4/12 粉色，7/15 棕色，9–15 为条纹球。自制数字图集、双色嵌圈和条纹随物理姿态旋转。球面使用同一层抛光树脂，法线采用线性 RGBA16F，粗糙度包含稀疏微磨痕。顶灯由两条长灯和五条横灯组成。球面按反射方向比较台面、库边、袋口、球杆和全桌可见球的距离。邻球反射包含旋转后的号码、条纹和母球红点。台面按 32 × 16 个区域筛选附近的球，再计算灯面被球和球杆遮住的比例。
 
-球杆按 [10.5 mm 中式碳纤维杆](https://www.woodscues.com/products/3-4-joint-carbon-fiber-shaft-chinese-8-ball-cue)、[白蜡木斯诺克杆](https://peradon.com/media/136600/40256-peradon%202019%20lo-res.pdf) 的结构制作。斯诺克杆采用 9.5 mm 皮头、黄铜先角、白蜡木前节和乌木插花。前节以略带倾角的年轮与锥面相交生成[朝向皮头的剑纹](https://www.snookercoaching.co.uk/tech3_.pdf)。保留的美式杆使用 12.5 mm 皮头。三款皮头按各自的球冠弧度对准选定接触点，换杆保留打点、瞄准方向和物理参数。
+球杆按 [10.5 mm 中式碳纤维杆](https://www.woodscues.com/products/3-4-joint-carbon-fiber-shaft-chinese-8-ball-cue)、[白蜡木斯诺克杆](https://peradon.com/media/136600/40256-peradon%202019%20lo-res.pdf) 的结构制作。斯诺克杆采用 9.5 mm 皮头、黄铜先角、白蜡木前节和乌木插花。前节以略带倾角的年轮与锥面相交生成[朝向皮头的剑纹](https://www.snookercoaching.co.uk/tech3_.pdf)。保留的美式杆使用 12.5 mm 皮头。三款皮头按各自的球冠弧度对准选定接触点，换杆保留打点、瞄准方向和物理参数。杆身的纵向纤维、皮头的巧粉及金属拉丝都有独立的微表面贴图。球杆倒影直接读取生成杆身网格的每一段长度与半径。
 
-可在 Blender 中打开 `art/q8-cabinet.blend` 和旧版双灯 `art/training-luminaire.blend`。在仓库根目录依次执行下列命令，第一步用 NumPy 和 Pillow 生成桌体 GLB，第二步用 Blender 4.5 LTS 同步可编辑模型、烘焙桌下遮蔽并导出旧版灯具。当前七条灯的灯架和发光面由 `studio.rs` 生成。使用安装了 NumPy、SciPy 和 zstandard 的 Python 运行最后一条命令，可单独重烘台呢、木沿和皮口。
+可在 Blender 中打开 `art/q8-cabinet.blend`。在仓库根目录运行下列命令，第一步用 NumPy 和 Pillow 生成桌体 GLB，第二步用 Blender 4.5 LTS 同步可编辑模型。当前七条灯的尺寸与辐亮度记录在 `assets/studio/canopy.ron`，运行时灯具、材质和离线烘焙共用这份数据。使用安装了 NumPy、SciPy 和 zstandard 的 Python 运行最后一条命令，可单独重烘台呢、木沿、皮口和杆身细节。
 
 ```sh
 python art/build_q8_glb.py
-blender --background --factory-startup --python art/build_models.py
-python art/materials/bake.py cloth timber leather
+blender --background --factory-startup --python-exit-code 1 --python art/build_models.py -- --cabinet-only
+python art/materials/bake.py cloth timber leather cue
 ```
 
-重烘六红点底色、旧版 1 号球和共享抛光贴图时运行 `python art/materials/bake.py balls`，重烘球体专用环境探针时运行 `python art/bake_ball_probe.py`。球体的 ORM 绿色通道存储绝对感知粗糙度，对应的材质倍率应保持为 1.0。旧版粗糙度倍率贴图与当前配置不兼容。
+重烘六红点底色、旧版 1 号球和共享抛光贴图时运行 `python art/materials/bake.py balls`。球体 ORM 绿色通道存储绝对感知粗糙度，材质倍率应保持为 1.0。旧的 `art/bake_ball_probe.py` 和 `ball-room-*.ktx2` 仅供历史版本回归测试使用。
 
-训练室的共享反射贴图位于 `assets/studio`，可用 `python art/bake_studio_probe.py` 重烘，供桌体、金属等表面使用。球体改用同目录的 `ball-room-specular.ktx2` 和 `ball-room-diffuse.ktx2`，两者来自同一原创房间辐亮度场；镜面查询按房间包围盒校正视差。球体探针不烘入顶灯和绿色台呢光带，避免与动态灯具反射及台呢回光重复叠加。清单中的 `feet_xz_m` 对应调平脚在模型空间的接地点。桌面层还在入袋事实发生后播放约 0.21 秒的落袋动作，击球报告使用实际越过捕获线的物理步。
+球房由 Blender Cycles 离线烘焙。`gallery.glb` 的第一套 UV 控制表面纹理，第二套 UV 对应 2048² 的间接光和静态直射光贴图。球体、木漆和金属共用 `assets/studio/training-room-*.ktx2`。球体额外按房间包围盒校正视差。环境捕获时移除桌体和可见灯面，避免顶灯或台呢倒影出现两次。修改球房几何或灯具时，在仓库根目录执行以下命令并重新编译程序。已有资源可直接运行游戏，无需安装 Blender。
+
+```sh
+python -B art/pack_gallery.py --surfaces
+blender --background --factory-startup --python-exit-code 1 --python art/bake_gallery.py
+python -B art/pack_gallery.py
+python -B -m unittest discover -s art -p test_gallery.py
+```
+
+清单中的 `feet_xz_m` 对应调平脚在模型空间的接地点。球房光照贴图已包含桌体、桌腿和铜滑道的遮挡，默认桌体不再叠加旧版双灯的 `floor_shadow`。若只改了桌体，已有完整烘焙的中间文件时，可给 Blender 命令末尾追加 `-- --light-only` 并执行 `python -B art/pack_gallery.py --light-only`，保留空房间的反射贴图。旧版双灯的模型和地面遮罩可分别通过省略 `--cabinet-only` 和指定 `--legacy-floor` 重新生成。
+
+桌面层在入袋事实发生后播放约 0.21 秒的落袋动作，击球报告使用实际越过捕获线的物理步。
 
 ## 模块与固定步
 
@@ -251,6 +263,12 @@ cargo test -p billiards-sim -p billiards-game --locked
 运行 `python tools/visual_qa/run.py . feel --modes calibrate break views motion shots bench` 可再验证两条操作流程。`calibrate` 在碰库测试中按 `T`，停稳后用 `F2` 把库边回弹从 0.810 调到 0.790，保存并按 `R` 复位重打。`break` 通过 `Shift + T` 开球并检查整架接触和停稳。测试专用球形和设置文件都保存在隔离的验收目录中。
 
 性能采样使用 1920 × 1080 的隐藏渲染窗口，关闭垂直同步，预热 8 秒，再连续采样 30 秒。脚本在瞄准、运杆和滚动过程中记录相邻帧的实际时间间隔，采样阶段单独运行。用 `perf.json` 查看 P95、P99 和平均帧率，`frame-ms.csv` 保留原始样本。
+
+本轮[写实画面对照与性能报告](docs/visual-review/studio.md)使用 23 个固定机位。分别用 `studio-before` 和 `studio-after` 标签运行 `tools/visual_qa/run.py` 的 `views` 模式后，打开 [本地对比页](tools/visual_qa/studio.html) 即可拖动分界线对照原始 PNG。`--keep-native` 额外保存未经缩放的动画帧。
+
+- `switch` 抓取第一次按 `O` 到返回杆后的 24 张连续画面，检查切换时台面是否完整。
+- `opening`、`repeat`、`break` 分别在直接开局、按 `R` 复位和切换球形后大力开球，逐个物理步写出球体状态。验收驱动只在隔离副本内记录这些数据。
+- `bench16` 先预热杆后和俯视镜头，再测量整架开球与散球。Windows 上可用 `python -B tools/visual_qa/compare_studio.py --adapter "RTX 3050"` 交替测量已编译的两套验收程序。如果两版都有开球数据，脚本还会比较轨迹。结果保存在 `target/visual-qa/studio-bench`。
 
 [早期树脂球对照（旧版灯具）](docs/visual-review/resin-phenolic.webp) · [材质实现、素材来源和验证记录](docs/visual-review/resin-phenolic.md)。两列均为本工程的渲染画面，使用相同的球形、机位、灯光和曝光。[前一轮母球与 1 号球对照](docs/visual-review/resin-finish.webp)。[上一轮的库边与球体对照](docs/visual-review/q8-rail-resin.webp)
 

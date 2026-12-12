@@ -892,8 +892,11 @@ def build_q8_cabinet() -> dict[str, MeshBucket]:
 
     # 1. Structural Graphite Slate-Support Chassis (hidden cleanly beneath the aprons)
     graphite.add_beveled_box(0.0, 0.686, 0.0, 2.380, 0.182, 1.120, bevel=0.008)
+    # Stop the cross members short of the six D-shaped drop pockets. The
+    # shelf reaches farther inboard at the diagonally cut corner openings.
     for x in (-1.16, 0.0, 1.16):
-        graphite.add_beveled_box(x, 0.680, 0.0, 0.145, 0.165, 1.320, bevel=0.004)
+        span = 1.240 if x == 0 else 1.140
+        graphite.add_beveled_box(x, 0.680, 0.0, 0.145, 0.165, span, bevel=0.004)
     for z in (-0.42, 0.42):
         graphite.add_beveled_box(0.0, 0.682, z, 2.600, 0.155, 0.090, bevel=0.004)
     # Recessed lower dark shadow skirt
@@ -965,7 +968,12 @@ def build_q8_cabinet() -> dict[str, MeshBucket]:
                 rail_box(trim, along_x, start, end, side, out+.001, .078, .551, .562, .002)
         for x in [-1.16, 0.0, 1.16]:
             z = side * (.585 if x == 0 else .560)
-            wood.add_beveled_box(x, .634, z, .205, .164, .154, bevel=.006)
+            # Offset the head of each leg into the chassis. The shoe remains
+            # centred on the leg below the bottom of the pocket liner.
+            if x == 0:
+                wood.add_beveled_box(x, .634, side * .550, .205, .164, .135, bevel=.006)
+            else:
+                wood.add_beveled_box(x / abs(x) * 1.133, .634, z, .150, .164, .154, bevel=.006)
             trim.add_beveled_box(x, .557, z, .192, .014, .169, bevel=.003)
         # Silk-screened enamel nameplate, normal points out of each end rail.
         rail_box(bronze, False, -.055, .055, side, 1.408, .003, .750, .779, .0012)

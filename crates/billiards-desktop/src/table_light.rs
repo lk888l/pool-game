@@ -1,0 +1,160 @@
+//! One render-pose snapshot feeds both the cloth and every glossy ball.
+//! The CPU bins near-field shadow casters. Reflections may still hit objects
+//! anywhere on the table, including objects outside the player's field of view.
+use crate::{
+    ball_set,
+    cue::CueSections,
+    scene::{BallVisual, Cue},
+    studio::{CANOPY, ENVIRONMENT_SCALE},
+};
+use bevy::{prelude::*, render::storage::ShaderBuffer};
+use billiards_game::Session;
+
+// Storage layout matches assets/shaders/table_light.wesl. Each cell carries
+// one u32 bitset. This covers a full rack plus spare slots for custom layouts.
+const GRID: UVec2 = UVec2::new(32, 16);
+const TILE_START: usize = 5 + 7;
+const CUE_START: usize = TILE_START + 32 * 16 / 4;
+const MAX_SECTIONS: usize = 24;
+const FIRST_BALL: usize = CUE_START + 2 * MAX_SECTIONS;
+const STRIDE: usize = 3;
+const MIN_ROWS: usize = FIRST_BALL + 16 * STRIDE;
+
+#[derive(Resource)]
+pub struct TableLight(pub Handle<ShaderBuffer>);
+
+impl TableLight {
+    pub fn new(buffers: &mut Assets<ShaderBuffer>) -> Self {
+        Self(buffers.add(ShaderBuffer::from(vec![[0.0_f32; 4]; MIN_ROWS])))
+    }
+}
+
+fn bin(tiles: &mut [[f32; 4]], half: Vec2, center: Vec2, radius: f32, index: usize) {
+    if index >= 32 {
+        return;
+    } // The shader also evaluates overflow casters.
+    let cell = |p: Vec2| {
+        ((p / half * 0.5 + 0.5) * GRID.as_vec2())
+            .as_uvec2()
+            .min(GRID - UVec2::ONE)
+    };
+    // Include the furthest possible penumbra at the end of the long strips.
+    let margin = Vec2::splat(4.5 * radius);
+    let lo = cell(center - margin);
+    let hi = cell(center + margin);
+    for z in lo.y..=hi.y {
+        for x in lo.x..=hi.x {
+            let i = (z * GRID.x + x) as usize;
+            let mask = &mut tiles[i / 4][i % 4];
+            *mask = f32::from_bits(mask.to_bits() | (1 << index));
+        }
+    }
+}
+
+pub fn upload(
+    session: Res<Session>,
+    profiles: Query<(&CueSections, &Visibility)>,
+    light: Res<TableLight>,
+    mut buffers: ResMut<Assets<ShaderBuffer>>,
+    balls: Query<(&BallVisual, &Transform, &Visibility)>,
+    cue: Single<(&Transform, &Visibility), With<Cue>>,
+    mut rows: Local<Vec<[f32; 4]>>,
+) {
+    let table = &session.setup().table;
+    let half = Vec2::new(table.length_m, table.width_m) * 0.5;
+    let radius = table.ball_radius_m;
+    rows.clear();
+    rows.resize(
+        MIN_ROWS.max(FIRST_BALL + STRIDE * balls.iter().len()),
+        [0.; 4],
+    );
+    let [r, g, b] = CANOPY.radiance;
+    rows[0] = [r, g, b, CANOPY.height];
+    rows[4][1] = ENVIRONMENT_SCALE;
+    rows[1] = [half.x, half.y, table.height_m, radius];
+    let (pose, visibility) = cue.into_inner();
+    if *visibility != Visibility::Hidden {
+        let (profile, _) = profiles
+            .iter()
+            .find(|(_, vis)| **vis != Visibility::Hidden)
+            .expect("one selected cue");
+        let pieces = &profile.pieces;
+        assert!(pieces.len() <= MAX_SECTIONS);
+        let length = pieces.last().unwrap()[0][1];
+        rows[2] = pose.translation.extend(profile.tip).to_array();
+        rows[3] = (-(pose.rotation * Vec3::Y)).extend(length).to_array();
+        rows[4][0] = pieces.len() as f32;
+        rows[CUE_START..CUE_START + pieces.len() * 2].copy_from_slice(pieces.as_flattened());
+    }
+    for (i, (x, z, w, d)) in CANOPY.strips.into_iter().enumerate() {
+        rows[5 + i] = [x, z, 0.5 * w, 0.5 * d];
+    }
+    let mut count = 0;
+    for (ball, pose, vis) in &balls {
+        if *vis == Visibility::Hidden {
+            continue;
+        }
+        let n = ball.number;
+        let p = pose.translation;
+        let offset = FIRST_BALL + count * STRIDE;
+        rows[offset] = p.extend(radius).to_array();
+        rows[offset + 1] = ball_set::color(n)
+            .to_linear()
+            .to_vec3()
+            .extend(n as f32)
+            .to_array();
+        rows[offset + 2] = pose.rotation.conjugate().to_array();
+        bin(
+            &mut rows[TILE_START..CUE_START],
+            half,
+            p.xz(),
+            radius,
+            count,
+        );
+        count += 1;
+    }
+    rows[4][3] = count as f32;
+    // Compare raw words. Large custom layouts may have a tile bit pattern
+    // that would otherwise compare as a NaN or as negative zero.
+    let buffer = buffers.get(&light.0).expect("table light buffer");
+    if !buffer.cast_slice::<[u32; 4]>().is_some_and(|cached| {
+        cached
+            .iter()
+            .copied()
+            .eq(rows.iter().map(|r| r.map(f32::to_bits)))
+    }) {
+        let mut buffer = buffers.get_mut(&light.0).unwrap();
+        buffer.clear();
+        buffer.extend_from_slice(rows.as_slice());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn near_field_masks_cover_edges_and_do_not_wrap_rows() {
+        let half = Vec2::new(1.27, 0.635);
+        let mut tiles = [[0.; 4]; 128];
+        for i in 0..16 {
+            bin(&mut tiles, half, Vec2::ZERO, 0.028575, i);
+        }
+        for z in 7..=8 {
+            for x in 15..=16 {
+                let k = z * 32 + x;
+                assert_eq!(tiles[k / 4][k % 4].to_bits(), 65535);
+            }
+        }
+        bin(&mut tiles, half, half, 0.028575, 31);
+        assert_eq!(tiles[127][3].to_bits(), 1 << 31);
+        assert_eq!(tiles[120][0], 0.);
+        assert_eq!(tiles[0][0], 0.);
+    }
+
+    #[test]
+    fn strips_match_the_aperture_area_and_crown_plane() {
+        let area: f32 = CANOPY.strips.iter().map(|(_, _, x, z)| x * z).sum();
+        assert!((area - 0.28768).abs() < 0.0001);
+        assert!((CANOPY.height - 2.215).abs() < 0.001);
+    }
+}

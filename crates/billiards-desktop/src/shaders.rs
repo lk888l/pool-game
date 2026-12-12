@@ -3,10 +3,9 @@ use bevy::{
     pbr::{ExtendedMaterial, MaterialExtension},
     prelude::*,
     render::render_resource::{AsBindGroup, ShaderType},
+    render::storage::ShaderBuffer,
     shader::ShaderRef,
 };
-
-pub const FIXTURE_HEIGHT_M: f32 = 2.22;
 
 pub type BaizeMaterial = ExtendedMaterial<StandardMaterial, BaizeExtension>;
 pub type ResinBallMaterial = ExtendedMaterial<StandardMaterial, ResinBallExtension>;
@@ -33,19 +32,28 @@ pub struct BaizeParams {
 pub struct BaizeExtension {
     #[uniform(100)]
     pub params: BaizeParams,
+    #[texture(103, dimension = "cube")]
+    #[sampler(102)]
+    pub room_diffuse: Handle<Image>,
+    #[storage(106, read_only)]
+    pub scene: Handle<ShaderBuffer>,
 }
 
 impl BaizeExtension {
-    pub fn bed() -> Self {
+    pub fn bed(scene: Handle<ShaderBuffer>, room_diffuse: Handle<Image>) -> Self {
         Self {
+            scene,
+            room_diffuse,
             params: BaizeParams {
                 pile: Vec4::new(0.28, 0.14, 0.12, 0.68),
             },
         }
     }
 
-    pub fn cushion() -> Self {
+    pub fn cushion(scene: Handle<ShaderBuffer>, room_diffuse: Handle<Image>) -> Self {
         Self {
+            scene,
+            room_diffuse,
             params: BaizeParams {
                 pile: Vec4::new(0.22, 0.10, 0.10, 0.72),
             },
@@ -89,15 +97,8 @@ pub fn polished_resin(
 
 #[derive(ShaderType, Reflect, Debug, Clone, Copy)]
 pub struct ResinBallParams {
-    /// Bed height and ball radius in metres, updated when the table changes.
-    pub ball_metrics: Vec2,
-    /// Half the playing length and width (world XZ), not the cabinet footprint.
-    pub bed_half_extents: Vec2,
-    /// Number (0 = cue), then padding to the next uniform array.
+    /// Number (0 = cue), followed by alignment padding.
     pub markings: Vec4,
-    /// Nearest visible balls. The W component is zero for unused slots.
-    pub nearby: [Vec4; 4],
-    pub pigments: [Vec4; 4],
 }
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
@@ -112,21 +113,20 @@ pub struct ResinBallExtension {
     #[texture(104)]
     #[sampler(105)]
     pub numbers: Handle<Image>,
+    #[storage(106, read_only)]
+    pub scene: Handle<ShaderBuffer>,
 }
 
 impl ResinBallExtension {
     pub fn new(room_specular: Handle<Image>, room_diffuse: Handle<Image>) -> Self {
         Self {
             params: ResinBallParams {
-                ball_metrics: Vec2::new(0.798, 0.028575),
-                bed_half_extents: Vec2::ZERO,
                 markings: Vec4::ZERO,
-                nearby: [Vec4::ZERO; 4],
-                pigments: [Vec4::ZERO; 4],
             },
             room_specular,
             room_diffuse,
             numbers: default(),
+            scene: default(),
         }
     }
 }

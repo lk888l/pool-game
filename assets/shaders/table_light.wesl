@@ -1,0 +1,95 @@
+// Shared by the resin and baize shaders. All vectors are world space, metres.
+// Data is packed once per rendered pose in table_light.rs.
+struct Ball {
+    sphere: vec4<f32>,     // centre, radius
+    pigment: vec4<f32>,    // linear dye, number
+    inverse: vec4<f32>,    // world to the physical inlay frame, xyzw
+}
+struct CueSection {
+    shape: vec4<f32>, // start, end, start radius, end radius
+    tint: vec4<f32>,  // average linear pigment and metallic weight
+}
+struct TableLight {
+    lamp: vec4<f32>,       // radiance, height
+    bed: vec4<f32>,        // half length, half width, cloth height, radius
+    tip: vec4<f32>,        // apex, tip radius (zero when hidden)
+    axis: vec4<f32>,       // toward the butt, length
+    counts: vec4<f32>,     // sections, environment intensity, padding, visible balls
+    strip: array<vec4<f32>, 7>, // x,z and half widths
+    tiles: array<u32, 512>,
+    pieces: array<CueSection, 24>,
+    balls: array<Ball>,
+}
+@group(constants::MATERIAL_BIND_GROUP) @binding(106)
+var<storage, read> scene: TableLight;
+@group(constants::MATERIAL_BIND_GROUP) @binding(102)
+var room_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(103)
+var room_diffuse: texture_cube<f32>;
+
+const DYE = vec3<f32>(0.62, 1.21, 0.53);
+// Mean of the 96 mm reference swatch in linear light, before DYE.
+const CLOTH = vec3<f32>(0.0070, 0.162, 0.0232) * DYE;
+
+fn room_light(n: vec3<f32>) -> vec3<f32> {
+    // Match the environment multiplier on the camera. Z is reversed in
+    // Bevy's cubemap convention. Cycles has already convolved the sky.
+    return scene.counts.y * textureSampleLevel(room_diffuse,room_sampler,n*vec3<f32>(1.,1.,-1.),0.).rgb;
+}
+
+// Same 2.5 mm head string and three spots as the physical cloth, filtered
+// in world units. This keeps a subpixel line stable at the far end.
+fn chalk_mark(p: vec2<f32>, width: vec2<f32>) -> f32 {
+    let quarter = 0.5 * scene.bed.x;
+    let u = p.x + quarter;
+    let w = max(width,vec2<f32>(0.00005));
+    let span = min(u + w.x,0.00125) - max(u - w.x,-0.00125);
+    let line = saturate(0.5*span/w.x) * saturate(0.5 + 0.5*(scene.bed.y - 0.004 - abs(p.y))/w.y);
+    let dx = min(abs(p.x),abs(abs(p.x)-quarter));
+    let radius = select(0.0046,0.0056,p.x > 0.5*quarter);
+    let filter_r = max(w.x,w.y);
+    let spot = (1.-smoothstep(radius-filter_r,radius+filter_r,length(vec2<f32>(dx,p.y))))
+        * min(1.,radius/filter_r);
+    return 0.16*max(line,spot);
+}
+
+fn strip_delta(p: vec3<f32>, rect: vec4<f32>) -> vec3<f32> {
+    return vec3<f32>(rect.x, scene.lamp.w, rect.y) - p;
+}
+
+fn strip_axis(rect: vec4<f32>) -> vec3<f32> {
+    return select(vec3<f32>(0.,0.,1.), vec3<f32>(1.,0.,0.), rect.z > rect.w);
+}
+
+// Unit Lambert response, two Gauss points along the long dimension.
+// Each aperture is small along its other axis. E/pi per unit radiance.
+fn strip_weight(delta: vec3<f32>, normal: vec3<f32>, rect: vec4<f32>) -> f32 {
+    let offset = strip_axis(rect) * (max(rect.z,rect.w) * 0.57735027);
+    let a = delta - offset;
+    let b = delta + offset;
+    let ia = 1.0 / max(dot(a,a), 1e-5);
+    let ib = 1.0 / max(dot(b,b), 1e-5);
+    let sum = max(dot(normal,a),0.)*ia*ia + max(dot(normal,b),0.)*ib*ib;
+    return (0.63661977*rect.z*rect.w)*max(delta.y,0.)*sum;
+}
+
+fn canopy(p: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+    var energy = 0.;
+    for (var i = 0u; i < 7u; i++) {
+        let rect = scene.strip[i];
+        energy += strip_weight(strip_delta(p,rect),normal,rect);
+    }
+    return scene.lamp.rgb * energy;
+}
+
+fn cue_radius(t: f32) -> f32 {
+    // The sections are sorted by axial distance, including the curved cap.
+    var lo = 0u;
+    var hi = u32(scene.counts.x)-1u;
+    while lo < hi {
+        let mid = (lo+hi)/2u;
+        if scene.pieces[mid].shape.y < t { lo=mid+1u; } else { hi=mid; }
+    }
+    let shape = scene.pieces[lo].shape;
+    return mix(shape.z,shape.w,saturate((t-shape.x)/(shape.y-shape.x)));
+}

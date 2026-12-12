@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>中式台球 · 同机位画质对照</title>
+<style>
+:root{color-scheme:dark;font-family:"Microsoft YaHei UI",system-ui,sans-serif;background:#101514;color:#f1f3ed;--sage:#9cceae;--muted:#a7b2ac}
+*{box-sizing:border-box}body{margin:0 auto;padding:20px 3vw;max-width:2050px}
+header,footer,.legend,.controls,.row{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+header,.legend,footer{justify-content:space-between}
+h1{margin:0;font-weight:600;font-size:clamp(18px,1.45vw,26px);letter-spacing:.03em}
+small,footer,.legend{font-size:13px;color:var(--muted)}
+small{display:block;margin-top:4px}
+
+select,button,a{font:inherit;font-size:14px;color:inherit;background:#1c2623;border:1px solid #34443e;padding:8px 12px;border-radius:6px;text-decoration:none}
+button,a{cursor:pointer}button:hover,a:hover,select:hover{background:#263e35} :focus-visible{outline:2px solid var(--sage)}
+button.current{background:var(--sage);color:#0e2319;font-weight:600}
+nav{display:flex;gap:7px;overflow:auto;padding:16px 0 10px;scrollbar-width:thin}
+nav button{white-space:nowrap;font-size:13px;padding:6px 11px}
+main{max-width:min(100%,max(740px,calc((100vh - 252px)*16 / 9)));margin:auto}
+.legend{margin:4px 0 9px}.legend strong{color:#e8eee9}.legend b{color:var(--sage)}
+figure{position:relative;margin:0;aspect-ratio:16/9;background:#080c0a;overflow:hidden;border-radius:6px;--cut:45%;user-select:none}
+#frame:fullscreen{display:grid;place-items:center;background:#080c0a}
+#frame:fullscreen figure{width:min(100vw,calc(100vh * 16 / 9));border-radius:0;outline:none}
+figure img{display:block;width:100%;height:100%;position:absolute;inset:0;pointer-events:none}
+#old{clip-path:inset(0 calc(100% - var(--cut)) 0 0)}
+input{width:100%;height:100%;position:absolute;inset:0;opacity:0;margin:0;cursor:ew-resize;touch-action:pan-y}
+figure:focus-within{outline:2px solid var(--sage)}
+#divider{position:absolute;top:0;height:100%;left:var(--cut);background:#f5f3e9;width:2px;transform:translateX(-1px);box-shadow:0 0 5px #0007;pointer-events:none}
+#divider::after{content:"‹  ›";color:#fff;font-size:22px;display:grid;place-content:center;width:42px;height:42px;position:absolute;left:1px;top:50%;transform:translate(-50%,-50%);background:#10251dd9;border:1px solid #fff;border-radius:50%}
+footer{margin:13px 0;line-height:1.65}
+footer p{margin:0;max-width:66%}.controls,.row{gap:6px}.controls button{min-width:36px}
+#err{margin:10px 0;color:#ffbd95}
+@media(max-width:800px){body{padding:15px}.legend{font-size:12px}.legend span{display:none}footer p{max-width:100%}.controls{width:100%}select{flex:1}}
+</style>
+<header>
+  <div><h1>中式台球 · 画质对照</h1><small>同机位实机画面　1920 × 1080　·　Bevy</small></div>
+  <div class="controls"><button id="prev" aria-label="上一机位">‹</button>
+    <select id="views" aria-label="选择机位"></select>
+    <button id="next" aria-label="下一机位">›</button>
+    <button id="reset">左右各半</button><button id="expand" title="切换全屏后，按 Esc 退出">全屏对比</button>
+    <a hidden id="movie" target="_blank" rel="noopener" href="ChinesePool-Studio-Tour-1080p40.mp4">20 秒演示 ↗</a>
+    <a hidden id="report" href="report.html">实测报告 ↗</a></div>
+</header>
+<nav id="nav" aria-label="常用机位"></nav>
+<main>
+  <div class="legend"><strong>左　原版</strong><span>拖动分界线，也可聚焦画面后用左右方向键</span><b>写实版　右</b></div>
+  <div id="frame"><figure id="stage">
+    <img alt="写实版画面" id="fresh"><img alt="原版画面" id="old">
+    <div id="divider"></div>
+    <input aria-label="原版占画面的百分比" type="range" min="0" value="45" max="100" step="0.1" id="slider">
+  </figure></div>
+  <div id="err" role="status"></div>
+  <footer>
+    <p id="caption"></p>
+    <div class="row">
+      <a target="_blank" id="left">原版原图 ↗</a>
+      <a target="_blank" id="right">新版原图 ↗</a>
+    </div>
+  </footer>
+</main>
+<script>
+const shots = [
+ ['rack','自由开球','从母球后方看远端球组、木格栅和杆架。'],
+ ['spread','散球瞄准','重点看每颗球背光一侧的绿色回光和台面接触阴影。'],
+ ['shaft','碳纤维杆','观察前节的纵向纤维、接环、杆影和白球上的窗框。'],
+ ['ferrule','皮头近景','看皮头上的巧粉、皮革截面和球面上弯曲的球杆倒影。'],
+ ['reflections','邻球倒影','看红球上的倒影，比较母球红点、邻球号码圈和蓝色条纹。'],
+ ['inlay','球组特写','比较号码边缘、树脂上的七条灯和球与球之间的暗部。'],
+ ['lip','袋口缝线','检查翻边、缝线、内衬和木沿转角。'],
+ ['corner','角袋','查看弧形库鼻、木漆和袋内的亮度过渡。'],
+ ['overview','俯视','观察开球线、球点、台面照明和六个袋口。'],
+ ['club','整间球房','看吊灯、窗光、挂画、长椅和球桌在地面上的投影。'],
+ ['side','低侧视角','在低视角比较木围板、金属脚、网袋和地面。'],
+ ['aim','双球瞄准','观察台呢原色、起伏和杆后瞄准时的集光范围。'],
+ ['pocket','中袋','检查木漆反射、皮口和台布的邻接。'],
+ ['rack-detail','三角球组','比较球体轮廓、灯条倒影和相邻球体之间的遮蔽。'],
+ ['resin-cue','六点母球','看红点、顶灯、接触阴影以及开球线经过球影的部分。'],
+ ['resin-ball','1 号球','观察树脂上的灯架和窗景，以及印字附近的绿色回光。'],
+ ['nap-with','顺绒','同一块台呢的低角度观察。'],
+ ['nap-against','逆绒','相反的观察方向下，短绒的明暗会改变。'],
+ ['snooker-detail','白蜡木杆','比较黄铜先角和白蜡木前节的纹理。'],
+ ['american','美式杆','观察枫木前节和较粗的杆头。'],
+ ['snooker','斯诺克杆','观察剑纹及换杆后母球与球杆的位置。'],
+ ['settings','球台设置','原有设置与功能保留。'],
+ ['mouse','鼠标设置','原有鼠标控制与功能保留。']
+];
+const get=id=>document.getElementById(id);
+const items=get('views'),slider=get('slider');
+const base=location.pathname.includes('/tools/visual_qa/')?'../../target/visual-qa/':'';
+// The portable review includes a movie and report. A source checkout only needs PNGs.
+get('movie').hidden=get('report').hidden=!!base;
+let index=0;
+function cut(){
+ get('stage').style.setProperty('--cut',slider.value+'%');
+ get('divider').hidden=+slider.value===0||+slider.value===100;
+}
+function change(i){
+ index=(i+shots.length)%shots.length;
+ const [file,title,caption]=shots[index];
+ if (location.hash!=='#'+file) history.replaceState(null,'','#'+file);
+ items.value=index;
+ get('caption').textContent=caption;
+ get('err').textContent='';
+ [...get('nav').children].forEach((el,k)=>{
+   el.classList.toggle('current',k===index);
+   el.setAttribute('aria-pressed',String(k===index));
+ });
+ for (const [img,link,label] of [['old','left','before'],['fresh','right','after']]){
+   const url=base+'studio-'+label+'/'+file+'.png';
+   get(img).onerror=()=>get('err').textContent='缺少对照图片。请先使用验收工具抓取两套固定机位。';
+   get(img).alt=title+(label==='after'?'写实版':'原版');
+   get(link).href=get(img).src=url;
+ }
+}
+shots.forEach(([file,title],i)=>{
+ items.add(new Option(String(i+1).padStart(2,'0')+'　'+title,i));
+ if(i<11){
+  const b=document.createElement('button');
+  b.textContent=title;b.onclick=()=>change(i);get('nav').append(b);
+ }
+});
+items.onchange=()=>change(+items.value);
+get('prev').onclick=()=>change(index-1);
+get('next').onclick=()=>change(index+1);
+get('reset').onclick=()=>{slider.value=50;cut();};
+get('expand').hidden=!document.fullscreenEnabled;
+get('expand').onclick=async()=>{
+ try{await get('frame').requestFullscreen();slider.focus();}
+ catch{get('err').textContent='当前窗口无法全屏，可用下方两个链接分别查看原图。';}
+};
+document.addEventListener('keydown',event=>{
+ if (!document.fullscreenElement) return;
+ if (event.key==='ArrowUp'||event.key==='ArrowDown'){
+  event.preventDefault();
+  change(index+(event.key==='ArrowUp'?-1:1));
+ }
+});
+slider.oninput=cut;
+function openCamera(){
+ const id=shots.findIndex(([file])=>'#'+file===location.hash);
+ change(id<0?1:id);
+}
+addEventListener('hashchange',openCamera);
+cut();openCamera();
+</script>
+</html>

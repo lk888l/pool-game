@@ -18,7 +18,7 @@ pub struct Marker;
 
 // Bake the ivory body and the softbox reflection once. The reticle and
 // marker are independent UI primitives so they stay sharp as the dial grows.
-fn ivory() -> Image {
+pub(super) fn ivory() -> Image {
     const D: u32 = 256;
     let mut pixels = Vec::with_capacity((D * D * 4) as usize);
     let light = Vec3::new(-0.32, -0.63, 0.71).normalize();
@@ -51,7 +51,7 @@ fn ivory() -> Image {
     )
 }
 
-pub(super) fn spawn(p: &mut ChildSpawnerCommands, images: &mut Assets<Image>) {
+pub(super) fn spawn(p: &mut ChildSpawnerCommands, ivory: Handle<Image>) {
     let absolute = Node {
         position_type: PositionType::Absolute,
         ..default()
@@ -67,7 +67,7 @@ pub(super) fn spawn(p: &mut ChildSpawnerCommands, images: &mut Assets<Image>) {
             border_radius: BorderRadius::MAX,
             ..absolute.clone()
         },
-        ImageNode::new(images.add(ivory())),
+        ImageNode::new(ivory),
         BoxShadow::new(Color::BLACK.with_alpha(0.48), px(0), px(3), px(1), px(9)),
     ))
     .with_children(|p| {

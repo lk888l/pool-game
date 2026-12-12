@@ -1,0 +1,220 @@
+"""Alternate two prepared 1080p QA executables, retaining all samples and runs.
+
+Use run.py with the labels studio-before and studio-after to build both first.
+Windows + NVIDIA only. PDH measures game allocations, NVML measures the board.
+"""
+
+import argparse
+import ctypes as c
+import hashlib
+import json
+import subprocess
+import time
+from contextlib import contextmanager
+from statistics import median
+
+from run import TEMP, run_pass
+
+
+def compare_trajectories(folder):
+    """Flag differences in full-rack shots before comparing moving scenes."""
+    checks = {}
+    for name in ("opening", "repeat", "break"):
+        paths = [TEMP / f"studio-{v}" / f"{name}.bin" for v in ("before", "after")]
+        if not all(path.is_file() for path in paths):
+            continue
+        before, after = (path.read_bytes() for path in paths)
+        stride = 16 * (11 * 4 + 1)
+        if not before or not after or len(before) % stride or len(after) % stride:
+            raise ValueError(f"Incomplete 16-ball trace for {name}")
+        matching = before == after
+        checks[name] = {
+            "matching": matching,
+            "before_ticks": len(before) // stride,
+            "after_ticks": len(after) // stride,
+            "before_sha256": hashlib.sha256(before).hexdigest(),
+            "after_sha256": hashlib.sha256(after).hexdigest(),
+        }
+        if not matching:
+            first = next(
+                (i for i, (a, b) in enumerate(zip(before, after)) if a != b),
+                min(len(before), len(after)),
+            )
+            checks[name]["first_different_tick"] = first // stride + 1
+        print(name, checks[name], flush=True)
+    (folder / "trajectories.json").write_text(json.dumps(checks, indent=2), encoding="utf-8")
+
+
+@contextmanager
+def dedicated_mib(pid):
+    """WDDM process counter. Aggregate all local adapters for this PID."""
+
+    class Value(c.Structure):
+        _fields_ = [("status", c.c_uint32), ("size", c.c_int64)]
+
+    class Item(c.Structure):
+        _fields_ = [("name", c.c_wchar_p), ("reading", Value)]
+
+    pdh = c.WinDLL("pdh")
+    query = c.c_void_p()
+    counter = c.c_void_p()
+    if pdh.PdhOpenQueryW(None, 0, c.byref(query)):
+        yield lambda: None
+        return
+    try:
+        path = rf"\GPU Process Memory(pid_{pid}_*)\Dedicated Usage"
+        if pdh.PdhAddEnglishCounterW(query, path, 0, c.byref(counter)):
+            yield lambda: None
+            return
+
+        def sample():
+            if pdh.PdhCollectQueryData(query):
+                return None
+            size, count = c.c_uint32(), c.c_uint32()
+            fmt = 0x400  # PDH_FMT_LARGE
+            pdh.PdhGetFormattedCounterArrayW(counter, fmt, c.byref(size), c.byref(count), None)
+            if not size.value:
+                return None
+            buffer = c.create_string_buffer(size.value)
+            if pdh.PdhGetFormattedCounterArrayW(counter, fmt, c.byref(size), c.byref(count), buffer):
+                return None
+            data = c.cast(buffer, c.POINTER(Item))
+            sizes = [data[i].reading.size for i in range(count.value) if data[i].reading.status in (0, 1)]
+            return round(sum(sizes) / 2**20, 1) if sizes else None
+
+        yield sample
+    finally:
+        pdh.PdhCloseQuery(query)
+
+
+def processor_times():
+    idle, kernel, user = c.c_uint64(), c.c_uint64(), c.c_uint64()
+    if not c.WinDLL("kernel32").GetSystemTimes(c.byref(idle), c.byref(kernel), c.byref(user)):
+        raise c.WinError()
+    return idle.value, kernel.value + user.value
+
+
+@contextmanager
+def nvidia(adapter):
+    lib = c.WinDLL("nvml.dll")
+    if lib.nvmlInit_v2():
+        raise RuntimeError("Cannot start NVML")
+    try:
+        count = c.c_uint()
+        lib.nvmlDeviceGetCount_v2(c.byref(count))
+        handle, name = c.c_void_p(), c.create_string_buffer(128)
+        for i in range(count.value):
+            if lib.nvmlDeviceGetHandleByIndex_v2(i, c.byref(handle)):
+                continue
+            if not lib.nvmlDeviceGetName(handle, name, len(name)) and (
+                adapter.lower() in name.value.decode().lower()
+            ):
+                break
+        else:
+            raise RuntimeError(f"Adapter {adapter} not found")
+
+        def sample():
+            memory = (c.c_uint64 * 3)()  # total, free, used
+            load = (c.c_uint * 2)()
+            temp = c.c_uint()
+            if (
+                lib.nvmlDeviceGetMemoryInfo(handle, c.byref(memory))
+                or lib.nvmlDeviceGetUtilizationRates(handle, c.byref(load))
+                or lib.nvmlDeviceGetTemperature(handle, 0, c.byref(temp))
+            ):
+                raise RuntimeError("NVML sampling failed")
+            return {"board_mib": round(memory[2] / 2**20), "gpu_pct": load[0], "gpu_c": temp.value}
+
+        yield sample
+    finally:
+        lib.nvmlShutdown()
+
+
+def observe(process, sample_board, samples):
+    start = time.monotonic()
+    # Wait for WDDM to register this PID before creating the query.
+    try:
+        process.wait(timeout=5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    with dedicated_mib(process.pid) as game_memory:
+        idle, total = processor_times()
+        while process.poll() is None:
+            elapsed = time.monotonic() - start
+            if elapsed > 150:
+                raise TimeoutError("Benchmark exceeded 150 s")
+            idle_now, total_now = processor_times()
+            if total_now > total:
+                busy = 100 * (1 - (idle_now - idle) / (total_now - total))
+                samples.append(
+                    dict(
+                        t=round(elapsed, 3),
+                        cpu_pct=round(busy, 1),
+                        game_mib=game_memory(),
+                        **sample_board(),
+                    )
+                )
+            idle, total = idle_now, total_now
+            try:
+                process.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--adapter", default="RTX 3050")
+    parser.add_argument("--pairs", default=3, type=int)
+    parser.add_argument("--modes", choices=["bench", "bench16"], nargs="+", default=["bench", "bench16"])
+    args = parser.parse_args()
+    folder = TEMP / "studio-bench"
+    folder.mkdir(exist_ok=True, parents=True)
+    compare_trajectories(folder)
+    executables = {
+        version: TEMP / f"studio-{version}-workspace" / "review.exe" for version in ("before", "after")
+    }
+    for exe in executables.values():
+        if not exe.exists():
+            raise FileNotFoundError(exe)
+    results = {}
+    with nvidia(args.adapter) as sample_board:
+        (folder / "initial.json").write_text(json.dumps(sample_board(), indent=2), encoding="utf-8")
+        for i in range(1, args.pairs + 1):
+            for mode in args.modes:
+                for version, exe in executables.items():
+                    name = f"{mode}-{version}"
+                    out = folder / f"{i}-{name}"
+                    samples = []
+                    print(out.name, flush=True)
+                    run_pass(
+                        exe,
+                        out,
+                        mode,
+                        args.adapter,
+                        monitor=lambda p, series=samples: observe(p, sample_board, series),
+                    )
+                    (out / "device.json").write_text(json.dumps(samples, indent=2))
+                    filename = "perf-16.json" if mode == "bench16" else "perf.json"
+                    frame = json.loads((out / filename).read_text())
+                    frame["run"] = i
+                    for field, reduce in [
+                        ("cpu_pct", median),
+                        ("gpu_pct", median),
+                        ("board_mib", max),
+                        ("game_mib", max),
+                        ("gpu_c", max),
+                    ]:
+                        data = [s[field] for s in samples if s[field] is not None]
+                        frame[field] = reduce(data) if data else None
+                    group = results.setdefault(name, {"runs": []})
+                    group["runs"].append(frame)
+                    group["median"] = {
+                        key: round(median(r[key] for r in group["runs"]), 3)
+                        for key in ("average_fps", "p50_ms", "p95_ms", "p99_ms")
+                    }
+                    (folder / "summary.json").write_text(json.dumps(results, indent=2))
+
+
+if __name__ == "__main__":
+    main()

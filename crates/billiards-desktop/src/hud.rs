@@ -1,4 +1,5 @@
 mod tip;
+pub mod warmup;
 pub use tip::update_tip;
 
 use crate::{ball_set, controls::Controls, panel, settings::Settings};
@@ -75,6 +76,7 @@ pub fn spawn(
         weight,
         ..default()
     };
+    let ivory = images.add(tip::ivory());
     // Sleek dark translucent simulator broadcast panels inspired by ShootersPool.
     let panel = Color::srgba(0.055, 0.066, 0.082, 0.78);
     let panel_border = BorderColor::all(Color::srgba(0.76, 0.65, 0.44, 0.28));
@@ -208,7 +210,7 @@ pub fn spawn(
                 font(12.5, FontWeight::NORMAL),
                 TextColor(ink(178, 184, 190)),
             ));
-            tip::spawn(p, &mut images);
+            tip::spawn(p, ivory.clone());
         });
     commands
         .spawn((
@@ -241,6 +243,7 @@ pub fn spawn(
         BorderColor::default(),
     ));
     panel::spawn(&mut commands, &lang, font);
+    warmup::spawn(&mut commands, &lang, font, ivory);
     commands.insert_resource(lang);
 }
 
@@ -412,7 +415,7 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
                 "按住 S，向后拉杆，再向前推杆击球。提前松开可取消\n",
                 "仅剩原地侧旋时，按空格跳过余转。下一杆打点自动回中\n",
                 "T 试杆 2 m/s  ·  Shift + T 试杆 4.5 m/s  ·  C 换杆  ·  F2 打感设置\n",
-                "F3 打乱全部号码球，母球不动  ·  R 重新开球  ·  Esc 释放鼠标"
+                "F3 打乱全部号码球，母球不动  ·  R 重新开球  ·  F11 全屏  ·  Esc 释放鼠标"
             ),
             concat!(
                 "Move to aim and tilt. Scroll to adjust distance.\n",
@@ -422,7 +425,7 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
                 "Hold S, pull back, then push forward to strike. Release S early to cancel.\n",
                 "Space skips spin in place. Each new shot starts at center.\n",
                 "Shift / RMB  Fine aim     C  Cue     F2  Settings     T / Shift+T  Test shot 2 / 4.5 m/s\n",
-                "F3  Shuffle all object balls     R  Re-rack     Esc  Release mouse"
+                "F3  Shuffle all object balls     R  Re-rack     F11  Fullscreen     Esc  Release mouse"
             ),
         );
     }

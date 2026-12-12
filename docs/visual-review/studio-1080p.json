@@ -1,0 +1,789 @@
+{
+  "date": "2026-12-12",
+  "baseline": "d58115f",
+  "renderer": "Bevy 0.20.1, Vulkan",
+  "gpu": "NVIDIA GeForce RTX 3050 Laptop GPU",
+  "driver": "595.97",
+  "installed_vram_mib": 4096,
+  "board_before_test_mib": 962,
+  "pretest_gpu_utilization_percent": 27,
+  "resolution": [
+    1920,
+    1080
+  ],
+  "presentation": "Release QA build, hidden, AutoNoVsync, no readbacks during timing. Game uses AutoVsync.",
+  "measurement": "Wall-clock frame intervals, nearest-rank quantiles. 8 s warm-up and 30 s measured per run. Both projections warm for 16-ball mode. Pending pipelines during measurement invalidate the run. Median of three independent values per statistic. Alternating runs in listed order.",
+  "telemetry": "Process dedicated WDDM memory peak and NVML device peak are separate sampled values, rounded to 0.1 MiB and 1 MiB. Sampling every ~0.5 s from t=5 s. CPU and GPU utilization percentages are system medians.",
+  "scenarios": {
+    "bench": "Two-ball aiming, cue strokes and rolling",
+    "bench16": "16 balls, four 7.5 s intervals: break, open table, overhead break, overhead open table. 4.5 m/s."
+  },
+  "order_each_round": [
+    "bench-before",
+    "bench-after",
+    "bench16-before",
+    "bench16-after"
+  ],
+  "runs_per_scenario": 3,
+  "results": {
+    "bench-before": {
+      "median": {
+        "average_fps": 59.273,
+        "p50_ms": 16.689,
+        "p95_ms": 18.303,
+        "p99_ms": 19.478
+      },
+      "maximum_sampled_game_mib": 847.6,
+      "maximum_sampled_board_mib": 1808,
+      "median_over_33_33_ms_pct": 0.06,
+      "runs": [
+        {
+          "run": 1,
+          "samples": 1911,
+          "average_fps": 63.636,
+          "p50_ms": 15.538,
+          "p95_ms": 17.362,
+          "p99_ms": 18.457,
+          "game_mib": 847.6,
+          "board_mib": 1796,
+          "cpu_pct": 14.35,
+          "gpu_pct": 77.0,
+          "gpu_c": 87,
+          "frames_over_33_33_ms": 1,
+          "frames_over_50_ms": 0,
+          "max_ms": 34.133,
+          "over_33_33_ms_pct": 0.05
+        },
+        {
+          "run": 2,
+          "samples": 1779,
+          "average_fps": 59.273,
+          "p50_ms": 16.689,
+          "p95_ms": 18.303,
+          "p99_ms": 19.478,
+          "game_mib": 847.5,
+          "board_mib": 1799,
+          "cpu_pct": 12.4,
+          "gpu_pct": 79,
+          "gpu_c": 87,
+          "frames_over_33_33_ms": 1,
+          "frames_over_50_ms": 0,
+          "max_ms": 35.07,
+          "over_33_33_ms_pct": 0.06
+        },
+        {
+          "run": 3,
+          "samples": 1756,
+          "average_fps": 58.517,
+          "p50_ms": 16.94,
+          "p95_ms": 18.57,
+          "p99_ms": 19.657,
+          "game_mib": 847.6,
+          "board_mib": 1808,
+          "cpu_pct": 14.0,
+          "gpu_pct": 79,
+          "gpu_c": 87,
+          "frames_over_33_33_ms": 2,
+          "frames_over_50_ms": 1,
+          "max_ms": 52.72,
+          "over_33_33_ms_pct": 0.11
+        }
+      ]
+    },
+    "bench-after": {
+      "median": {
+        "average_fps": 64.035,
+        "p50_ms": 15.686,
+        "p95_ms": 17.012,
+        "p99_ms": 18.168
+      },
+      "maximum_sampled_game_mib": 846.9,
+      "maximum_sampled_board_mib": 1808,
+      "median_over_33_33_ms_pct": 0.21,
+      "runs": [
+        {
+          "run": 1,
+          "samples": 1957,
+          "average_fps": 65.202,
+          "p50_ms": 15.338,
+          "p95_ms": 16.822,
+          "p99_ms": 18.267,
+          "game_mib": 846.9,
+          "board_mib": 1808,
+          "cpu_pct": 11.3,
+          "gpu_pct": 76.0,
+          "gpu_c": 87,
+          "frames_over_33_33_ms": 3,
+          "frames_over_50_ms": 0,
+          "max_ms": 36.417,
+          "over_33_33_ms_pct": 0.15
+        },
+        {
+          "run": 2,
+          "samples": 1909,
+          "average_fps": 63.593,
+          "p50_ms": 15.686,
+          "p95_ms": 17.254,
+          "p99_ms": 18.168,
+          "game_mib": 846.9,
+          "board_mib": 1806,
+          "cpu_pct": 13.5,
+          "gpu_pct": 76,
+          "gpu_c": 87,
+          "frames_over_33_33_ms": 4,
+          "frames_over_50_ms": 0,
+          "max_ms": 36.088,
+          "over_33_33_ms_pct": 0.21
+        },
+        {
+          "run": 3,
+          "samples": 1922,
+          "average_fps": 64.035,
+          "p50_ms": 15.686,
+          "p95_ms": 17.012,
+          "p99_ms": 18.008,
+          "game_mib": 846.9,
+          "board_mib": 1804,
+          "cpu_pct": 14.1,
+          "gpu_pct": 76,
+          "gpu_c": 87,
+          "frames_over_33_33_ms": 4,
+          "frames_over_50_ms": 0,
+          "max_ms": 37.932,
+          "over_33_33_ms_pct": 0.21
+        }
+      ]
+    },
+    "bench16-before": {
+      "median": {
+        "average_fps": 51.933,
+        "p50_ms": 19.042,
+        "p95_ms": 21.436,
+        "p99_ms": 22.378
+      },
+      "maximum_sampled_game_mib": 847.6,
+      "maximum_sampled_board_mib": 1810,
+      "median_over_33_33_ms_pct": 0.19,
+      "median_by_period": {
+        "break": {
+          "average_fps": 56.328,
+          "p95_ms": 19.156
+        },
+        "spread": {
+          "average_fps": 55.422,
+          "p95_ms": 19.686
+        },
+        "overhead-break": {
+          "average_fps": 47.79,
+          "p95_ms": 22.023
+        },
+        "overhead-spread": {
+          "average_fps": 48.263,
+          "p95_ms": 21.747
+        }
+      },
+      "runs": [
+        {
+          "run": 1,
+          "samples": 1579,
+          "average_fps": 52.629,
+          "p50_ms": 18.655,
+          "p95_ms": 21.414,
+          "p99_ms": 22.378,
+          "game_mib": 847.6,
+          "board_mib": 1804,
+          "cpu_pct": 13.2,
+          "gpu_pct": 78,
+          "gpu_c": 87,
+          "frames_over_33_33_ms": 1,
+          "frames_over_50_ms": 0,
+          "max_ms": 36.53,
+          "over_33_33_ms_pct": 0.06,
+          "periods": {
+            "break": {
+              "average_fps": 57.504,
+              "p95_ms": 18.591
+            },
+            "spread": {
+              "average_fps": 56.236,
+              "p95_ms": 19.459
+            },
+            "overhead-break": {
+              "average_fps": 48.178,
+              "p95_ms": 22.023
+            },
+            "overhead-spread": {
+              "average_fps": 48.58,
+              "p95_ms": 21.747
+            }
+          }
+        },
+        {
+          "run": 2,
+          "samples": 1550,
+          "average_fps": 51.618,
+          "p50_ms": 19.151,
+          "p95_ms": 21.738,
+          "p99_ms": 23.147,
+          "game_mib": 847.5,
+          "board_mib": 1810,
+          "cpu_pct": 15.1,
+          "gpu_pct": 79.0,
+          "gpu_c": 87,
+          "frames_over_33_33_ms": 5,
+          "frames_over_50_ms": 0,
+          "max_ms": 41.604,
+          "over_33_33_ms_pct": 0.32,
+          "periods": {
+            "break": {
+              "average_fps": 55.795,
+              "p95_ms": 19.156
+            },
+            "spread": {
+              "average_fps": 55.422,
+              "p95_ms": 19.686
+            },
+            "overhead-break": {
+              "average_fps": 47.79,
+              "p95_ms": 22.208
+            },
+            "overhead-spread": {
+              "average_fps": 47.463,
+              "p95_ms": 22.624
+            }
+          }
+        },
+        {
+          "run": 3,
+          "samples": 1559,
+          "average_fps": 51.933,
+          "p50_ms": 19.042,
+          "p95_ms": 21.436,
+          "p99_ms": 22.338,
+          "game_mib": 847.6,
+          "board_mib": 1806,
+          "cpu_pct": 10.7,
+          "gpu_pct": 78,
+          "gpu_c": 87,
+          "frames_over_33_33_ms": 3,
+          "frames_over_50_ms": 0,
+          "max_ms": 45.722,
+          "over_33_33_ms_pct": 0.19,
+          "periods": {
+            "break": {
+              "average_fps": 56.328,
+              "p95_ms": 19.178
+            },
+            "spread": {
+              "average_fps": 55.409,
+              "p95_ms": 20.067
+            },
+            "overhead-break": {
+              "average_fps": 47.726,
+              "p95_ms": 21.962
+            },
+            "overhead-spread": {
+              "average_fps": 48.263,
+              "p95_ms": 21.468
+            }
+          }
+        }
+      ]
+    },
+    "bench16-after": {
+      "median": {
+        "average_fps": 64.332,
+        "p50_ms": 14.883,
+        "p95_ms": 18.142,
+        "p99_ms": 18.917
+      },
+      "maximum_sampled_game_mib": 846.9,
+      "maximum_sampled_board_mib": 1804,
+      "median_over_33_33_ms_pct": 0.0,
+      "median_by_period": {
+        "break": {
+          "average_fps": 58.445,
+          "p95_ms": 18.789
+        },
+        "spread": {
+          "average_fps": 58.343,
+          "p95_ms": 18.168
+        },
+        "overhead-break": {
+          "average_fps": 69.827,
+          "p95_ms": 15.878
+        },
+        "overhead-spread": {
+          "average_fps": 70.642,
+          "p95_ms": 14.749
+        }
+      },
+      "runs": [
+        {
+          "run": 1,
+          "samples": 1942,
+          "average_fps": 64.709,
+          "p50_ms": 14.883,
+          "p95_ms": 17.954,
+          "p99_ms": 18.753,
+          "game_mib": 846.9,
+          "board_mib": 1785,
+          "cpu_pct": 15.8,
+          "gpu_pct": 74,
+          "gpu_c": 87,
+          "frames_over_33_33_ms": 0,
+          "frames_over_50_ms": 0,
+          "max_ms": 32.882,
+          "over_33_33_ms_pct": 0.0,
+          "periods": {
+            "break": {
+              "average_fps": 58.966,
+              "p95_ms": 18.6
+            },
+            "spread": {
+              "average_fps": 59.321,
+              "p95_ms": 17.909
+            },
+            "overhead-break": {
+              "average_fps": 69.918,
+              "p95_ms": 15.918
+            },
+            "overhead-spread": {
+              "average_fps": 70.642,
+              "p95_ms": 14.712
+            }
+          }
+        },
+        {
+          "run": 2,
+          "samples": 1931,
+          "average_fps": 64.332,
+          "p50_ms": 14.875,
+          "p95_ms": 18.142,
+          "p99_ms": 18.917,
+          "game_mib": 846.9,
+          "board_mib": 1804,
+          "cpu_pct": 12.8,
+          "gpu_pct": 73,
+          "gpu_c": 87,
+          "frames_over_33_33_ms": 0,
+          "frames_over_50_ms": 0,
+          "max_ms": 32.001,
+          "over_33_33_ms_pct": 0.0,
+          "periods": {
+            "break": {
+              "average_fps": 58.445,
+              "p95_ms": 18.789
+            },
+            "spread": {
+              "average_fps": 58.343,
+              "p95_ms": 18.19
+            },
+            "overhead-break": {
+              "average_fps": 69.727,
+              "p95_ms": 15.878
+            },
+            "overhead-spread": {
+              "average_fps": 70.8,
+              "p95_ms": 14.749
+            }
+          }
+        },
+        {
+          "run": 3,
+          "samples": 1909,
+          "average_fps": 63.584,
+          "p50_ms": 15.096,
+          "p95_ms": 18.397,
+          "p99_ms": 19.293,
+          "game_mib": 846.9,
+          "board_mib": 1795,
+          "cpu_pct": 16.5,
+          "gpu_pct": 74,
+          "gpu_c": 87,
+          "frames_over_33_33_ms": 1,
+          "frames_over_50_ms": 0,
+          "max_ms": 33.742,
+          "over_33_33_ms_pct": 0.05,
+          "periods": {
+            "break": {
+              "average_fps": 57.21,
+              "p95_ms": 19.18
+            },
+            "spread": {
+              "average_fps": 58.056,
+              "p95_ms": 18.168
+            },
+            "overhead-break": {
+              "average_fps": 69.827,
+              "p95_ms": 15.287
+            },
+            "overhead-spread": {
+              "average_fps": 69.241,
+              "p95_ms": 15.867
+            }
+          }
+        }
+      ]
+    }
+  },
+  "trajectory_checks": {
+    "opening": {
+      "matching": true,
+      "before_ticks": 1019,
+      "after_ticks": 1019,
+      "before_sha256": "a58b4fb8cc7cf2f70c849c9e875f072a6676afc305d66259589f81e4de8748da",
+      "after_sha256": "a58b4fb8cc7cf2f70c849c9e875f072a6676afc305d66259589f81e4de8748da"
+    },
+    "repeat": {
+      "matching": true,
+      "before_ticks": 1208,
+      "after_ticks": 1208,
+      "before_sha256": "c618304a2d5cdd02212f530e3a32803a3e939679d5d644d78acdb736178ba1f5",
+      "after_sha256": "c618304a2d5cdd02212f530e3a32803a3e939679d5d644d78acdb736178ba1f5"
+    },
+    "break": {
+      "matching": true,
+      "before_ticks": 1019,
+      "after_ticks": 1019,
+      "before_sha256": "82a8b1998abbcffc4c39daa7500884ca1dccaf210306d3f1d003dd1d712996e4",
+      "after_sha256": "82a8b1998abbcffc4c39daa7500884ca1dccaf210306d3f1d003dd1d712996e4"
+    }
+  },
+  "trajectory_format": "16 balls in sorted ID order, 240 Hz. Each ball has 11 little-endian f32 (position XZ, velocity XZ, angular velocity XYZ, quaternion XYZW) and 1 byte for pocketed.",
+  "vsync_after": {
+    "method": "Same 16-ball QA scene and warmup, AutoVsync in an isolated hidden window. These timings are not measurements of panel scanout or end-to-end input latency.",
+    "median": {
+      "average_fps": 84.43,
+      "p50_ms": 11.296,
+      "p95_ms": 14.561,
+      "p99_ms": 15.365
+    },
+    "runs": [
+      {
+        "samples": 2534,
+        "average_fps": 84.43,
+        "p50_ms": 11.312,
+        "p95_ms": 14.561,
+        "p99_ms": 15.317,
+        "run": 1,
+        "over_33_33_ms_pct": 0.0,
+        "periods": {
+          "break": {
+            "average_fps": 74.168,
+            "p95_ms": 15.143
+          },
+          "spread": {
+            "average_fps": 73.222,
+            "p95_ms": 14.708
+          },
+          "overhead-break": {
+            "average_fps": 94.943,
+            "p95_ms": 11.777
+          },
+          "overhead-spread": {
+            "average_fps": 95.39,
+            "p95_ms": 11.572
+          }
+        },
+        "frames_over_33_33_ms": 0,
+        "frames_over_50_ms": 0,
+        "max_ms": 30.67
+      },
+      {
+        "samples": 2529,
+        "average_fps": 84.253,
+        "p50_ms": 11.296,
+        "p95_ms": 14.684,
+        "p99_ms": 15.797,
+        "run": 2,
+        "over_33_33_ms_pct": 0.0,
+        "periods": {
+          "break": {
+            "average_fps": 72.82,
+            "p95_ms": 15.696
+          },
+          "spread": {
+            "average_fps": 73.762,
+            "p95_ms": 14.737
+          },
+          "overhead-break": {
+            "average_fps": 94.718,
+            "p95_ms": 11.67
+          },
+          "overhead-spread": {
+            "average_fps": 95.712,
+            "p95_ms": 11.501
+          }
+        },
+        "frames_over_33_33_ms": 0,
+        "frames_over_50_ms": 0,
+        "max_ms": 27.209
+      },
+      {
+        "samples": 2550,
+        "average_fps": 84.987,
+        "p50_ms": 11.255,
+        "p95_ms": 14.539,
+        "p99_ms": 15.365,
+        "run": 3,
+        "over_33_33_ms_pct": 0.0,
+        "periods": {
+          "break": {
+            "average_fps": 74.9,
+            "p95_ms": 15.277
+          },
+          "spread": {
+            "average_fps": 73.472,
+            "p95_ms": 14.634
+          },
+          "overhead-break": {
+            "average_fps": 96.116,
+            "p95_ms": 11.553
+          },
+          "overhead-spread": {
+            "average_fps": 95.459,
+            "p95_ms": 11.591
+          }
+        },
+        "frames_over_33_33_ms": 0,
+        "frames_over_50_ms": 0,
+        "max_ms": 26.429
+      }
+    ],
+    "median_by_period": {
+      "break": {
+        "average_fps": 74.168,
+        "p95_ms": 15.277
+      },
+      "spread": {
+        "average_fps": 73.472,
+        "p95_ms": 14.708
+      },
+      "overhead-break": {
+        "average_fps": 94.943,
+        "p95_ms": 11.67
+      },
+      "overhead-spread": {
+        "average_fps": 95.459,
+        "p95_ms": 11.572
+      }
+    }
+  },
+  "graphics_settings": {
+    "single_preset": true,
+    "native_resolution": true,
+    "forward_depth_prepass": true,
+    "msaa_samples": 4,
+    "max_anisotropy_table": 16,
+    "baked_lightmap": [
+      2048,
+      2048
+    ],
+    "light_strips": 7,
+    "hardware_ray_tracing": false,
+    "super_resolution": false
+  },
+  "spin_motion_sample": {
+    "frames": 321,
+    "average_fps": 58.4,
+    "p95_ms": 18.54,
+    "p99_ms": 19.28
+  },
+  "matching_shot_reports": {
+    "calibrate": 2,
+    "shots": 5,
+    "opening": 1,
+    "repeat": 1,
+    "break": 1
+  },
+  "fixed_camera_rgb": {
+    "aim": {
+      "bounds": [
+        250,
+        720,
+        730,
+        805
+      ],
+      "studio-after": [
+        40.0,
+        146.0,
+        44.0
+      ],
+      "studio-before": [
+        37.0,
+        150.0,
+        42.0
+      ]
+    },
+    "overview": {
+      "bounds": [
+        590,
+        290,
+        850,
+        465
+      ],
+      "studio-after": [
+        22.0,
+        147.0,
+        31.0
+      ],
+      "studio-before": [
+        0.0,
+        149.0,
+        0.0
+      ]
+    },
+    "rack": {
+      "bounds": [
+        350,
+        896,
+        780,
+        990
+      ],
+      "studio-after": [
+        32.0,
+        141.0,
+        39.0
+      ],
+      "studio-before": [
+        18.0,
+        142.0,
+        29.0
+      ]
+    }
+  },
+  "gameplay_regression": {
+    "before": {
+      "five_shots": {
+        "straight": {
+          "first_event": "BallContact",
+          "first_tick": 164,
+          "settled_tick": 1243,
+          "cue_path_m": 1.4495717
+        },
+        "cut": {
+          "first_event": "BallContact",
+          "first_tick": 167,
+          "settled_tick": 1338,
+          "cue_path_m": 2.3885393
+        },
+        "cushion": {
+          "first_event": "RailContact",
+          "first_tick": 198,
+          "settled_tick": 1806,
+          "cue_path_m": 3.8636699
+        },
+        "jaw": {
+          "first_event": "RailContact",
+          "first_tick": 21,
+          "settled_tick": 1436,
+          "cue_path_m": 2.5220778
+        },
+        "side-pocket": {
+          "first_event": "Pocketed",
+          "first_tick": 137,
+          "settled_tick": 137,
+          "cue_path_m": 0.21951112
+        }
+      },
+      "bank_test": {
+        "0.810": {
+          "cue_path_m": 3.86524,
+          "settled_tick": 1807
+        },
+        "0.790": {
+          "cue_path_m": 3.7838736,
+          "settled_tick": 1764
+        }
+      },
+      "opening_4_5_mps": {
+        "ball_contacts": 33,
+        "settled_tick": 1019
+      },
+      "repeat_4_5_mps": {
+        "ball_contacts": 39,
+        "settled_tick": 1208
+      },
+      "break_4_5_mps": {
+        "ball_contacts": 33,
+        "settled_tick": 1019
+      }
+    },
+    "after": {
+      "five_shots": {
+        "straight": {
+          "first_event": "BallContact",
+          "first_tick": 164,
+          "settled_tick": 1243,
+          "cue_path_m": 1.4495717
+        },
+        "cut": {
+          "first_event": "BallContact",
+          "first_tick": 167,
+          "settled_tick": 1338,
+          "cue_path_m": 2.3885393
+        },
+        "cushion": {
+          "first_event": "RailContact",
+          "first_tick": 198,
+          "settled_tick": 1806,
+          "cue_path_m": 3.8636699
+        },
+        "jaw": {
+          "first_event": "RailContact",
+          "first_tick": 21,
+          "settled_tick": 1436,
+          "cue_path_m": 2.5220778
+        },
+        "side-pocket": {
+          "first_event": "Pocketed",
+          "first_tick": 137,
+          "settled_tick": 137,
+          "cue_path_m": 0.21951112
+        }
+      },
+      "bank_test": {
+        "0.810": {
+          "cue_path_m": 3.86524,
+          "settled_tick": 1807
+        },
+        "0.790": {
+          "cue_path_m": 3.7838736,
+          "settled_tick": 1764
+        }
+      },
+      "opening_4_5_mps": {
+        "ball_contacts": 33,
+        "settled_tick": 1019
+      },
+      "repeat_4_5_mps": {
+        "ball_contacts": 39,
+        "settled_tick": 1208
+      },
+      "break_4_5_mps": {
+        "ball_contacts": 33,
+        "settled_tick": 1019
+      }
+    }
+  },
+  "presentation_controls": {
+    "method": "Two independent single runs, excluded from the medians. Same 16-ball scene as primary runs, swapping the use of PDH and NVML monitoring.",
+    "no-vsync-alone": {
+      "average_fps": 62.937,
+      "samples": 1889,
+      "p50_ms": 15.865,
+      "p95_ms": 19.014,
+      "p99_ms": 20.652
+    },
+    "vsync-telemetry": {
+      "average_fps": 85.028,
+      "samples": 2552,
+      "p50_ms": 11.181,
+      "p95_ms": 14.534,
+      "p99_ms": 15.472,
+      "maximum_sampled_game_mib": 861.7,
+      "maximum_sampled_board_mib": 1820
+    }
+  }
+}

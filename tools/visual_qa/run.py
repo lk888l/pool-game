@@ -7,17 +7,17 @@ Requires Rust, Python 3.10+ and Pillow. Output is saved in target/visual-qa/<lab
 All instrumentation and reference trajectories are installed in an isolated copy.
 """
 import argparse
+import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 
 from PIL import Image
-
 
 ROOT = Path(__file__).resolve().parents[2]
 TEMP = ROOT / "target/visual-qa"
@@ -35,6 +35,8 @@ VIEW_NAMES = (
     "aim", "overview", "pocket", "corner", "side",
     "nap-with", "nap-against", "resin-ball", "resin-cue",
     "snooker", "snooker-detail", "american", "settings", "mouse", "spread", "rack", "rack-detail",
+    "inlay", "lip", "club", "shaft",
+    "ferrule", "reflections",
 )
 WINDOW_SETTINGS = """resolution: bevy::window::WindowResolution::new(1920, 1080).with_scale_factor_override(1.),
                 focused: false,
@@ -76,14 +78,25 @@ def add_review_layouts(assets):
             return f"{match[1]}(x: {-0.35 + 0.31 * (i % 5):.3f}, z: {-0.38 + 0.19 * ((i * 3 + i // 5) % 5):.3f})"
         layout = re.sub(r'(id: "(\d+)", role: Object, position: )\([^)]+\)', scatter, layout)
         (folder / "spread.ron").write_text(layout, encoding="utf-8")
-    names = ["straight", "cut", "cushion", "jaw", "side-pocket", opening, "spread"]
+    (folder / "optics.ron").write_text("""(
+    id: "optics", name: "optics",
+    table: "chinese-nine-foot", cloth: "chinese-cloth",
+    balls: [
+        (id: "cue", role: Cue, position: (x: -0.64, z: 0.0)),
+        (id: "10", role: Object, position: (x: -0.573, z: -0.004)),
+        (id: "3", role: Object, position: (x: -0.605, z: 0.058)),
+        (id: "8", role: Object, position: (x: -0.664, z: 0.075)),
+    ],
+    aim: (x: 1.0, z: 0.0),
+)""", encoding="utf-8")
+    names = ["straight", "cut", "cushion", "jaw", "side-pocket", opening, "spread", "optics"]
     paths = ", ".join(f'"practices/{name}.ron"' for name in names)
     catalog = (assets / "catalog.ron").read_text(encoding="utf-8")
     catalog = re.sub(r"practices:\s*\[[^\]]*\]", f"practices: [{paths}]", catalog)
     (assets / "qa-catalog.ron").write_text(catalog, encoding="utf-8")
 
 
-def prepare(source, work):
+def prepare(source, work, binary="billiards-visual-review", *, vsync=False):
     for name in ("Cargo.toml", "Cargo.lock"):
         shutil.copy2(source / name, work / name)
     shutil.copytree(source / "crates", work / "crates", copy_function=shutil.copy)
@@ -95,12 +108,13 @@ def prepare(source, work):
     )
     entry = entry.replace("window.set_maximized(true);", "window.set_maximized(false);")
     entry = re.sub(r"^[ \t]*present_mode:[^\n]*,\n", "", entry, flags=re.MULTILINE)
-    entry, window_count = re.subn(r"resolution: [^\n]+", WINDOW_SETTINGS, entry, count=1)
+    settings = WINDOW_SETTINGS.replace("AutoNoVsync", "AutoVsync") if vsync else WINDOW_SETTINGS
+    entry, window_count = re.subn(r"resolution: [^\n]+", settings, entry, count=1)
     assert (plugin_count, window_count) == (1, 1), "check the desktop entry point"
     (desktop / "src/review.rs").write_text("mod visual_review;\n" + entry, encoding="utf-8")
     shutil.copy2(Path(__file__).with_name("driver.rs"), desktop / "src/visual_review.rs")
     with (desktop / "Cargo.toml").open("a", encoding="utf-8") as manifest:
-        manifest.write('\n[[bin]]\nname="billiards-visual-review"\npath="src/review.rs"\n')
+        manifest.write(f'\n[[bin]]\nname="{binary}"\npath="src/review.rs"\n')
         # The comparative view and timing passes also build pre-spin versions.
         manifest.write('\n[features]\nreview-spin=[]\n')
         if 'fn adjusting_tip(' in (desktop / "src/controls.rs").read_text(encoding="utf-8"):
@@ -108,10 +122,23 @@ def prepare(source, work):
     add_review_layouts(work / "assets")
 
 
-def export_frames(output, mode):
+def export_frames(output, mode, keep_native=False):
     def open_frame(raw):
         return Image.frombytes("RGBA", SIZE, raw.read_bytes()).convert("RGB")
 
+    if mode == "switch":
+        for i in range(24):
+            raw = output / f"switch-{i:02}.rgba"
+            im = open_frame(raw)
+            # Unobstructed cloth in both views of the free-play opening.
+            r, g, b = im.crop((680, 695, 775, 745)).resize((1, 1)).getpixel((0, 0))
+            if g < 70 or g - max(r, b) < 30:
+                im.save(raw.with_suffix(".png"))
+                raise RuntimeError(f"Missing cloth on camera transition frame {i}: {(r, g, b)}")
+            if keep_native or i in (3, 4, 15, 16):
+                im.save(raw.with_suffix(".png"), compress_level=2)
+            raw.unlink()
+        return
     if mode in CLIPS:
         for take, count, duration in CLIPS[mode]:
             sequence = sorted(output.glob(take + "-*.rgba"))
@@ -123,6 +150,9 @@ def export_frames(output, mode):
                 output / (take + ".webp"), save_all=True, append_images=frames[1:],
                 duration=duration, loop=0, quality=88,
             )
+            if keep_native:
+                for raw in sequence:
+                    open_frame(raw).save(raw.with_suffix(".png"), compress_level=2)
             for raw in sequence:
                 raw.unlink()
         return
@@ -134,7 +164,7 @@ def export_frames(output, mode):
         }[mode]
         for key in names:
             raw = output / (key + ".rgba")
-            open_frame(raw).save(raw.with_suffix(".png"))
+            open_frame(raw).save(raw.with_suffix(".png"), compress_level=2)
             raw.unlink()
         return
     captures = (
@@ -145,7 +175,7 @@ def export_frames(output, mode):
     if mode == "shots":
         assert len(captures) == 18, "five trajectories and the pocket descent must be captured"
     for raw in captures:
-        open_frame(raw).save(raw.with_suffix(".png"))
+        open_frame(raw).save(raw.with_suffix(".png"), compress_level=2)
         raw.unlink()
 
 
@@ -153,29 +183,40 @@ def clear_outputs(output, mode):
     # Retain other passes when e.g. re-measuring only the frame time.
     if mode == "views":
         names = [view + extension for view in VIEW_NAMES for extension in (".rgba", ".png")]
+    elif mode in ("opening", "repeat"):
+        names = []
     elif mode == "bench":
         names = ["perf.json", "frame-ms.csv"]
+    elif mode == "bench16":
+        names = ["perf-16.json", "frame-ms-16.csv"]
     elif mode == "shots":
         names = ["shot-*.rgba", "shot-*.png"]
     elif mode in CLIPS:
-        names = [take + suffix for take, _, _ in CLIPS[mode] for suffix in ("-*.rgba", ".webp")]
+        names = [take + suffix for take, _, _ in CLIPS[mode] for suffix in ("-*.rgba", "-*.png", ".webp")]
     elif mode == "calibrate":
         names = ["bank-*.rgba", "bank-*.png"]
-    elif mode in ("free", "spin"):
+    elif mode in ("free", "spin", "switch"):
         names = [f"{mode}-*.rgba", f"{mode}-*.png"]
     else:
         raise ValueError(mode)
+    if mode in ("opening", "repeat", "break"):
+        names.append(mode + ".bin")
     for pattern in names:
         for path in output.glob(pattern):
             path.unlink()
 
 
-def summarize(output, log):
-    values = sorted(map(float, (output / "frame-ms.csv").read_text().splitlines()))
+def summarize(output, log, full_table, *, vsync=False):
+    suffix = "-16" if full_table else ""
+    values = list(map(float, (output / f"frame-ms{suffix}.csv").read_text().splitlines()))
+    raw = values.copy()
+    values.sort()
     n = len(values)
     adapter = re.search(r'AdapterInfo \{ name: "([^"]+)"', log)
     if not adapter:
         raise RuntimeError("missing adapter in renderer startup log")
+    presentation = "AutoVsync" if vsync else "AutoNoVsync"
+    scenario = "16 balls, four 7.5s periods" if full_table else "pan/stroke/rolling"
     summary = {
         "width": SIZE[0],
         "height": SIZE[1],
@@ -185,22 +226,45 @@ def summarize(output, log):
         "p95_ms": values[math.ceil(.95 * n) - 1],
         "p99_ms": values[math.ceil(.99 * n) - 1],
         "average_fps": 1000 * n / sum(values),
-        "method": "Uncapped update-to-update wall time, 8s warmup plus 30s pan/stroke/rolling. No screenshot readbacks during measurement.",
+        "method": (
+            f"{presentation} hidden window, update-to-update wall time, 8s warmup plus 30s "
+            f"{scenario}. No screenshot readbacks during measurement."
+        ),
     }
-    (output / "perf.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    if full_table:
+        summary["periods"] = {}
+        elapsed = 0.
+        periods = ["break", "spread", "overhead-break", "overhead-spread"]
+        for ms in raw:
+            key = periods[min(3, int(elapsed / 7500))]
+            elapsed += ms
+            summary["periods"].setdefault(key, []).append(ms)
+        for key, series in summary["periods"].items():
+            summary["periods"][key] = {
+                "average_fps": 1000 * len(series) / sum(series),
+                "p95_ms": sorted(series)[math.ceil(.95 * len(series)) - 1],
+            }
+    (output / f"perf{suffix}.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(summary, flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("label", choices=["before", "after", "review", "control", "feel", "free", "spin"])
-    parser.add_argument("--modes", nargs="+", default=MODES, choices=(*MODES, "break", "calibrate", "free", "spin", "spin-demo"))
+    parser.add_argument("label", choices=["before", "after", "review", "control", "feel", "free", "spin", "studio-before", "studio-after", "studio-test"])
+    parser.add_argument(
+        "--modes", nargs="+", default=MODES,
+        choices=(*MODES, "bench16", "break", "opening", "repeat", "calibrate", "free", "spin", "spin-demo", "switch"),
+    )
+    parser.add_argument("--keep-native", action="store_true", help="save unscaled, lossless PNG motion sequences")
+    parser.add_argument("--quick-views", action="store_true", help="shorten pauses between stills during material development")
     parser.add_argument("--reuse-exe", action="store_true", help="rerun a previously prepared copy")
+    parser.add_argument("--vsync", action="store_true", help="test game presentation in a separate <label>-vsync copy")
     parser.add_argument("--adapter", help="require a specific GPU name or substring")
     args = parser.parse_args()
-    work = TEMP / (args.label + "-workspace")
-    output = TEMP / args.label
+    label = args.label + ("-vsync" if args.vsync else "")
+    work = TEMP / (label + "-workspace")
+    output = TEMP / label
     work.mkdir(parents=True, exist_ok=True)
     output.mkdir(parents=True, exist_ok=True)
     suffix = ".exe" if os.name == "nt" else ""
@@ -211,46 +275,69 @@ def main():
         # executable and runtime content in the persistent capture workspace.
         with tempfile.TemporaryDirectory(prefix="billiards-review-") as tmp:
             src = Path(tmp)
-            prepare(args.source.resolve(), src)
+            # Distinct Cargo targets keep one comparison build from reusing
+            # the other executable if both wait on the same target-dir lock.
+            binary = "billiards-visual-review-" + label
+            prepare(args.source.resolve(), src, binary, vsync=args.vsync)
             subprocess.run(
-                ["cargo", "build", "--release", "--locked", "--bin", "billiards-visual-review",
+                ["cargo", "build", "--release", "--locked", "--bin", binary,
                  "--target-dir", str(ROOT / "target")], cwd=src, check=True,
             )
-            shutil.copy2(ROOT / "target/release" / ("billiards-visual-review" + suffix), exe)
+            shutil.copy2(ROOT / "target/release" / (binary + suffix), exe)
             shutil.copytree(src / "assets", work / "assets", dirs_exist_ok=True)
     for mode in args.modes:
-        # C cycles save a profile. An earlier interrupted pass must not change initial settings.
-        for profile in ("catalog.player.ron", "qa-catalog.player.ron"):
-            (work / "assets" / profile).unlink(missing_ok=True)
-        clear_outputs(output, mode)
-        env = dict(
-            os.environ,
-            BILLIARDS_QA_MODE=mode,
-            BILLIARDS_QA_OUT=str(output),
-            BEVY_ASSET_ROOT=str(work),
-            RUST_LOG="warn,bevy_render::renderer=info,billiards_visual_review=info",
-        )
-        if args.adapter:
-            env["WGPU_ADAPTER_NAME"] = args.adapter
-        log_path = output / (mode + ".log")
-        catalog = "catalog.ron" if mode in ("free", "spin", "spin-demo") else "qa-catalog.ron"
-        with log_path.open("w", encoding="utf-8") as log:
-            result = subprocess.run(
-                [str(exe), str(work / "assets" / catalog)], cwd=work,
-                env=env, stdout=log, stderr=log, timeout=200,
-            )
-        text = log_path.read_text(encoding="utf-8", errors="replace")
-        if result.returncode or re.search(r"\bERROR\b", text):
-            raise RuntimeError(text[-4500:])
-        if args.adapter:
-            chosen = re.search(r'AdapterInfo \{ name: "([^"]+)"', text)
-            if not chosen or args.adapter.casefold() not in chosen.group(1).casefold():
-                raise RuntimeError("requested GPU was unavailable, see " + str(log_path))
-        if mode == "bench":
-            summarize(output, text)
-        else:
-            export_frames(output, mode)
-        print(mode, "complete", output, flush=True)
+        run_pass(exe, output, mode, args.adapter, args.keep_native, args.quick_views, vsync=args.vsync)
+
+
+def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=False, monitor=None, *, vsync=False):
+    work = exe.parent
+    output.mkdir(parents=True, exist_ok=True)
+    # C cycles save a profile. An earlier interrupted pass must not change initial settings.
+    for profile in ("catalog.player.ron", "qa-catalog.player.ron"):
+        (work / "assets" / profile).unlink(missing_ok=True)
+    clear_outputs(output, mode)
+    env = dict(
+        os.environ,
+        BILLIARDS_QA_MODE=mode,
+        BILLIARDS_QA_OUT=str(output),
+        BEVY_ASSET_ROOT=str(work),
+        RUST_LOG="warn,bevy_render::renderer=info,billiards_visual_review=info",
+    )
+    if adapter:
+        env["WGPU_ADAPTER_NAME"] = adapter
+    if quick_views and mode == "views":
+        env["BILLIARDS_QA_QUICK"] = "1"
+    log_path = output / (mode + ".log")
+    native_layout = mode in ("free", "spin", "spin-demo", "switch", "opening", "repeat")
+    catalog = "catalog.ron" if native_layout else "qa-catalog.ron"
+    with log_path.open("w", encoding="utf-8") as log, subprocess.Popen(
+        [str(exe), str(work / "assets" / catalog)], cwd=work,
+        env=env, stdout=log, stderr=log,
+    ) as result:
+        try:
+            if monitor:
+                monitor(result)
+            result.wait(timeout=200)
+        except BaseException:
+            result.kill()
+            raise
+    text = log_path.read_text(encoding="utf-8", errors="replace")
+    if result.returncode or re.search(r"\bERROR\b", text):
+        raise RuntimeError(text[-4500:])
+    if adapter:
+        chosen = re.search(r'AdapterInfo \{ name: "([^"]+)"', text)
+        if not chosen or adapter.casefold() not in chosen.group(1).casefold():
+            raise RuntimeError("requested GPU was unavailable, see " + str(log_path))
+    if mode in ("bench", "bench16"):
+        summarize(output, text, mode == "bench16", vsync=vsync)
+    elif mode not in ("opening", "repeat"):
+        export_frames(output, mode, keep_native)
+    if mode in ("break", "opening", "repeat"):
+        data = (output / (mode + ".bin")).read_bytes()
+        if not data or len(data) % (16 * 45):
+            raise RuntimeError(f"Incomplete trajectory for {mode}")
+        print(mode, len(data) // (16 * 45), "steps, SHA-256", hashlib.sha256(data).hexdigest(), flush=True)
+    print(mode, "complete", output, flush=True)
 
 
 if __name__ == "__main__":

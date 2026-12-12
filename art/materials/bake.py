@@ -706,6 +706,38 @@ def balls() -> None:
     bake("ball-orm", orm_map(np.full((h, w), 255.0, dtype=np.float32), ball_rough * 255.0), "ball-orm")
 
 
+def cue() -> None:
+    """Burnished carbon shaft, pressed chalk and longitudinally brushed hardware."""
+    rng = make_rng(3519)
+    shape = (1024, 256)
+    fibres = noise(shape, (24.0, 0.61), rng)
+    lap = noise(shape, (72.0, 6.0), rng)
+    sanded = noise(shape, (0.75, 13.0), rng)
+    finish = noise(shape, (1.2, 1.5), rng)
+    carbon = 2.3 * fibres + 1.8 * lap + 0.85 * sanded + 1.1 * finish
+    tint = np.array([41.0, 45.0, 48.0], dtype=np.float32)
+    bake("graphite-color", tint + carbon[:, :, None], "color")
+    relief = fibres + 0.35 * sanded + 0.25 * finish
+    bake("graphite-normal", normals(relief, 0.026), "normal")
+    bake("graphite-orm", orm_map(252 + fibres, 99 + 7*fibres + 5*lap + 4*sanded), "data")
+
+    # A chalked tip has tiny pits in the leather where powder has worn away.
+    shape = (128, 512)
+    grain = noise(shape, (0.9, 1.0), rng)
+    powder = noise(shape, (3.1, 6.8), rng) + 0.68 * grain
+    worn = np.clip((-powder - 0.9) * 0.55, 0., 1.)
+    dye = np.array([49., 100., 126.]) + grain[:, :, None] * np.array([8., 13., 15.])
+    chalk = dye + (np.array([62., 43., 30.]) - dye) * worn[:, :, None]
+    bake("chalk-color", chalk, "color")
+    bake("chalk-normal", normals(grain - worn, 0.18), "normal")
+
+    turning = noise(shape, (0.65, 18.0), rng)
+    hairline = noise(shape, (1.5, 5.), rng)
+    roughness = 74. + 8. * turning + 3. * hairline
+    bake("satin-orm", orm_map(253 + hairline, roughness, 235.), "data")
+    bake("satin-normal", normals(turning + 0.38 * hairline, 0.019), "normal")
+
+
 def carpet() -> None:
     """1024x1024 medium dove-grey woven commercial loop-pile billiard-gallery carpet tiles + depth."""
     rng = make_rng(6006)
@@ -960,6 +992,7 @@ def main() -> None:
         ("maple", maple),
         ("leather", leather),
         ("balls", balls),
+        ("cue", cue),
         ("carpet", carpet),
         ("plaster", plaster),
         ("oak", oak),

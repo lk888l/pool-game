@@ -7,12 +7,14 @@ use bevy::{
     math::Affine2,
     pbr::ExtendedMaterial,
     prelude::*,
+    render::storage::ShaderBuffer,
 };
 use billiards_domain::{Pocket, Point, RailProfile, TableSpec};
 
 use crate::{
     mesh::SurfaceMesh,
     shaders::{BaizeExtension, BaizeMaterial, ResinBallMaterial, polished_resin},
+    studio::{ROOM_DIFFUSE as BALL_ROOM_DIFFUSE, ROOM_SPECULAR as BALL_ROOM_SPECULAR},
 };
 
 const RAIL_CROWN: f32 = 0.052;
@@ -27,10 +29,19 @@ const SEAM_Y: f32 = RAIL_CROWN - 0.0006;
 const ARC_STEPS: usize = 40;
 const BALL_POLISH_NORMAL: &str = "materials/ball-normal.ktx2";
 const BALL_POLISH_ORM: &str = "materials/ball-orm.ktx2";
-const BALL_ROOM_SPECULAR: &str = "studio/ball-room-specular.ktx2";
-const BALL_ROOM_DIFFUSE: &str = "studio/ball-room-diffuse.ktx2";
 
-pub fn texture(server: &AssetServer, path: &'static str, srgb: bool) -> Handle<Image> {
+fn texture(server: &AssetServer, path: &'static str, srgb: bool) -> Handle<Image> {
+    // Reserve 16x for the grazing view along the bed, shaft and rails. HUD,
+    // reflection cubes, BRDF tables and lightmaps retain linear filtering.
+    tiled_texture(server, path, srgb, 16)
+}
+
+pub fn tiled_texture(
+    server: &AssetServer,
+    path: &'static str,
+    srgb: bool,
+    filter: u16,
+) -> Handle<Image> {
     server
         .load_builder()
         .with_settings(move |s: &mut ImageLoaderSettings| {
@@ -38,7 +49,7 @@ pub fn texture(server: &AssetServer, path: &'static str, srgb: bool) -> Handle<I
             s.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
                 address_mode_u: ImageAddressMode::Repeat,
                 address_mode_v: ImageAddressMode::Repeat,
-                anisotropy_clamp: 8,
+                anisotropy_clamp: filter,
                 ..ImageSamplerDescriptor::linear()
             });
         })
@@ -59,7 +70,6 @@ pub struct Palette {
     pub cloth: Handle<BaizeMaterial>,
     pub cushion: Handle<BaizeMaterial>,
     cushion_ao: Handle<StandardMaterial>,
-    markings: Handle<StandardMaterial>,
     hide: Handle<StandardMaterial>,
     lining: Handle<StandardMaterial>,
     shadow: Handle<StandardMaterial>,
@@ -67,6 +77,7 @@ pub struct Palette {
     cord: Handle<StandardMaterial>,
     pub chalk: Handle<StandardMaterial>,
     pub leather: Handle<StandardMaterial>,
+    pub graphite: Handle<StandardMaterial>,
     pub maple: Handle<StandardMaterial>,
     pub walnut: Handle<StandardMaterial>,
     pub wrap: Handle<StandardMaterial>,
@@ -83,6 +94,7 @@ impl Palette {
         baize_materials: &mut Assets<BaizeMaterial>,
         ball_materials: &mut Assets<ResinBallMaterial>,
         numbers: Handle<Image>,
+        scene: Handle<ShaderBuffer>,
     ) -> Self {
         let baize_orm = texture(server, "materials/baize-orm.ktx2", false);
         // UV distances are metres. The yarn runs along U on both bed and cushion strips.
@@ -105,6 +117,8 @@ impl Palette {
         let hide_orm = texture(server, "materials/pocket-hide-orm.ktx2", false);
         let ball_normal = texture(server, BALL_POLISH_NORMAL, false);
         let ball_orm = texture(server, BALL_POLISH_ORM, false);
+        let satin = texture(server, "materials/satin-orm.ktx2", false);
+        let brushed = texture(server, "materials/satin-normal.ktx2", false);
         let ball_room = server.load(BALL_ROOM_SPECULAR);
         let ball_irradiance = server.load(BALL_ROOM_DIFFUSE);
         let resin = |color, inlay| {
@@ -123,23 +137,15 @@ impl Palette {
                     base_color: Color::srgb(0.98, 1.0, 0.97),
                     ..cloth_base.clone()
                 },
-                extension: BaizeExtension::cushion(),
+                extension: BaizeExtension::cushion(scene.clone(), ball_irradiance.clone()),
             }),
             cloth: baize_materials.add(ExtendedMaterial {
                 base: cloth_base,
-                extension: BaizeExtension::bed(),
+                extension: BaizeExtension::bed(scene.clone(), ball_irradiance.clone()),
             }),
             cushion_ao: materials.add(StandardMaterial {
                 base_color: Color::WHITE,
                 unlit: true,
-                alpha_mode: AlphaMode::Blend,
-                ..default()
-            }),
-            markings: materials.add(StandardMaterial {
-                base_color: Color::srgba(0.94, 0.96, 0.91, 0.22),
-                perceptual_roughness: 0.95,
-                metallic: 0.0,
-                reflectance: 0.14,
                 alpha_mode: AlphaMode::Blend,
                 ..default()
             }),
@@ -153,8 +159,8 @@ impl Palette {
                 perceptual_roughness: 1.0,
                 metallic: 0.0,
                 reflectance: 0.42,
-                clearcoat: 0.52,
-                clearcoat_perceptual_roughness: 0.085,
+                clearcoat: 0.44,
+                clearcoat_perceptual_roughness: 0.19,
                 uv_transform: Affine2::from_scale(Vec2::new(1.0 / 0.78, 1.0 / 0.18)),
                 ..default()
             }),
@@ -192,22 +198,31 @@ impl Palette {
                 uv_transform: Affine2::from_scale(Vec2::splat(1.0 / 0.078)),
                 ..default()
             }),
-            // Inner pocket cheek lining matching hide seamlessly at the upper rim,
-            // smoothly shaded downward into the well by shade_well().
+            // Use the same finish up to the turned lip. The occlusion gradient
+            // is baked into vertices only inside the well.
             lining: materials.add(StandardMaterial {
-                base_color: Color::srgb(0.98, 0.97, 0.95),
+                base_color: Color::WHITE,
                 base_color_texture: Some(hide_color),
                 normal_map_texture: Some(hide_normal),
                 metallic_roughness_texture: Some(hide_orm.clone()),
                 occlusion_texture: Some(hide_orm),
                 perceptual_roughness: 1.0,
                 metallic: 0.0,
-                reflectance: 0.16,
+                reflectance: 0.32,
+                clearcoat: 0.08,
+                clearcoat_perceptual_roughness: 0.36,
                 uv_transform: Affine2::from_scale(Vec2::splat(1.0 / 0.078)),
                 ..default()
             }),
-            shadow: materials.add(finish([10, 9, 8], 0.96, 0.0)),
-            thread: materials.add(finish([226, 212, 186], 0.80, 0.0)),
+            // Below the shelf the cloth-lined well receives only the baked
+            // falloff. A clear line to a RectLight here would light the
+            // bottom cap like a little mirror in the orthographic view.
+            shadow: materials.add(StandardMaterial {
+                base_color: Color::srgb_u8(50, 42, 34),
+                unlit: true,
+                ..default()
+            }),
+            thread: materials.add(finish([127, 91, 56], 0.83, 0.0)),
             // JOY Q8 crisp white braided cotton drop pocket net (白色棉线网兜).
             cord: materials.add(StandardMaterial {
                 base_color: Color::srgb_u8(242, 238, 230),
@@ -219,15 +234,19 @@ impl Palette {
             // Warm rose-champagne gold matching the JOY Q8 legs & upper trim band.
             brass: materials.add(StandardMaterial {
                 base_color: Color::srgb_u8(232, 186, 126),
-                perceptual_roughness: 0.22,
-                metallic: 0.90,
-                anisotropy_strength: 0.30,
+                metallic_roughness_texture: Some(satin.clone()),
+                normal_map_texture: Some(brushed.clone()),
+                perceptual_roughness: 1.0,
+                metallic: 1.0,
+                anisotropy_strength: 0.38,
                 ..default()
             }),
             chrome: materials.add(StandardMaterial {
                 base_color: Color::srgb_u8(214, 218, 224),
-                perceptual_roughness: 0.14,
-                metallic: 0.96,
+                metallic_roughness_texture: Some(satin),
+                normal_map_texture: Some(brushed),
+                perceptual_roughness: 0.63,
+                metallic: 1.0,
                 anisotropy_strength: 0.38,
                 ..default()
             }),
@@ -240,13 +259,41 @@ impl Palette {
                 clearcoat_perceptual_roughness: 0.10,
                 ..default()
             }),
-            chalk: materials.add(finish([38, 94, 128], 0.96, 0.0)),
-            leather: materials.add(finish([56, 34, 22], 0.62, 0.0)),
+            graphite: materials.add(StandardMaterial {
+                base_color_texture: Some(texture(server, "materials/graphite-color.ktx2", true)),
+                normal_map_texture: Some(texture(server, "materials/graphite-normal.ktx2", false)),
+                metallic_roughness_texture: Some(texture(
+                    server,
+                    "materials/graphite-orm.ktx2",
+                    false,
+                )),
+                perceptual_roughness: 1.,
+                reflectance: 0.39,
+                anisotropy_strength: 0.45,
+                ..default()
+            }),
+            chalk: materials.add(StandardMaterial {
+                base_color_texture: Some(texture(server, "materials/chalk-color.ktx2", true)),
+                normal_map_texture: Some(texture(server, "materials/chalk-normal.ktx2", false)),
+                perceptual_roughness: 0.95,
+                reflectance: 0.22,
+                ..default()
+            }),
+            leather: materials.add(StandardMaterial {
+                normal_map_texture: Some(texture(
+                    server,
+                    "materials/pocket-hide-normal.ktx2",
+                    false,
+                )),
+                uv_transform: Affine2::from_scale(Vec2::new(0.42, 0.04)),
+                ..finish([67, 39, 25], 0.62, 0.0)
+            }),
             balls: std::array::from_fn(|n| {
                 let cue = (n == 0).then(|| texture(server, "materials/cue-ball.ktx2", true));
                 let mut ball = resin(crate::ball_set::color(n), cue);
                 ball.extension.params.markings.x = n as f32;
                 ball.extension.numbers = numbers.clone();
+                ball.extension.scene = scene.clone();
                 ball_materials.add(ball)
             }),
         }
@@ -376,7 +423,6 @@ struct Surface {
     cloth: SurfaceMesh,
     cushion: SurfaceMesh,
     cushion_ao: SurfaceMesh,
-    markings: SurfaceMesh,
     wood: SurfaceMesh,
     hide: SurfaceMesh,
     lining: SurfaceMesh,
@@ -608,39 +654,6 @@ impl Surface {
         }
     }
 
-    /// Authentic Chinese 8-ball chalk markings: crisp unbroken baulk line and
-    /// head, center, and foot spots sitting cleanly on the cloth without overlap.
-    fn markings(&mut self, table: &TableSpec) {
-        let y = table.height_m + 0.00012;
-        let baulk_x = -table.length_m * 0.25;
-        let half_w = 0.00125;
-        let half_z = table.width_m * 0.5 - 0.004;
-        let head_r = 0.0046;
-        for (z0, z1) in [(-half_z, -head_r), (head_r, half_z)] {
-            let seg = [
-                Vec3::new(baulk_x - half_w, y, z0),
-                Vec3::new(baulk_x + half_w, y, z0),
-                Vec3::new(baulk_x + half_w, y, z1),
-                Vec3::new(baulk_x - half_w, y, z1),
-            ];
-            self.markings.quad(seg, seg.map(|p| p.xz()), Vec3::Y);
-        }
-        const SPOT_STEPS: usize = 24;
-        for (x, radius) in [
-            (baulk_x, head_r),
-            (0.0, 0.0046),
-            (table.length_m * 0.25, 0.0056),
-        ] {
-            let ring: Vec<Vec3> = (0..SPOT_STEPS)
-                .map(|i| {
-                    let angle = std::f32::consts::TAU * i as f32 / SPOT_STEPS as f32;
-                    Vec3::new(x + radius * angle.cos(), y, radius * angle.sin())
-                })
-                .collect();
-            self.markings.cap(&ring, |p| p.xz());
-        }
-    }
-
     fn pocket(
         &mut self,
         pocket: &Pocket,
@@ -689,21 +702,16 @@ impl Surface {
                     .collect::<Vec<Vec3>>()
             };
         let toward_well = |a: Vec3, b: Vec3| (center - (a + b) * 0.5).with_y(0.);
+        let back = arc(0., -0.008);
         let inner = rolled_arc(0., 0.016, jaw_inner);
         let lower = rolled_arc(0., 0.034, jaw_nose);
-        self.hide.band(&inner, &lower, toward_well);
         let shoulder = rolled_arc(0.0014, 0.0425, jaw_shoulder);
-        self.hide.band(&lower, &shoulder, |a, b| {
-            toward_well(a, b) + Vec3::Y * radius * 0.4
-        });
         let roll = rolled_arc(0.0045, 0.0482, jaw_roll);
-        self.hide.band(&shoulder, &roll, |a, b| {
-            toward_well(a, b) + Vec3::Y * radius * 0.8
-        });
         let top = rolled_arc(0.010, HIDE_CROWN, jaw_top);
-        self.hide.band(&roll, &top, |a, b| {
-            toward_well(a, b) + Vec3::Y * radius * 1.4
-        });
+        self.lining
+            .wrap(&[&back, &inner, &lower, &shoulder, &roll, &top], |a, b| {
+                toward_well(a, b) + Vec3::Y * radius * 0.48
+            });
         let rail_edge = |rail: &RailTop, i: usize| {
             rail.seam[i] + rail.outward * rail.wood_run + Vec3::Y * HIDE_CROWN
         };
@@ -775,15 +783,10 @@ impl Surface {
         let bead = flap(0.0016, -0.036);
         let turn = flap(-0.001, -0.039);
         let bottom = flap(-0.006, -0.0405);
-        for (a, b) in [
-            (&shoulder, &full),
-            (&full, &hem),
-            (&hem, &bead),
-            (&bead, &turn),
-            (&turn, &bottom),
-        ] {
-            self.hide.band(a, b, side_normal);
-        }
+        self.hide.wrap(
+            &[&shoulder, &full, &hem, &bead, &turn, &bottom],
+            side_normal,
+        );
         for (join, facing) in [
             ([top[0], previous_seat, prev_return, end], -prev_axis),
             ([top[ARC_STEPS], next_seat, next_return, start], next_axis),
@@ -801,30 +804,29 @@ impl Surface {
             }
             let normal = tangent * angle.cos() + outward * angle.sin();
             let along = -tangent * angle.sin() + outward * angle.cos();
-            let p = center + normal * (radius + 0.014) + Vec3::Y * (HIDE_CROWN + 0.0008);
-            let points = [
-                p - along * 0.0018 - normal * 0.00045,
-                p + along * 0.0018 - normal * 0.00045,
-                p + along * 0.0018 + normal * 0.00045,
-                p - along * 0.0018 + normal * 0.00045,
-            ];
-            self.thread.quad(points, points.map(|p| p.xz()), Vec3::Y);
+            let p = center + normal * (radius + 0.014) + Vec3::Y * (HIDE_CROWN + 0.00054);
+            let stitch = along * 0.00197 + normal * 0.00026;
+            let lip = p - Vec3::Y * 0.00052;
+            self.thread.cord(lip - stitch, p, 0.00035);
+            self.thread.cord(p, lip + stitch, 0.00035);
         }
 
         // Join the back semicircle to the actual cloth cutout. The loop is open
         // from the playing surface down to the recessed bowl, including its shelf.
-        let back = arc(0., -0.008);
-        self.lining.band(&inner, &back, toward_well);
         // The jaw rolls back above and below its contact nose. Cover its
         // underside cleanly inside the throat so no gap or cheek pokes out.
-        for (mouth, throat, side) in [
-            (pocket.mouth[0], a, tangent),
-            (pocket.mouth[1], b, -tangent),
+        for (mouth, endpoint, side) in [
+            (pocket.mouth[0], 0, tangent),
+            (pocket.mouth[1], ARC_STEPS, -tangent),
         ] {
             let m = point(mouth, bed - 0.008);
-            let t = throat.with_y(bed - 0.008);
-            let lip = [m.lerp(t, 0.14), t];
-            let folded = lip.map(|p| p.with_y(bed + 0.021) + side * 0.0012);
+            // Share both vertices at the open ends of the pressed roll.
+            // Even a millimetre-wide offset here exposes the black flange.
+            let lip = [m, back[endpoint]];
+            let folded = [
+                m.with_y(bed + jaw_inner.1) + side * jaw_inner.0,
+                inner[endpoint],
+            ];
             self.lining.band(&lip, &folded, |_, _| -side);
         }
         let [left, right] = pocket.mouth;
@@ -950,7 +952,6 @@ pub fn build_surface(
         s.rail(rail, table.height_m, table.ball_radius_m);
         s.cushion_ao(rail, &geo.bed_outline, table.height_m);
     }
-    s.markings(table);
     for (i, pocket) in geo.pockets.iter().enumerate() {
         let prev = (i + geo.rails.len() - 1) % geo.rails.len();
         s.pocket(
@@ -962,9 +963,12 @@ pub fn build_surface(
             table.ball_radius_m,
         );
     }
-    s.lining.shade_well(table.height_m);
-    s.shadow.shade_well(table.height_m);
-    // Playing cloth receives shadows; cushion noses cast crisp shadows onto the cloth.
+    // The rolled leather and the deeper, matte bowl have different albedos.
+    s.lining
+        .shade_well(table.height_m + 0.048, table.height_m - 0.070);
+    s.shadow
+        .shade_well(table.height_m - 0.009, table.height_m - 0.162);
+    // The forward shader evaluates chalk, contact and direct shadows together.
     commands.spawn((
         Name::new("Playing cloth"),
         ChildOf(parent),
@@ -978,8 +982,6 @@ pub fn build_surface(
         Mesh3d(meshes.add(s.cushion.finish())),
         MeshMaterial3d(palette.cushion.clone()),
     ));
-    // Cushion noses, balls, and cue cast all shadows onto the playing cloth;
-    // outer rails, pocket hides, and cabinet sit outside the bed over baked floor AO.
     for (geometry, material, name) in [
         (s.wood, &palette.walnut, "Milled timber rails"),
         (s.hide, &palette.hide, "Turned pocket hides"),
@@ -989,7 +991,6 @@ pub fn build_surface(
         (s.thread, &palette.thread, "Saddle stitching"),
         (s.basket, &palette.cord, "Laced drop pockets"),
         (s.brass, &palette.brass, "Rail pinstripe"),
-        (s.markings, &palette.markings, "Cloth markings"),
         (
             s.cushion_ao,
             &palette.cushion_ao,
@@ -1205,7 +1206,7 @@ mod tests {
     }
 
     #[test]
-    fn cushion_ao_and_markings_build_cleanly_inside_bed() {
+    fn cushion_occlusion_stays_inside_the_bed() {
         let table: TableSpec =
             ron::from_str(include_str!("../../../assets/tables/chinese-nine-foot.ron")).unwrap();
         let g = table.geometry();
@@ -1213,7 +1214,6 @@ mod tests {
         for rail in &g.rails {
             s.cushion_ao(rail, &g.bed_outline, table.height_m);
         }
-        s.markings(&table);
         let ao = s.cushion_ao.finish();
         let Some(VertexAttributeValues::Float32x3(ao_pos)) = ao.attribute(Mesh::ATTRIBUTE_POSITION)
         else {
@@ -1231,19 +1231,6 @@ mod tests {
                     "visible AO vertex outside bed: {p:?}"
                 );
             }
-        }
-        let markings = s.markings.finish();
-        let Some(VertexAttributeValues::Float32x3(m_pos)) =
-            markings.attribute(Mesh::ATTRIBUTE_POSITION)
-        else {
-            panic!("markings missing positions");
-        };
-        assert!(!m_pos.is_empty());
-        for &p in m_pos {
-            assert!(
-                inside_bed(Vec3::from(p), &g.bed_outline),
-                "marking vertex outside bed: {p:?}"
-            );
         }
     }
 }

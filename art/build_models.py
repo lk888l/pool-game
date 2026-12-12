@@ -10,6 +10,7 @@ Blender +Z is up. glTF conversion maps up to Bevy +Y. The cabinet GLB is authore
 
 import math
 import struct
+import sys
 import zlib
 from pathlib import Path
 
@@ -424,7 +425,10 @@ def save_cabinet():
                               merge_vertices=True, import_pack_images=True)
     bpy.context.preferences.filepaths.save_version = 0
     bpy.ops.wm.save_as_mainfile(filepath=str(ART / "q8-cabinet.blend"), compress=True)
-    bake_floor_visibility(scene)
+    # The gallery lightmap includes the real cabinet. This separate visibility
+    # texture belongs to the legacy two-strip training room only.
+    if "--legacy-floor" in sys.argv:
+        bake_floor_visibility(scene)
 
 
 def luminaire():
@@ -531,5 +535,6 @@ def save(name, builder):
 
 if __name__ == "__main__":
     save_cabinet()
-    generate_luminaire_textures(TEXTURES)
-    save("training-luminaire", luminaire)
+    if "--cabinet-only" not in sys.argv:
+        generate_luminaire_textures(TEXTURES)
+        save("training-luminaire", luminaire)

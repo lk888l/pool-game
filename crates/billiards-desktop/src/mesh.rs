@@ -16,13 +16,13 @@ pub struct SurfaceMesh {
 
 impl SurfaceMesh {
     /// Bake the drop-off in light from the mouth down into a stationary cavity.
-    pub fn shade_well(&mut self, bed: f32) {
+    pub fn shade_well(&mut self, top: f32, bottom: f32) {
         self.colors = Some(
             self.positions
                 .iter()
                 .map(|p| {
-                    let depth = ((bed + 0.018 - p[1]) / 0.12).clamp(0.0, 1.0);
-                    let light = (1.0 - depth * 0.7).powi(2);
+                    let depth = ((top - p[1]) / (top - bottom)).clamp(0.0, 1.0);
+                    let light = (1.0 - depth * depth * (3.0 - 2.0 * depth)).max(0.028);
                     [light, light, light, 1.0]
                 })
                 .collect(),
@@ -129,6 +129,32 @@ impl SurfaceMesh {
             ];
             self.quad([a[0], a[1], b[1], b[0]], uv, facing(a[0], a[1]));
             u += length;
+        }
+    }
+
+    /// Unroll a bent strip in metres. A shared U runs along the centre row.
+    /// Each column advances by its own arc length around the roll, so there
+    /// is just one UV at a joint even when the leather stretches at the jaws.
+    pub fn wrap(&mut self, rows: &[&[Vec3]], facing: impl Fn(Vec3, Vec3) -> Vec3) {
+        let centre = rows[rows.len() / 2];
+        let mut uv = vec![Vec2::ZERO; centre.len()];
+        for i in 1..uv.len() {
+            uv[i].x = uv[i - 1].x + centre[i].distance(centre[i - 1]);
+        }
+        for &[a, b] in rows.array_windows() {
+            assert_eq!(a.len(), b.len());
+            let mut next = uv.clone();
+            for i in 0..a.len() {
+                next[i].y += b[i].distance(a[i]);
+            }
+            for i in 1..a.len() {
+                self.quad(
+                    [a[i - 1], a[i], b[i], b[i - 1]],
+                    [uv[i - 1], uv[i], next[i], next[i - 1]],
+                    facing(a[i - 1], a[i]),
+                );
+            }
+            uv = next;
         }
     }
 
@@ -263,6 +289,26 @@ impl SurfaceMesh {
 mod tests {
     use super::*;
     use bevy::mesh::VertexAttributeValues;
+
+    #[test]
+    fn leather_roll_has_one_uv_per_join_even_with_different_column_lengths() {
+        let bottom = [Vec3::ZERO, Vec3::X];
+        let bend = [Vec3::Y, Vec3::new(1.1, 0.8, 0.)];
+        let top = [Vec3::Y + Vec3::Z, Vec3::new(1.2, 1.0, 0.9)];
+        let mut surface = SurfaceMesh::default();
+        surface.wrap(&[&bottom, &bend, &top], |_, _| Vec3::Z - Vec3::Y);
+        for (a, b) in bottom.into_iter().zip(bend) {
+            let joint: Vec<_> = surface
+                .positions
+                .iter()
+                .zip(&surface.uvs)
+                .filter_map(|(p, uv)| (*p == b.to_array()).then_some(uv))
+                .collect();
+            assert!(joint.len() >= 2);
+            assert!(joint.iter().all(|uv| *uv == joint[0]));
+            assert!((joint[0][1] - a.distance(b)).abs() < 1e-6);
+        }
+    }
 
     #[test]
     fn the_cloth_top_preserves_a_concave_cutout_and_faces_up() {
