@@ -74,15 +74,68 @@ pub struct TableSpec {
     pub side_mouth_m: f32,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub enum BallFriction {
+    #[default]
+    Frictionless,
+    /// Alciatore's TP A-14 fit to the relative tangential surface speed.
+    Alciatore,
+}
+
+fn unit_scale() -> f32 {
+    1.0
+}
+
+fn spin_deceleration() -> f32 {
+    10.9
+}
+
+fn impact_range() -> [f32; 2] {
+    [2.0, 5.0]
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ClothSpec {
     pub id: String,
     pub slide_friction: f32,
     pub roll_friction: f32,
+    #[serde(default = "spin_deceleration")]
+    pub spin_decel_rad_s2: f32,
     pub ball_restitution: f32,
+    #[serde(default)]
+    pub ball_restitution_drop: f32,
+    #[serde(default)]
+    pub ball_friction: BallFriction,
+    /// Multiplier on the speed-dependent sliding coefficient, before the grip limit.
+    #[serde(default = "unit_scale")]
+    pub ball_friction_scale: f32,
+    /// Normal speed ratio for light and medium cushion impacts.
     pub rail_restitution: f32,
+    /// Absolute reduction in that ratio at high normal impact speeds.
+    #[serde(default)]
+    pub rail_restitution_drop: f32,
+    /// Coulomb friction between the ball and the cloth covering the cushion.
+    #[serde(default)]
+    pub rail_friction: f32,
+    /// Multiplier for topspin and backspin loss at a cushion and during the
+    /// subsequent slide. A value of 1.0 preserves the original response.
+    #[serde(default = "unit_scale")]
+    pub rail_roll_loss_scale: f32,
+    /// Relative normal speeds at which the two restitution drops start and finish.
+    #[serde(default = "impact_range")]
+    pub impact_range_mps: [f32; 2],
     pub max_speed_mps: f32,
+}
+
+impl ClothSpec {
+    /// Smooth transitions keep a small change in stroke speed from producing a
+    /// kink in the rebound. Grazing shots use only the normal closing speed.
+    pub fn impact_loss_fraction(&self, normal_mps: f32) -> f32 {
+        let [start, full] = self.impact_range_mps;
+        let t = ((normal_mps - start) / (full - start)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]

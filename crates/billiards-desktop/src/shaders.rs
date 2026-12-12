@@ -6,7 +6,7 @@ use bevy::{
     shader::ShaderRef,
 };
 
-pub const FIXTURE_HEIGHT_M: f32 = 2.38;
+pub const FIXTURE_HEIGHT_M: f32 = 2.22;
 
 pub type BaizeMaterial = ExtendedMaterial<StandardMaterial, BaizeExtension>;
 pub type ResinBallMaterial = ExtendedMaterial<StandardMaterial, ResinBallExtension>;
@@ -93,6 +93,11 @@ pub struct ResinBallParams {
     pub ball_metrics: Vec2,
     /// Half the playing length and width (world XZ), not the cabinet footprint.
     pub bed_half_extents: Vec2,
+    /// Number (0 = cue), then padding to the next uniform array.
+    pub markings: Vec4,
+    /// Nearest visible balls. The W component is zero for unused slots.
+    pub nearby: [Vec4; 4],
+    pub pigments: [Vec4; 4],
 }
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
@@ -104,6 +109,9 @@ pub struct ResinBallExtension {
     pub room_specular: Handle<Image>,
     #[texture(103, dimension = "cube")]
     pub room_diffuse: Handle<Image>,
+    #[texture(104)]
+    #[sampler(105)]
+    pub numbers: Handle<Image>,
 }
 
 impl ResinBallExtension {
@@ -112,9 +120,13 @@ impl ResinBallExtension {
             params: ResinBallParams {
                 ball_metrics: Vec2::new(0.798, 0.028575),
                 bed_half_extents: Vec2::ZERO,
+                markings: Vec4::ZERO,
+                nearby: [Vec4::ZERO; 4],
+                pigments: [Vec4::ZERO; 4],
             },
             room_specular,
             room_diffuse,
+            numbers: default(),
         }
     }
 }

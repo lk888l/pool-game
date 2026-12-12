@@ -139,7 +139,7 @@ impl TableSpec {
 }
 
 impl ClothSpec {
-    fn validate(&self) -> Result<(), &'static str> {
+    pub fn validate(&self) -> Result<(), &'static str> {
         if self.id.trim().is_empty() {
             return Err("empty cloth ID");
         }
@@ -154,6 +154,28 @@ impl ClothSpec {
             .all(|v| (0.0..=1.0).contains(&v))
         {
             return Err("restitution coefficients must lie between zero and one");
+        }
+        if !(0.0..=self.rail_restitution).contains(&self.rail_restitution_drop) {
+            return Err("rail restitution drop must lie between zero and rail restitution");
+        }
+        if !(0.0..=self.ball_restitution).contains(&self.ball_restitution_drop) {
+            return Err("ball restitution drop must lie between zero and ball restitution");
+        }
+        if !self.ball_friction_scale.is_finite() || self.ball_friction_scale < 0.0 {
+            return Err("ball friction scale must be finite and nonnegative");
+        }
+        if !positive(self.spin_decel_rad_s2) {
+            return Err("spin deceleration must be finite and positive");
+        }
+        let [start, full] = self.impact_range_mps;
+        if !(0.0..full).contains(&start) || !full.is_finite() {
+            return Err("impact speed range must be finite, nonnegative and increasing");
+        }
+        if !self.rail_friction.is_finite() || self.rail_friction < 0.0 {
+            return Err("rail friction must be finite and nonnegative");
+        }
+        if !(0.1..=2.0).contains(&self.rail_roll_loss_scale) {
+            return Err("rail roll loss scale must be in the range 0.1 to 2.0");
         }
         Ok(())
     }

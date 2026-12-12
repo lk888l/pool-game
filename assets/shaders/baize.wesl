@@ -69,7 +69,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let lay = baize.pile.x + brush * 0.065;
     let fibre_normal = normalize(pbr.N + t * lay);
     let along = dot(pbr.V, t);
-    let dye = pbr.material.base_color.rgb;
+    let dye = pbr.material.base_color.rgb * vec3<f32>(0.62, 1.10, 0.53);
     let sheen_tint = mix(dye, sqrt(dye), 0.22) * baize.pile.z;
     let diffuse = dye * (1.0 + baize.pile.y * along + brush * 0.030);
     pbr.material.base_color = vec4<f32>(diffuse * (1.0 - max(sheen_tint.g, sheen_tint.r)), 1.0);

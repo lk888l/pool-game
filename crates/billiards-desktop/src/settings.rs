@@ -1,0 +1,245 @@
+//! Per-catalog player preferences. Bundled defaults are never rewritten.
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use bevy::prelude::*;
+use billiards_domain::ClothSpec;
+use billiards_game::Session;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Component)]
+pub enum CueKind {
+    #[default]
+    Chinese,
+    Snooker,
+    American,
+}
+
+impl CueKind {
+    pub const ALL: [Self; 3] = [Self::Chinese, Self::Snooker, Self::American];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Chinese => Self::Snooker,
+            Self::Snooker => Self::American,
+            Self::American => Self::Chinese,
+        }
+    }
+
+    pub fn name(self, chinese: bool) -> &'static str {
+        match (self, chinese) {
+            (Self::Chinese, true) => "中式小头",
+            (Self::Snooker, true) => "斯诺克小头",
+            (Self::American, true) => "美式大头",
+            (Self::Chinese, false) => "Chinese",
+            (Self::Snooker, false) => "Snooker",
+            (Self::American, false) => "American",
+        }
+    }
+
+    pub fn tip_mm(self) -> f32 {
+        match self {
+            Self::Chinese => 10.5,
+            Self::Snooker => 9.5,
+            Self::American => 12.5,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Aim {
+    pub yaw_mrad: f32,
+    pub pitch_mrad: f32,
+    pub fine_scale: f32,
+    pub smoothing_ms: f32,
+    pub stroke_scale: f32,
+}
+
+impl Default for Aim {
+    fn default() -> Self {
+        Self {
+            yaw_mrad: 0.85,
+            pitch_mrad: 0.70,
+            fine_scale: 0.16,
+            smoothing_ms: 12.0,
+            stroke_scale: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Preferences {
+    cue: CueKind,
+    aim: Aim,
+    cloths: BTreeMap<String, ClothSpec>,
+}
+
+impl Preferences {
+    fn valid(&self) -> bool {
+        let a = self.aim;
+        (0.1..=3.0).contains(&a.yaw_mrad)
+            && (0.1..=3.0).contains(&a.pitch_mrad)
+            && (0.02..=1.0).contains(&a.fine_scale)
+            && (0.0..=60.0).contains(&a.smoothing_ms)
+            && (0.25..=2.0).contains(&a.stroke_scale)
+            && self
+                .cloths
+                .iter()
+                .all(|(id, c)| *id == c.id && c.validate().is_ok())
+    }
+
+    fn read(path: &Path) -> io::Result<Self> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        };
+        let prefs: Self = ron::de::from_bytes(&bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if !prefs.valid() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid calibration",
+            ));
+        }
+        Ok(prefs)
+    }
+
+    fn write(&self, path: &Path) -> io::Result<()> {
+        let text = ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default())
+            .map_err(io::Error::other)?;
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        fs::write(&tmp, text)?;
+        fs::rename(tmp, path)
+    }
+}
+
+pub struct Draft {
+    pub cue: CueKind,
+    pub aim: Aim,
+    pub cloth: ClothSpec,
+    pub page: usize,
+    pub row: usize,
+    pub dragging: Option<usize>,
+}
+
+#[derive(Resource)]
+pub struct Settings {
+    path: PathBuf,
+    saved: Preferences,
+    pub draft: Option<Draft>,
+    pub consumed: bool,
+    pub save_failed: bool,
+    invalid_file: bool,
+}
+
+impl Settings {
+    pub fn load(catalog: &Path) -> Self {
+        let path = catalog.with_extension("player.ron");
+        let result = Preferences::read(&path);
+        let invalid_file = result.is_err();
+        if let Err(e) = &result {
+            eprintln!(
+                "{}: {e}. Using defaults and preserving this file.",
+                path.display()
+            );
+        }
+        Self {
+            path,
+            saved: result.unwrap_or_default(),
+            draft: None,
+            consumed: false,
+            save_failed: invalid_file,
+            invalid_file,
+        }
+    }
+
+    pub fn cue(&self) -> CueKind {
+        self.draft.as_ref().map_or(self.saved.cue, |d| d.cue)
+    }
+
+    pub fn aim(&self) -> Aim {
+        self.saved.aim
+    }
+
+    pub fn cycle_cue(&mut self) {
+        self.saved.cue = self.saved.cue.next();
+        self.save();
+    }
+
+    pub fn apply_to(&self, session: &mut Session) {
+        if let Some(cloth) = self.saved.cloths.get(&session.setup().cloth.id) {
+            session.set_cloth(cloth.clone());
+        }
+    }
+
+    pub fn open(&mut self, session: &Session) {
+        self.draft = Some(Draft {
+            cue: self.saved.cue,
+            aim: self.saved.aim,
+            cloth: session.setup().cloth.clone(),
+            page: 0,
+            row: 0,
+            dragging: None,
+        });
+    }
+
+    pub fn accept(&mut self, session: &mut Session) {
+        let Some(draft) = self.draft.take() else {
+            return;
+        };
+        if !session.set_cloth(draft.cloth.clone()) {
+            self.draft = Some(draft);
+            return;
+        }
+        self.saved.cue = draft.cue;
+        self.saved.aim = draft.aim;
+        if draft.cloth == session.original_cloth() {
+            self.saved.cloths.remove(&draft.cloth.id);
+        } else {
+            self.saved
+                .cloths
+                .insert(draft.cloth.id.clone(), draft.cloth);
+        }
+        self.save();
+    }
+
+    fn save(&mut self) {
+        if self.invalid_file {
+            return;
+        }
+        self.save_failed = match self.saved.write(&self.path) {
+            Ok(()) => false,
+            Err(e) => {
+                warn!("Cannot write {}: {e}", self.path.display());
+                true
+            }
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn player_file_round_trips_and_rejects_invalid_controls() {
+        let path = std::env::temp_dir().join(format!("billiards-{}-prefs.ron", std::process::id()));
+        let mut prefs = Preferences::default();
+        let cloth: ClothSpec =
+            ron::from_str(include_str!("../../../assets/cloths/chinese-cloth.ron")).unwrap();
+        prefs.cloths.insert(cloth.id.clone(), cloth);
+        prefs.write(&path).unwrap();
+        prefs.cue = CueKind::Snooker;
+        prefs.write(&path).unwrap();
+        assert_eq!(Preferences::read(&path).unwrap(), prefs);
+        fs::write(&path, "(aim: (yaw_mrad: NaN))").unwrap();
+        assert!(Preferences::read(&path).is_err());
+        fs::remove_file(&path).unwrap();
+    }
+}

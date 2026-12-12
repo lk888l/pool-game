@@ -1,0 +1,729 @@
+//! Mouse and keyboard editor for the active training table.
+use bevy::{prelude::*, text::FontWeight, ui::RelativeCursorPosition, window::PrimaryWindow};
+use billiards_domain::BallFriction;
+use billiards_game::{Session, SessionPhase};
+
+use crate::{
+    hud::Language,
+    settings::{CueKind, Draft, Settings},
+};
+
+enum Field {
+    Scalar(fn(&mut Draft) -> &mut f32),
+    BallGrip,
+}
+
+struct Slider {
+    label: [&'static str; 2],
+    min: f32,
+    max: f32,
+    step: f32,
+    field: Field,
+}
+
+impl Slider {
+    fn value(&self, d: &mut Draft) -> f32 {
+        match self.field {
+            Field::Scalar(field) => *field(d),
+            Field::BallGrip if d.cloth.ball_friction == BallFriction::Frictionless => 0.0,
+            Field::BallGrip => d.cloth.ball_friction_scale,
+        }
+    }
+
+    fn change(&self, d: &mut Draft, value: f32) {
+        let rounded = ((value / self.step).round() * self.step).clamp(self.min, self.max);
+        match self.field {
+            Field::Scalar(field) => *field(d) = rounded,
+            Field::BallGrip => {
+                d.cloth.ball_friction = BallFriction::Alciatore;
+                d.cloth.ball_friction_scale = rounded;
+            }
+        }
+        // Preserve valid ordering even for custom catalogs with wider bounds.
+        let c = &mut d.cloth;
+        c.rail_restitution_drop = c.rail_restitution_drop.min(c.rail_restitution);
+        c.ball_restitution_drop = c.ball_restitution_drop.min(c.ball_restitution);
+        if c.impact_range_mps[1] <= c.impact_range_mps[0] {
+            c.impact_range_mps[1] = c.impact_range_mps[0] + 0.1;
+        }
+    }
+
+    fn fraction(&self, value: f32) -> f32 {
+        ((value - self.min) / (self.max - self.min)).clamp(0., 1.)
+    }
+}
+
+const PAGES: [&[Slider]; 3] = [
+    &[
+        Slider {
+            label: ["库边回弹", "Rail rebound"],
+            min: 0.40,
+            max: 0.95,
+            step: 0.005,
+            field: Field::Scalar(|d| &mut d.cloth.rail_restitution),
+        },
+        Slider {
+            label: ["重碰库降幅", "Hard rail loss"],
+            min: 0.,
+            max: 0.35,
+            step: 0.005,
+            field: Field::Scalar(|d| &mut d.cloth.rail_restitution_drop),
+        },
+        Slider {
+            label: ["库布摩擦", "Rail friction"],
+            min: 0.,
+            max: 0.30,
+            step: 0.005,
+            field: Field::Scalar(|d| &mut d.cloth.rail_friction),
+        },
+        Slider {
+            label: ["球球回弹", "Ball rebound"],
+            min: 0.8,
+            max: 1.,
+            step: 0.005,
+            field: Field::Scalar(|d| &mut d.cloth.ball_restitution),
+        },
+        Slider {
+            label: ["重碰球降幅", "Hard ball loss"],
+            min: 0.,
+            max: 0.15,
+            step: 0.005,
+            field: Field::Scalar(|d| &mut d.cloth.ball_restitution_drop),
+        },
+        Slider {
+            label: ["球间摩擦倍率", "Ball grip"],
+            min: 0.,
+            max: 2.,
+            step: 0.02,
+            field: Field::BallGrip,
+        },
+    ],
+    &[
+        Slider {
+            label: ["滑动摩擦", "Slide friction"],
+            min: 0.08,
+            max: 0.4,
+            step: 0.005,
+            field: Field::Scalar(|d| &mut d.cloth.slide_friction),
+        },
+        Slider {
+            label: ["滚动阻力", "Roll drag"],
+            min: 0.005,
+            max: 0.03,
+            step: 0.0005,
+            field: Field::Scalar(|d| &mut d.cloth.roll_friction),
+        },
+        Slider {
+            label: ["侧旋衰减 rad/s²", "Spin rad/s²"],
+            min: 0.1,
+            max: 30.,
+            step: 0.1,
+            field: Field::Scalar(|d| &mut d.cloth.spin_decel_rad_s2),
+        },
+        Slider {
+            label: ["碰库前后旋衰减", "Roll loss at rail"],
+            min: 0.10,
+            max: 2.00,
+            step: 0.05,
+            field: Field::Scalar(|d| &mut d.cloth.rail_roll_loss_scale),
+        },
+        Slider {
+            label: ["开始降弹 m/s", "Loss start m/s"],
+            min: 0.,
+            max: 2.,
+            step: 0.05,
+            field: Field::Scalar(|d| &mut d.cloth.impact_range_mps[0]),
+        },
+        Slider {
+            label: ["最大降弹 m/s", "Loss end m/s"],
+            min: 2.5,
+            max: 6.5,
+            step: 0.05,
+            field: Field::Scalar(|d| &mut d.cloth.impact_range_mps[1]),
+        },
+    ],
+    &[
+        Slider {
+            label: ["横向 mrad/px", "Yaw mrad/px"],
+            min: 0.1,
+            max: 3.,
+            step: 0.01,
+            field: Field::Scalar(|d| &mut d.aim.yaw_mrad),
+        },
+        Slider {
+            label: ["纵向 mrad/px", "Pitch mrad/px"],
+            min: 0.1,
+            max: 3.,
+            step: 0.01,
+            field: Field::Scalar(|d| &mut d.aim.pitch_mrad),
+        },
+        Slider {
+            label: ["精瞄倍率", "Fine aim"],
+            min: 0.02,
+            max: 1.,
+            step: 0.01,
+            field: Field::Scalar(|d| &mut d.aim.fine_scale),
+        },
+        Slider {
+            label: ["平滑时间 ms", "Smoothing ms"],
+            min: 0.,
+            max: 60.,
+            step: 1.,
+            field: Field::Scalar(|d| &mut d.aim.smoothing_ms),
+        },
+        Slider {
+            label: ["运杆倍率", "Stroke gain"],
+            min: 0.25,
+            max: 2.,
+            step: 0.01,
+            field: Field::Scalar(|d| &mut d.aim.stroke_scale),
+        },
+    ],
+];
+
+#[derive(Component, Clone, Copy, PartialEq)]
+pub enum Action {
+    Page(usize),
+    Cue(CueKind),
+    Slide(usize),
+    Reset,
+    Cancel,
+    Apply,
+}
+
+#[derive(Component)]
+pub enum Part {
+    Root,
+    Row(usize),
+    Fill(usize),
+}
+
+#[derive(Component)]
+pub enum Caption {
+    Label(usize),
+    Value(usize),
+    Summary,
+}
+
+const MINT: Color = Color::srgb(0.47, 0.88, 0.72);
+const PAPER: Color = Color::srgb(0.94, 0.95, 0.92);
+const GOLD: Color = Color::srgb(0.94, 0.79, 0.53);
+const MUTED: Color = Color::srgb(0.69, 0.74, 0.75);
+const BASE: Color = Color::srgb(0.13, 0.16, 0.18);
+const ACTIVE: Color = Color::srgb(0.11, 0.37, 0.31);
+
+pub fn spawn(commands: &mut Commands, lang: &Language, font: impl Fn(f32, FontWeight) -> TextFont) {
+    let line = |h| Node {
+        height: px(h),
+        width: percent(100),
+        column_gap: px(6),
+        align_items: AlignItems::Center,
+        ..default()
+    };
+    let button = |action, name: String| {
+        let color = match action {
+            Action::Apply => PAPER,
+            Action::Reset => GOLD,
+            _ => PAPER,
+        };
+        (
+            action,
+            RelativeCursorPosition::default(),
+            Node {
+                flex_grow: 1.,
+                flex_basis: px(0),
+                height: percent(100),
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                border_radius: BorderRadius::all(px(5)),
+                ..default()
+            },
+            BackgroundColor(BASE),
+            children![(
+                Text::new(name),
+                font(13., FontWeight::MEDIUM),
+                TextColor(color)
+            )],
+        )
+    };
+    commands
+        .spawn((
+            Part::Root,
+            GlobalZIndex(20),
+            Node {
+                display: Display::None,
+                position_type: PositionType::Absolute,
+                right: px(20),
+                top: px(20),
+                width: px(436),
+                padding: UiRect::all(px(20)),
+                row_gap: px(10),
+                flex_direction: FlexDirection::Column,
+                border_radius: BorderRadius::all(px(10)),
+                border: UiRect::all(px(1)),
+                ..default()
+            },
+            BorderColor::all(Color::srgba(0.62, 0.76, 0.72, 0.38)),
+            BackgroundColor(Color::srgb(0.055, 0.074, 0.085)),
+        ))
+        .with_children(|p| {
+            p.spawn((
+                Text::new(lang.text("球杆与打感", "Cue & calibration")),
+                font(21., FontWeight::SEMIBOLD),
+                TextColor(PAPER),
+            ));
+            p.spawn(line(37.)).with_children(|p| {
+                for cue in CueKind::ALL {
+                    p.spawn(button(
+                        Action::Cue(cue),
+                        format!("{}  {:.1}", cue.name(lang.chinese), cue.tip_mm()),
+                    ));
+                }
+            });
+            p.spawn(line(33.)).with_children(|p| {
+                for (i, label) in [
+                    lang.text("碰撞", "Impact"),
+                    lang.text("台面与球速", "Cloth & speed"),
+                    lang.text("鼠标", "Mouse"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    p.spawn(button(Action::Page(i), label.to_owned()));
+                }
+            });
+            p.spawn((
+                Caption::Summary,
+                Text::default(),
+                font(13., FontWeight::NORMAL),
+                TextColor(MINT),
+            ));
+            for i in 0..6 {
+                p.spawn((Part::Row(i), line(32.))).with_children(|p| {
+                    p.spawn((
+                        Caption::Label(i),
+                        Node {
+                            width: px(114),
+                            ..default()
+                        },
+                        Text::default(),
+                        font(14., FontWeight::MEDIUM),
+                        TextColor(PAPER),
+                    ));
+                    p.spawn((
+                        Action::Slide(i),
+                        RelativeCursorPosition::default(),
+                        Node {
+                            flex_grow: 1.,
+                            height: percent(100),
+                            align_items: AlignItems::Center,
+                            ..default()
+                        },
+                    ))
+                    .with_children(|p| {
+                        p.spawn((
+                            Node {
+                                width: percent(100),
+                                height: px(5),
+                                border_radius: BorderRadius::all(px(3)),
+                                ..default()
+                            },
+                            BackgroundColor(BASE),
+                        ))
+                        .with_children(|p| {
+                            p.spawn((
+                                Part::Fill(i),
+                                Node {
+                                    height: percent(100),
+                                    border_radius: BorderRadius::all(px(3)),
+                                    ..default()
+                                },
+                                BackgroundColor(MINT),
+                            ))
+                            .with_children(|p| {
+                                p.spawn((
+                                    Node {
+                                        position_type: PositionType::Absolute,
+                                        right: px(-6),
+                                        top: px(-4),
+                                        width: px(13),
+                                        height: px(13),
+                                        border_radius: BorderRadius::all(px(7)),
+                                        ..default()
+                                    },
+                                    BackgroundColor(PAPER),
+                                ));
+                            });
+                        });
+                    });
+                    p.spawn((
+                        Caption::Value(i),
+                        Node {
+                            width: px(61),
+                            margin: UiRect::left(px(9)),
+                            ..default()
+                        },
+                        Text::default(),
+                        font(14., FontWeight::MEDIUM),
+                        TextColor(GOLD),
+                    ));
+                });
+            }
+            p.spawn((
+                Text::new(lang.text(
+                    "拖动滑块   ·   方向键微调   ·   Tab 切页   ·   C 换杆",
+                    "Drag sliders   /   Arrows adjust   /   Tab page   /   C cue",
+                )),
+                font(12., FontWeight::NORMAL),
+                TextColor(MUTED),
+            ));
+            p.spawn(line(38.)).with_children(|p| {
+                for (action, name) in [
+                    (Action::Reset, lang.text("恢复默认", "Defaults")),
+                    (Action::Cancel, lang.text("取消  Esc", "Cancel  Esc")),
+                    (Action::Apply, lang.text("保存  F2", "Save  F2")),
+                ] {
+                    p.spawn(button(action, name.to_owned()));
+                }
+            });
+        });
+}
+
+pub fn input(
+    mut settings: ResMut<Settings>,
+    mut session: ResMut<Session>,
+    keys: Res<ButtonInput<KeyCode>>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    actions: Query<(&Action, &RelativeCursorPosition)>,
+) {
+    settings.consumed = false;
+    if !window.focused {
+        if let Some(d) = &mut settings.draft {
+            d.dragging = None;
+        }
+        return;
+    }
+    let toggle = keys.just_pressed(KeyCode::F2);
+    if settings.draft.is_none() {
+        if toggle && session.phase() != SessionPhase::InMotion {
+            settings.apply_to(&mut session);
+            settings.open(&session);
+        }
+        return;
+    }
+    settings.consumed = true;
+    let clicked = buttons
+        .just_pressed(MouseButton::Left)
+        .then(|| {
+            actions
+                .iter()
+                .find(|(_, c)| c.cursor_over())
+                .map(|(a, _)| *a)
+        })
+        .flatten();
+    if keys.just_pressed(KeyCode::Escape) || clicked == Some(Action::Cancel) {
+        settings.draft = None;
+        return;
+    }
+    if toggle || keys.just_pressed(KeyCode::Enter) || clicked == Some(Action::Apply) {
+        settings.accept(&mut session);
+        return;
+    }
+    let d = settings.draft.as_mut().unwrap();
+    if clicked == Some(Action::Reset) || keys.just_pressed(KeyCode::Home) {
+        d.cloth = session.original_cloth();
+        d.aim = default();
+        d.cue = default();
+    }
+    if let Some(Action::Cue(kind)) = clicked {
+        d.cue = kind;
+    } else if keys.just_pressed(KeyCode::KeyC) {
+        d.cue = d.cue.next();
+    }
+    if let Some(Action::Page(page)) = clicked {
+        d.page = page;
+        d.row = 0;
+        d.dragging = None;
+    } else if keys.just_pressed(KeyCode::Tab) {
+        d.page = (d.page + 1) % PAGES.len();
+        d.row = 0;
+        d.dragging = None;
+    }
+    let page = PAGES[d.page];
+    if keys.just_pressed(KeyCode::ArrowDown) {
+        d.row = (d.row + 1) % page.len();
+    } else if keys.just_pressed(KeyCode::ArrowUp) {
+        d.row = (d.row + page.len() - 1) % page.len();
+    }
+    let change = (keys.just_pressed(KeyCode::ArrowRight) as i32
+        - keys.just_pressed(KeyCode::ArrowLeft) as i32) as f32;
+    if change != 0. {
+        let slider = &page[d.row];
+        let next = slider.value(d) + change * slider.step;
+        slider.change(d, next);
+    }
+    if let Some(Action::Slide(i)) = clicked
+        && i < page.len()
+    {
+        d.dragging = Some(i);
+        d.row = i;
+    }
+    if !buttons.pressed(MouseButton::Left) {
+        d.dragging = None;
+    }
+    if let Some(i) = d.dragging
+        && i < page.len()
+        && let Some((_, cursor)) = actions.iter().find(|(a, _)| **a == Action::Slide(i))
+        && let Some(pos) = cursor.normalized
+    {
+        let slider = &page[i];
+        slider.change(d, slider.min + (pos.x + 0.5) * (slider.max - slider.min));
+    }
+}
+
+pub fn refresh(
+    mut settings: ResMut<Settings>,
+    lang: Res<Language>,
+    mut parts: Query<(&Part, &mut Node)>,
+    mut captions: Query<(&Caption, &mut Text, &mut TextColor)>,
+    mut actions: Query<(&Action, &RelativeCursorPosition, &mut BackgroundColor)>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    mut scale: ResMut<UiScale>,
+) {
+    let fit = (window.height() / 586.)
+        .min(window.width() / 500.)
+        .clamp(0.5, 1.);
+    if scale.0 != fit {
+        scale.0 = fit;
+    }
+    let Some(d) = &mut settings.draft else {
+        for (part, mut node) in &mut parts {
+            if matches!(part, Part::Root) && node.display != Display::None {
+                node.display = Display::None;
+            }
+        }
+        return;
+    };
+    let page = PAGES[d.page];
+    for (part, mut node) in &mut parts {
+        match *part {
+            Part::Root => node.display = Display::Flex,
+            Part::Row(i) => {
+                node.display = if i < page.len() {
+                    Display::Flex
+                } else {
+                    Display::None
+                }
+            }
+            Part::Fill(i) if i < page.len() => {
+                node.width = percent(100. * page[i].fraction(page[i].value(d)))
+            }
+            _ => (),
+        }
+    }
+    for (action, cursor, mut color) in &mut actions {
+        if matches!(action, Action::Slide(_)) {
+            continue;
+        }
+        let active = match *action {
+            Action::Page(i) => d.page == i,
+            Action::Cue(kind) => d.cue == kind,
+            Action::Apply => true,
+            _ => false,
+        };
+        color.0 = if cursor.cursor_over() {
+            Color::srgb(0.23, 0.43, 0.39)
+        } else if active {
+            ACTIVE
+        } else {
+            BASE
+        };
+    }
+    for (caption, mut text, mut color) in &mut captions {
+        let value = match *caption {
+            Caption::Label(i) if i < page.len() => {
+                color.0 = if d.row == i { MINT } else { PAPER };
+                page[i].label[usize::from(!lang.chinese)].to_owned()
+            }
+            Caption::Value(i) if i < page.len() => {
+                let precision = if page[i].step < 0.001 {
+                    4
+                } else if page[i].step < 0.01 {
+                    3
+                } else {
+                    2
+                };
+                format!("{:.*}", precision, page[i].value(d))
+            }
+            Caption::Summary if d.page == 0 => format!(
+                "{}  {:.3}   /   {}  {:.3}",
+                lang.text("重碰库回弹", "Hard rail"),
+                d.cloth.rail_restitution - d.cloth.rail_restitution_drop,
+                lang.text("重碰球回弹", "Hard ball"),
+                d.cloth.ball_restitution - d.cloth.ball_restitution_drop
+            ),
+            Caption::Summary if d.page == 1 && d.row == 3 => lang
+                .text(
+                    "调低倍率，碰库后能保留更多前旋或后旋。",
+                    "Lower to keep more topspin or backspin after a rail hit.",
+                )
+                .to_owned(),
+            Caption::Summary if d.page == 1 => lang
+                .text(
+                    "滚动阻力越大，走位越短。降弹按垂直碰撞速度计算。",
+                    "More drag shortens roll. Loss uses normal speed.",
+                )
+                .to_owned(),
+            Caption::Summary => lang
+                .text(
+                    "Shift 或右键锁定俯仰精瞄。平滑设为 0 可关闭。",
+                    "Shift or RMB locks pitch. Set smoothing to 0 to disable.",
+                )
+                .to_owned(),
+            _ => continue,
+        };
+        if text.0 != value {
+            text.0 = value;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controls::{Controls, read_input};
+    use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
+    use billiards_domain::Catalog;
+    use billiards_game::GamePlugin;
+
+    #[test]
+    fn slider_limits_remain_valid_for_saved_settings_and_old_frictionless_tables() {
+        let mut draft = Draft {
+            cue: CueKind::Chinese,
+            cloth: ron::from_str(include_str!("../../../assets/cloths/chinese-cloth.ron")).unwrap(),
+            aim: default(),
+            page: 0,
+            row: 0,
+            dragging: None,
+        };
+        draft.cloth.ball_friction = BallFriction::Frictionless;
+        let grip = PAGES[0].last().unwrap();
+        assert_eq!(grip.value(&mut draft), 0.);
+        grip.change(&mut draft, 0.5);
+        assert_eq!(draft.cloth.ball_friction, BallFriction::Alciatore);
+        assert_eq!(grip.value(&mut draft), 0.5);
+        let spin = &PAGES[1][2];
+        spin.change(&mut draft, 0.);
+        assert_eq!(draft.cloth.spin_decel_rad_s2, 0.1);
+        let next = spin.value(&mut draft) + spin.step;
+        spin.change(&mut draft, next);
+        assert_eq!(draft.cloth.spin_decel_rad_s2, 0.2);
+        for high in [true, false] {
+            for slider in PAGES.into_iter().flatten() {
+                let endpoint = if high { slider.max } else { slider.min };
+                slider.change(&mut draft, endpoint);
+                assert!((slider.value(&mut draft) - endpoint).abs() < 1e-5);
+                draft.cloth.validate().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn preview_cancel_drag_save_reset_and_switch_practices() {
+        let catalog = Catalog::load(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/catalog.ron"),
+        )
+        .unwrap();
+        let path = std::env::temp_dir().join(format!("pool-panel-{}.ron", std::process::id()));
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, GamePlugin::new(catalog)))
+            .init_resource::<Controls>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .init_resource::<AccumulatedMouseScroll>()
+            .insert_resource(Settings::load(&path))
+            .add_systems(Update, (input, read_input).chain());
+        app.world_mut().spawn((
+            Window {
+                focused: true,
+                ..default()
+            },
+            PrimaryWindow,
+        ));
+        app.finish();
+        app.cleanup();
+        let key = |app: &mut App, k| {
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .reset_all();
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(k);
+            app.update();
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .reset_all();
+        };
+        let read = |app: &App| {
+            app.world()
+                .resource::<Session>()
+                .setup()
+                .cloth
+                .rail_restitution
+        };
+        let original = read(&app);
+        key(&mut app, KeyCode::F2);
+        key(&mut app, KeyCode::KeyC);
+        assert_eq!(app.world().resource::<Settings>().cue(), CueKind::Snooker);
+        key(&mut app, KeyCode::Escape);
+        assert_eq!(app.world().resource::<Settings>().cue(), CueKind::Chinese);
+        assert!(app.world().resource::<Controls>().engaged);
+        key(&mut app, KeyCode::F2);
+        app.world_mut().spawn((
+            Action::Slide(0),
+            RelativeCursorPosition {
+                cursor_over: true,
+                normalized: Some(Vec2::new(-0.1, 0.0)),
+            },
+        ));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .reset_all();
+        assert_eq!(read(&app), original);
+        key(&mut app, KeyCode::ArrowRight);
+        key(&mut app, KeyCode::KeyC);
+        {
+            let mut settings = app.world_mut().resource_mut::<Settings>();
+            PAGES[1][2].change(settings.draft.as_mut().unwrap(), 0.1);
+        }
+        key(&mut app, KeyCode::Tab);
+        for _ in 0..3 {
+            key(&mut app, KeyCode::ArrowDown);
+        }
+        key(&mut app, KeyCode::ArrowLeft);
+        key(&mut app, KeyCode::F2);
+        assert!((read(&app) - 0.625).abs() < 1e-6);
+        let saved = Settings::load(&path);
+        assert_eq!(saved.cue(), CueKind::Snooker);
+        app.insert_resource(saved);
+        key(&mut app, KeyCode::Digit3);
+        assert!((read(&app) - 0.625).abs() < 1e-6);
+        let cloth = &app.world().resource::<Session>().setup().cloth;
+        assert_eq!(cloth.spin_decel_rad_s2, 0.1);
+        assert!((cloth.rail_roll_loss_scale - 0.95).abs() < 1e-6);
+        key(&mut app, KeyCode::F2);
+        key(&mut app, KeyCode::Home);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(read(&app), original);
+        let cloth = &app.world().resource::<Session>().setup().cloth;
+        assert_eq!(cloth.rail_roll_loss_scale, 1.0);
+        assert_eq!(Settings::load(&path).cue(), CueKind::Chinese);
+        std::fs::remove_file(path.with_extension("player.ron")).unwrap();
+    }
+}

@@ -1,9 +1,17 @@
-// Starting calibration for practice. Coefficients are dimensionless.
+// 中式训练台。游戏中按 F2 可试调，恢复默认时重新使用这里的数值。
 (
     id: "chinese-cloth",
     slide_friction: 0.20,
-    roll_friction: 0.01,
-    ball_restitution: 0.95,
-    rail_restitution: 0.85,
+    roll_friction: 0.009,           // 越大，纯滚动距离越短
+    spin_decel_rad_s2: 7.5,         // 侧旋衰减，rad/s²
+    ball_restitution: 0.96,
+    ball_restitution_drop: 0.035,   // 重碰时从球球回弹扣除
+    ball_friction: Alciatore,
+    ball_friction_scale: 0.92,     // 切球偏移和旋转传递，0 关闭
+    rail_restitution: 0.81,       // 轻碰库法向速度比
+    rail_restitution_drop: 0.22,  // 重碰库最低 0.81 - 0.22 = 0.59
+    rail_friction: 0.30,          // 库鼻接触摩擦，同时影响前后旋、侧旋和出库角度
+    rail_roll_loss_scale: 1.0,    // 碰库前后旋衰减倍率，调低可让前后旋保持更久
+    impact_range_mps: (0.8, 4.5), // 法向接近速度，开始降弹和到达最低值
     max_speed_mps: 5.0,
 )

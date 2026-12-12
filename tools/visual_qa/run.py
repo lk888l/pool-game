@@ -26,9 +26,11 @@ MODES = ("views", "bench", "shots", "motion")
 VIEW_NAMES = (
     "aim", "overview", "pocket", "corner", "side",
     "nap-with", "nap-against", "resin-ball", "resin-cue",
+    "snooker", "snooker-detail", "american", "settings", "mouse", "spread", "rack", "rack-detail",
 )
 WINDOW_SETTINGS = """resolution: bevy::window::WindowResolution::new(1920, 1080).with_scale_factor_override(1.),
                 focused: false,
+                visible: false,
                 decorations: false,
                 window_level: bevy::window::WindowLevel::AlwaysOnBottom,
                 position: bevy::window::WindowPosition::At(IVec2::ZERO),
@@ -60,7 +62,7 @@ def prepare(source, work):
     for name in ("Cargo.toml", "Cargo.lock"):
         shutil.copy2(source / name, work / name)
     shutil.copytree(source / "crates", work / "crates", copy_function=shutil.copy)
-    shutil.copytree(source / "assets", work / "assets")
+    shutil.copytree(source / "assets", work / "assets", ignore=shutil.ignore_patterns("*.player.ron"))
     desktop = work / "crates/billiards-desktop"
     entry = (desktop / "src/main.rs").read_text(encoding="utf-8")
     entry, plugin_count = re.subn(
@@ -81,19 +83,25 @@ def export_frames(output, mode):
     def open_frame(raw):
         return Image.frombytes("RGBA", SIZE, raw.read_bytes()).convert("RGB")
 
-    if mode == "motion":
-        for take in ("pan", "roll"):
+    if mode in ("motion", "break"):
+        for take in (("break",) if mode == "break" else ("pan", "roll")):
             sequence = sorted(output.glob(take + "-*.rgba"))
-            assert len(sequence) >= 10, "missing motion frames"
+            assert len(sequence) == {"pan": 16, "roll": 20, "break": 30}[take], "missing motion frames"
             frames = [
                 open_frame(raw).resize((960, 540), Image.Resampling.LANCZOS) for raw in sequence
             ]
             frames[0].save(
                 output / (take + ".webp"), save_all=True, append_images=frames[1:],
-                duration=100, loop=0, quality=88,
+                duration=80 if mode == "break" else 100, loop=0, quality=88,
             )
             for raw in sequence:
                 raw.unlink()
+        return
+    if mode == "calibrate":
+        for key in ("bank-default", "bank-softer"):
+            raw = output / (key + ".rgba")
+            open_frame(raw).save(raw.with_suffix(".png"))
+            raw.unlink()
         return
     captures = (
         [output / (name + ".rgba") for name in VIEW_NAMES]
@@ -115,6 +123,10 @@ def clear_outputs(output, mode):
         names = ["perf.json", "frame-ms.csv"]
     elif mode == "shots":
         names = ["shot-*.rgba", "shot-*.png"]
+    elif mode == "break":
+        names = ["break-*.rgba", "break.webp"]
+    elif mode == "calibrate":
+        names = ["bank-*.rgba", "bank-*.png"]
     else:
         names = ["pan-*.rgba", "roll-*.rgba", "pan.webp", "roll.webp"]
     for pattern in names:
@@ -146,8 +158,8 @@ def summarize(output, log):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("label", choices=["before", "after", "review"])
-    parser.add_argument("--modes", nargs="+", default=MODES, choices=MODES)
+    parser.add_argument("label", choices=["before", "after", "review", "control", "feel"])
+    parser.add_argument("--modes", nargs="+", default=MODES, choices=(*MODES, "break", "calibrate"))
     parser.add_argument("--reuse-exe", action="store_true", help="rerun a previously prepared copy")
     parser.add_argument("--adapter", help="require a specific GPU name or substring")
     args = parser.parse_args()
@@ -171,6 +183,9 @@ def main():
             shutil.copy2(ROOT / "target/release" / ("billiards-visual-review" + suffix), exe)
             shutil.copytree(src / "assets", work / "assets", dirs_exist_ok=True)
     for mode in args.modes:
+        # C cycles save a profile. An earlier interrupted pass must not change initial settings.
+        for profile in ("catalog.player.ron", "qa-catalog.player.ron"):
+            (work / "assets" / profile).unlink(missing_ok=True)
         clear_outputs(output, mode)
         env = dict(
             os.environ,

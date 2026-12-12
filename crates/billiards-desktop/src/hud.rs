@@ -1,18 +1,18 @@
-use crate::controls::Controls;
+use crate::{controls::Controls, panel, settings::Settings};
 use bevy::{
     prelude::*,
     text::{FontCx, FontWeight},
 };
 use billiards_domain::FactKind;
-use billiards_game::{Session, SessionPhase};
+use billiards_game::{Session, SessionPhase, ShotReport};
 
 #[derive(Resource)]
 pub struct Language {
-    chinese: bool,
+    pub chinese: bool,
 }
 
 impl Language {
-    fn text(&self, zh: &'static str, en: &'static str) -> &'static str {
+    pub fn text(&self, zh: &'static str, en: &'static str) -> &'static str {
         if self.chinese { zh } else { en }
     }
 }
@@ -135,6 +135,7 @@ pub fn spawn(mut commands: Commands, mut fonts: ResMut<FontCx>) {
                 TextColor(ink(204, 208, 212)),
             ));
         });
+    panel::spawn(&mut commands, &lang, font);
     commands.insert_resource(lang);
 }
 
@@ -147,7 +148,24 @@ fn phase_label(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'s
         SessionPhase::InMotion => lang.text("球在运动", "Balls in motion"),
         SessionPhase::Ready if controls.overview => lang.text("全台观察", "Table overview"),
         SessionPhase::Ready if controls.withdrawal().is_some() => lang.text("运杆", "Stroke"),
+        SessionPhase::Ready if controls.fine => lang.text("精细瞄准", "Fine aim"),
         SessionPhase::Ready => lang.text("瞄准", "Aiming"),
+    }
+}
+
+fn measured_path(lang: &Language, report: &ShotReport) -> String {
+    let path = format!(
+        "{} {:.2} m",
+        lang.text("母球路程约", "Cue path ~"),
+        report.cue_path_m
+    );
+    if let Some([incoming, outgoing]) = report.first_cue_rail_mps {
+        format!(
+            "{path}   ·   {} {incoming:.2} → {outgoing:.2} m/s",
+            lang.text("首次碰库球速", "First rail speed")
+        )
+    } else {
+        path
     }
 }
 
@@ -174,12 +192,13 @@ fn readout(lang: &Language, controls: &Controls, session: &Session) -> String {
             .filter(|f| matches!(f.kind, FactKind::RailContact { .. }))
             .count();
         return format!(
-            "{:.2} m/s   ·   {} {}   ·   {} {}",
+            "{:.2} m/s   ·   {} {}   ·   {} {}\n{}",
             report.command.speed_mps,
             lang.text("碰球", "Ball"),
             balls,
             lang.text("碰库", "Rail"),
-            rails
+            rails,
+            measured_path(lang, report)
         );
     }
     if let Some(speed) = controls.last_speed {
@@ -195,14 +214,18 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
     if controls.help {
         return lang.text(
             concat!(
-                "横移瞄准  ·  纵移调整视角  ·  滚轮缩放\n",
-                "按住 S，向后拉杆，再向前推杆击球；提前松开可取消\n",
-                "O 俯视  ·  R 复位  ·  1–3 或 [ ] 切换练习  ·  Esc 释放鼠标"
+                "横移瞄准  ·  纵移调整视角  ·  滚轮调视距  ·  Shift 或右键精瞄\n",
+                "左键缩小至 0.5 倍  ·  Ctrl + 左键放大至 2 倍  ·  再点左键还原\n",
+                "按住 S，向后拉杆，再向前推杆击球。提前松开可取消\n",
+                "T 试杆 2 m/s  ·  Shift + T 试杆 4.5 m/s  ·  C 换杆  ·  F2 打感设置\n",
+                "O 俯视  ·  R 复位  ·  1–5 或 [ ] 切换练习  ·  Esc 释放鼠标"
             ),
             concat!(
-                "Move to aim and tilt. Scroll to zoom.\n",
+                "Move to aim and tilt. Scroll to adjust distance.\n",
+                "Left-click for 0.5× or Ctrl + left-click for 2×. Click again to reset.\n",
                 "Hold S, pull back, then push forward to strike. Release S early to cancel.\n",
-                "O  Overview     R  Reset     1–3 or [ ]  Practices     Esc  Release mouse"
+                "Shift / RMB  Fine aim     C  Cue     F2  Settings     T / Shift+T  Test shot 2 / 4.5 m/s\n",
+                "O  Overview     R  Reset     1–5 or [ ]  Practices     Esc  Release mouse"
             ),
         );
     }
@@ -214,13 +237,13 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
     }
     if controls.overview {
         return lang.text(
-            "O  返回球杆视角     R  复位     [ ]  切换练习",
-            "O  Cue view     R  Reset     [ ]  Change practice",
+            "O  返回杆后     R  复位     T  试杆     F2  打感设置",
+            "O  Cue view     R  Reset     T  Test shot     F2  Settings",
         );
     }
     lang.text(
-        "鼠标瞄准     按住 S 后拉、前推击球     O  俯视     R  复位     H  帮助",
-        "Mouse  Aim     Hold S  Pull back, then push     O  Overview     R  Reset     H  Controls",
+        "左键  缩小 / 还原     Shift  精瞄     S  后拉前推     C  换杆     F2  打感设置     1–5  练习     R  复位     H  帮助",
+        "LMB  Zoom out / reset     Shift  Fine aim     S  Stroke     C  Cue     F2  Settings     1–5  Practice     R  Reset     H  Help",
     )
 }
 
@@ -228,6 +251,7 @@ pub fn refresh(
     session: Res<Session>,
     controls: Res<Controls>,
     lang: Res<Language>,
+    settings: Res<Settings>,
     mut labels: Query<(&Label, &mut Text)>,
 ) {
     for (label, mut text) in &mut labels {
@@ -247,7 +271,45 @@ pub fn refresh(
                 )
             }
             Label::Phase => phase_label(&lang, &controls, session.phase()).to_owned(),
-            Label::Readout => readout(&lang, &controls, &session),
+            Label::Readout if settings.save_failed => lang
+                .text(
+                    "仅本次生效，设置文件不可写或格式错误",
+                    "Session only. Check settings file",
+                )
+                .to_owned(),
+            Label::Readout => format!(
+                "{}  {:.1} mm   ·   {}",
+                settings.cue().name(lang.chinese),
+                settings.cue().tip_mm(),
+                readout(&lang, &controls, &session)
+            ),
+            Label::Hint if settings.draft.is_some() => {
+                let hint = lang.text(
+                    "保存后按 R 复位，T 试杆，Shift + T 大力试杆",
+                    "Save, reset with R, test with T or Shift + T",
+                );
+                if let Some(report) = session.last_report() {
+                    format!(
+                        "{} {:.2} m/s   ·   {}\n{hint}",
+                        lang.text("上一杆", "Last shot"),
+                        report.command.speed_mps,
+                        measured_path(&lang, report)
+                    )
+                } else {
+                    hint.to_owned()
+                }
+            }
+            Label::Hint
+                if session.phase() == SessionPhase::InMotion
+                    && controls.engaged
+                    && !controls.help =>
+            {
+                lang.text(
+                    "O  俯视     R  复位     停球后按 F2 调整打感",
+                    "O  Overview     R  Reset     F2  Adjust when settled",
+                )
+                .to_owned()
+            }
             Label::Hint => {
                 let hint = hint(&lang, &controls, session.phase());
                 if controls.overview && controls.engaged && !controls.help {

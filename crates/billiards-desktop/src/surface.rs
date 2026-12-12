@@ -73,9 +73,7 @@ pub struct Palette {
     pub brass: Handle<StandardMaterial>,
     pub chrome: Handle<StandardMaterial>,
     pub ivory: Handle<StandardMaterial>,
-    pub cue_ball: Handle<ResinBallMaterial>,
-    pub object_ball: Handle<ResinBallMaterial>,
-    pub extra_balls: [Handle<ResinBallMaterial>; 7],
+    pub balls: [Handle<ResinBallMaterial>; 16],
 }
 
 impl Palette {
@@ -84,6 +82,7 @@ impl Palette {
         materials: &mut Assets<StandardMaterial>,
         baize_materials: &mut Assets<BaizeMaterial>,
         ball_materials: &mut Assets<ResinBallMaterial>,
+        numbers: Handle<Image>,
     ) -> Self {
         let baize_orm = texture(server, "materials/baize-orm.ktx2", false);
         // UV distances are metres. The yarn runs along U on both bed and cushion strips.
@@ -118,7 +117,6 @@ impl Palette {
                 ball_irradiance.clone(),
             )
         };
-        let inlay = |path| resin(Color::WHITE, Some(texture(server, path, true)));
         Self {
             cushion: baize_materials.add(ExtendedMaterial {
                 base: StandardMaterial {
@@ -244,20 +242,13 @@ impl Palette {
             }),
             chalk: materials.add(finish([38, 94, 128], 0.96, 0.0)),
             leather: materials.add(finish([56, 34, 22], 0.62, 0.0)),
-            cue_ball: ball_materials.add(inlay("materials/cue-ball.ktx2")),
-            object_ball: ball_materials.add(inlay("materials/one-ball.ktx2")),
-            // Authentic Aramith Tournament TV Pro-Cup set colors (2-blue, 3-red,
-            // signature TV 4-pink, 5-orange, 6-green, signature TV 7-caramel, 8-black).
-            extra_balls: [
-                [16, 68, 184],
-                [216, 20, 22],
-                [242, 116, 154],
-                [246, 86, 12],
-                [12, 116, 58],
-                [148, 72, 24],
-                [12, 13, 16],
-            ]
-            .map(|rgb| ball_materials.add(resin(Color::srgb_u8(rgb[0], rgb[1], rgb[2]), None))),
+            balls: std::array::from_fn(|n| {
+                let cue = (n == 0).then(|| texture(server, "materials/cue-ball.ktx2", true));
+                let mut ball = resin(crate::ball_set::color(n), cue);
+                ball.extension.params.markings.x = n as f32;
+                ball.extension.numbers = numbers.clone();
+                ball_materials.add(ball)
+            }),
         }
     }
 }

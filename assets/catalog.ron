@@ -5,5 +5,7 @@
         "practices/straight.ron",
         "practices/cut.ron",
         "practices/cushion.ron",
+        "practices/rack.ron",
+        "practices/spread.ron",
     ],
 )

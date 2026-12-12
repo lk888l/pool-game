@@ -15,6 +15,9 @@ import bevy_pbr::render::{
 struct ResinBallParams {
     ball_metrics: vec2<f32>, // bed Y, radius (m)
     bed_half_extents: vec2<f32>,
+    markings: vec4<f32>,
+    nearby: array<vec4<f32>, 4>,
+    pigments: array<vec4<f32>, 4>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100)
@@ -25,10 +28,14 @@ var room_specular: texture_cube<f32>;
 var room_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(103)
 var room_diffuse: texture_cube<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(104)
+var numerals: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(105)
+var numeral_sampler: sampler;
 
 const LUMA = vec3<f32>(0.2126, 0.7152, 0.0722);
-// Linear mean of the sRGB baize swatch (20, 112, 42), not a green emitter.
-const CLOTH_ALBEDO = vec3<f32>(0.0070, 0.1620, 0.0232);
+// Dyed cloth mean, matching the tint in baize.wesl.
+const CLOTH_ALBEDO = vec3<f32>(0.0043, 0.1782, 0.0123);
 const UP = vec3<f32>(0.0, 1.0, 0.0);
 
 struct ReflectionRay {
@@ -69,17 +76,53 @@ struct FixtureHit {
     silhouette: f32,
 }
 
-fn trace_fixture(light: RectLight, offset: vec3<f32>, ray: ReflectionRay) -> FixtureHit {
-    let u = light.right;
-    let v = light.up;
-    let front = cross(v, u);
-    let aperture = 0.5 * vec2(light.width, light.height);
-    // Relative to the 1.920 x 0.085 m diffuser, match the pewter lip and
-    // graphite shell of the luminaire in art/build_models.py.
-    let diffuser = rect_coverage(offset, u, v, aperture, ray);
-    let bezel = rect_coverage(offset + front * 0.006, u, v, aperture + vec2(0.017, 0.006), ray);
-    let shell = rect_coverage(offset + front * 0.007, u, v, aperture + vec2(0.065, 0.0165), ray);
-    return FixtureHit(diffuser, max(bezel - diffuser, 0.0), max(shell, max(bezel, diffuser)));
+// The two long opal rails frame five crossbars, just as in the visible lamp.
+// Evaluate in world space. The apparent curve and spacing then change with
+// position, eye height and ball radius, independently of the rotating pigment.
+fn trace_fixture(offset: vec3<f32>, ray: ReflectionRay) -> FixtureHit {
+    let x = vec3<f32>(1,0,0);
+    let z = vec3<f32>(0,0,-1);
+    let rail = vec2<f32>(1.14, 0.014);
+    let bar = vec2<f32>(0.020, 0.40);
+    var area = 0.0;
+    var shell = 0.0;
+    for (var i = -1; i <= 1; i += 2) {
+        let p = offset + f32(i) * 0.63 * z;
+        area += rect_coverage(p, x, z, rail, ray);
+        shell += rect_coverage(p, x, z, vec2<f32>(1.17, 0.0425), ray);
+    }
+    for (var i = -2; i <= 2; i++) {
+        let p = offset + f32(i) * 0.50 * x;
+        area += rect_coverage(p, x, z, bar, ray);
+        shell += rect_coverage(p, x, z, vec2<f32>(0.0505, 0.59), ray);
+    }
+    return FixtureHit(saturate(area), max(shell - area, 0.0), saturate(shell));
+}
+
+fn ink_at(uv: vec2<f32>, base: vec3<f32>) -> vec3<f32> {
+    let number = resin.markings.x;
+    // Bevy's UV sphere has its poles along local Z. Project each opposing
+    // medallion on a tangent disc, reversing the horizontal axis on the back.
+    let lon = uv.x * 6.2831853;
+    let lat = (0.5 - uv.y) * 3.14159265;
+    let local = vec3<f32>(cos(lon)*cos(lat), sin(lon)*cos(lat), sin(lat));
+    let disk = vec2<f32>(-local.z * sign(local.x), local.y);
+    let dist = length(disk);
+    let feather = clamp(0.56 * fwidth(dist), 0.002, 0.15);
+    let stripe_aa = clamp(0.56 * fwidth(local.y), 0.002, 0.15);
+    let band = 1.0 - smoothstep(0.56 - stripe_aa, 0.56 + stripe_aa, abs(local.y));
+    let ivory = vec3<f32>(0.939,0.922,0.847);
+    let body = mix(ivory, base, select(1.0, band, number > 8.0));
+    let tile = vec2<f32>(number % 4.0, floor(number * 0.25));
+    let coord = clamp(0.5 + disk / 0.69, vec2<f32>(0.01), vec2<f32>(0.99));
+    let sdf = (textureSampleLevel(numerals, numeral_sampler, (tile + coord) * 0.25, 0.0).r - 0.5) * 0.5;
+    let aa = clamp(0.6 * fwidth(sdf), 0.008, 0.23);
+    let letter = (1.0 - smoothstep(-aa, aa, sdf)) * (1.0 - smoothstep(0.301, 0.34, dist));
+    let rim = smoothstep(0.337 - feather, 0.337 + feather, dist) -
+              smoothstep(0.372 - feather, 0.372 + feather, dist);
+    let inlay = mix(ivory, vec3<f32>(0.004, 0.003, 0.003), saturate(max(letter, rim)));
+    let pigment = mix(inlay, body, smoothstep(0.418 - feather, 0.418 + feather, dist));
+    return select(pigment, base, number < 0.5);
 }
 
 struct BedHit {
@@ -164,7 +207,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let height_radii = (p.y - resin.ball_metrics.x) / radius;
     // For an infinite plane the diffuse view factor is (1 - N.y)/2. Limit
     // it at the cushions and contact patch so the ball keeps a dark base.
-    let bed_fill = 0.22 * (1.0 - mesh_normal.y) * smoothstep(-0.35, 0.40, height_radii)
+    let bed_fill = 0.29 * (1.0 - mesh_normal.y) * smoothstep(-0.35, 0.40, height_radii)
                  * smoothstep(-0.25, 2.5, distance_to_cushion(centre.xz) / radius);
     let underneath = vec3<f32>(centre.x, resin.ball_metrics.x, centre.z);
     let cloth_patch = mix(underneath, bed.position, bed.coverage * (1.0 - bed_fill));
@@ -177,7 +220,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     input.V = v;
     input.F_ab = lighting::F_AB(roughness, nv);
     let fresnel = lighting::EnvBRDFApprox(f0, input.F_ab);
-    let pigment = pbr.material.base_color.rgb;
+    let pigment = ink_at(in.uv, pbr.material.base_color.rgb);
     // Light enters the dielectric, scatters in the pigment, then exits it.
     // Keep this same transmission on direct, room and cloth illumination.
     input.diffuse_color = pigment * (1.0 - f0) * (1.0 - fresnel);
@@ -206,8 +249,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     input.F0_dielectric = f0;
     var rect_flux_over_pi = 0.0;
-    var fixture_reflection = vec3<f32>(0.0);
-    var fixture_occlusion = 0.0;
+    var fixture_flux = vec3<f32>(0.0);
+    var fixture_y = 0.0;
     var cloth_radiance = vec3<f32>(0.0);
     @if(AREA_LIGHT_LUTS) {
         @if(AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3) let start = ranges.first_rect_light_index_offset;
@@ -223,13 +266,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             // Bevy uploads rectangle radiance as lumens / (area*pi).
             rect_flux_over_pi += light.width * light.height * dot(light.color.rgb, LUMA);
             let offset = p - light.position;
-            let hit = trace_fixture(light, offset, ray);
-            let falloff = lighting::getRangeFalloff(dot(offset, offset), 1.0 / max(light.range * light.range, 0.0001));
-            let shell = max(hit.silhouette - hit.diffuser - hit.trim, 0.0);
-            // The lip catches reflected light from the opal; the graphite
-            // behind it is dark and replaces the probe rather than adding haze.
-            fixture_reflection += light.color.rgb * (falloff * (hit.diffuser + 0.022 * hit.trim + 0.0015 * shell));
-            fixture_occlusion += hit.silhouette;
+            let falloff = lighting::getRangeFalloff(dot(offset, offset), 1.0 / (light.range * light.range));
+            fixture_flux += light.color.rgb * light.width * light.height * falloff;
+            fixture_y = light.position.y;
             if sees_bed {
                 cloth_radiance += CLOTH_ALBEDO * diffuse_rect(light, corners, cloth_patch, UP);
             }
@@ -238,6 +277,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // Redistribute the fixture proxy's share of the rated flux over its actual
     // apertures, not a third glint. No change to pigment illuminance or camera EV.
     let face_luminance_scale = 1.0 + proxy_flux_over_pi / max(rect_flux_over_pi, 0.0001);
+    let fixture = trace_fixture(p - vec3<f32>(0.0, fixture_y, 0.0), ray);
+    let aperture_area = 2.0*2.28*0.028 + 5.0*0.040*0.80;
+    let fixture_reflection = fixture_flux * (fixture.diffuser + 0.002 * fixture.trim) / aperture_area;
     radiance += fresnel * fixture_reflection * face_luminance_scale;
     cloth_radiance *= face_luminance_scale;
 
@@ -248,7 +290,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     radiance += ambient_light(pbr.world_position, mesh_normal, v, nv, pigment_transmitted, vec3<f32>(0.0), roughness, diffuse_visibility);
     let room_lod = roughness * f32(textureNumLevels(room_specular) - 1u);
     let room_radiance = textureSampleLevel(room_specular, room_sampler, room_direction(p, r), room_lod).rgb;
-    let reflected_room = fresnel * room_radiance * contact * (1.0 - saturate(fixture_occlusion));
+    let reflected_room = fresnel * room_radiance * 0.48 * contact * (1.0 - fixture.silhouette);
     // Both room lobes use the same radiance field. In particular, do not reuse
     // the table's diffuse probe: its baked green band would add cloth bounce twice.
     let room_irradiance = textureSampleLevel(room_diffuse, room_sampler, mesh_normal * vec3<f32>(1.0, 1.0, -1.0), 0.0).rgb;
@@ -260,9 +302,39 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             cloth_radiance += CLOTH_ALBEDO * sky.irradiance;
         }
     }
-    radiance += pigment_transmitted * cloth_radiance * bed_fill * diffuse_visibility;
-    let reflected_bed = fresnel * cloth_radiance * bed.visibility;
-    radiance += mix(reflected_room, reflected_bed, bed.coverage) * pbr.specular_occlusion;
+    // Broad indirect return from the canopy, room and light-coloured rail
+    // surrounds. This retains the red/blue channels in the shadowed hemisphere
+    // where the saturated green cloth reflects very little of either.
+    let fill = fixture_flux * vec3<f32>(0.0105, 0.0098, 0.0085) * smoothstep(0.04, 0.74, height_radii);
+    radiance += pigment_transmitted * (cloth_radiance * bed_fill + fill) * diffuse_visibility;
+    let reflected_bed = fresnel * cloth_radiance * bed.visibility * 1.4;
+    var reflection = mix(reflected_room, reflected_bed, bed.coverage);
+    // First-bounce proxy for adjacent balls. Fade both the silhouette and
+    // occlusion before a neighbour leaves the list, including during a break.
+    var visibility = 1.0;
+    let footprint = clamp(length(ray.dx) + length(ray.dy), 0.004, 0.48);
+    for (var i = 3; i >= 0; i--) {
+        let sphere = resin.nearby[i];
+        if sphere.w <= 0.0 { continue; }
+        let delta = sphere.xyz - p;
+        let along = dot(delta, r);
+        let fade = 1.0 - smoothstep(3.0, 6.0, length(sphere.xyz - centre) / radius);
+        let toward = saturate(dot(n, normalize(delta)));
+        let solid = radius * radius / max(dot(delta,delta), radius * radius);
+        visibility *= 1.0 - 0.79 * toward * solid * fade;
+        let gap = length(delta - r * along) / radius;
+        let w = clamp(0.27 * footprint * along / radius, 0.015, 0.55);
+        let cover = fade * (1.0 - smoothstep(1.0-w, 1.0+w, gap)) * step(0.0, along);
+        let normal = ((along - radius * sqrt(saturate(1.0 - gap * gap))) * r - delta) / radius;
+        let tint = resin.pigments[i].rgb * (0.10 + 0.89 * saturate(normal.y));
+        let other = fresnel * tint * (fixture_flux * 0.10 + room_irradiance);
+        reflection = mix(reflection, other, cover);
+    }
+    radiance = radiance * visibility + reflection * pbr.specular_occlusion;
+    // A soft wrap above the equator and a deeper contact region make the
+    // tinted phenolic shell legible even at playing distance.
+    radiance *= mix(0.99, 1.59, smoothstep(-0.24, 0.48, mesh_normal.y));
+    radiance *= mix(0.46, 1.0, smoothstep(0.0, 0.18, height_radii));
 
     var out: FragmentOutput;
     out.color = main_pass_post_lighting_processing(pbr, vec4<f32>(radiance * bindings::view.exposure, 1.0));

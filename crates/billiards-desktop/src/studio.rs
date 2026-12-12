@@ -31,6 +31,65 @@ pub struct Ceiling;
 #[derive(Component)]
 pub struct NoShadowTree;
 
+/// A 2.3 m tournament canopy. Match the strip apertures in resin_ball.wesl.
+fn tournament_light(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    let frame = materials.add(StandardMaterial {
+        base_color: Color::srgb_u8(32, 35, 38),
+        metallic: 0.45,
+        perceptual_roughness: 0.3,
+        ..default()
+    });
+    let opal = materials.add(StandardMaterial {
+        emissive: LinearRgba::rgb(15800., 15300., 14600.),
+        ..default()
+    });
+    let cube = meshes.add(Cuboid::default());
+    commands
+        .spawn((
+            Fixture,
+            Transform::from_xyz(0., FIXTURE_HEIGHT_M, 0.),
+            Visibility::Inherited,
+        ))
+        .with_children(|root| {
+            let mut bar = |pos, size, mat: &Handle<StandardMaterial>| {
+                root.spawn((
+                    Mesh3d(cube.clone()),
+                    MeshMaterial3d(mat.clone()),
+                    NotShadowCaster,
+                    Transform::from_translation(pos).with_scale(size),
+                ));
+            };
+            for z in [-0.63, 0.63] {
+                bar(Vec3::new(0., 0.03, z), Vec3::new(2.34, 0.06, 0.085), &frame);
+                bar(
+                    Vec3::new(0., -0.0025, z),
+                    Vec3::new(2.28, 0.005, 0.028),
+                    &opal,
+                );
+                for x in [-0.85, 0.85] {
+                    let h = ROOM_H - FIXTURE_HEIGHT_M;
+                    bar(Vec3::new(x, h * 0.5, z), Vec3::new(0.006, h, 0.006), &frame);
+                }
+            }
+            for x in [-1., -0.5, 0., 0.5, 1.] {
+                bar(
+                    Vec3::new(x, 0.025, 0.),
+                    Vec3::new(0.101, 0.05, 1.18),
+                    &frame,
+                );
+                bar(
+                    Vec3::new(x, -0.0025, 0.),
+                    Vec3::new(0.040, 0.005, 0.80),
+                    &opal,
+                );
+            }
+        });
+}
+
 pub fn spawn(
     mut commands: Commands,
     server: Res<AssetServer>,
@@ -51,25 +110,17 @@ pub fn spawn(
         ..default()
     });
 
-    commands.spawn((
-        Fixture,
-        NoShadowTree,
-        WorldAssetRoot(
-            server.load(GltfAssetLabel::Scene(0).from_asset("models/training-luminaire.glb")),
-        ),
-        Transform::from_xyz(0.0, FIXTURE_HEIGHT_M, 0.0),
-    ));
+    tournament_light(&mut commands, &mut meshes, &mut materials);
 
-    // Twin overhead tournament RectLights aligned with the fixture diffusers.
-    // Crisp neutral-daylight LED bars illuminate the table bed evenly from corner
-    // to corner and sculpt sleek linear specular reflections across flat rails and balls.
-    for z in [-0.17, 0.17] {
+    // Two broad emitter proxies integrate the seven physical strips on the cloth.
+    // Smooth resin resolves each aperture separately in the reflection pass.
+    for z in [-0.39, 0.39] {
         commands.spawn((
             RectLight {
                 color: Color::srgb_u8(255, 252, 246),
                 intensity: 9200.0,
-                width: 1.92,
-                height: 0.085,
+                width: 2.28,
+                height: 0.30,
                 range: 4.4,
             },
             Transform::from_xyz(0.0, FIXTURE_HEIGHT_M - 0.005, z)
@@ -100,11 +151,11 @@ pub fn spawn(
 
     let color_grading = ColorGrading::with_identical_sections(
         ColorGradingGlobal {
-            post_saturation: 1.04,
+            post_saturation: 1.11,
             ..default()
         },
         ColorGradingSection {
-            contrast: 1.05,
+            contrast: 1.032,
             ..default()
         },
     );
@@ -399,7 +450,7 @@ fn room(
 
     // Refined calm architectural mineral-stone plaster walls (never bright milky fog).
     let plaster = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.84, 0.85, 0.87),
+        base_color: Color::srgb(0.53, 0.56, 0.60),
         base_color_texture: Some(plaster_color.clone()),
         normal_map_texture: Some(plaster_normal.clone()),
         metallic_roughness_texture: Some(plaster_orm.clone()),

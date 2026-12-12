@@ -1,6 +1,7 @@
 # Rust
 /target/
 **/*.rs.bk
+*.player.ron
 *.pdb
 
 # Python (art baking & visual QA scripts)

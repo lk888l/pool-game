@@ -61,6 +61,9 @@ fn rendering_cadence_does_not_change_the_report_or_resting_positions() {
         let mut app = host(catalog(), TrainingRules, steps);
         shoot(&mut app, 1.6);
         let report = finish_shot(&mut app);
+        // Only the object ball reaches a cushion on this line.
+        assert_eq!(report.first_cue_rail_mps, None);
+        assert!(report.cue_path_m > 0.80);
         assert!(
             report
                 .facts
@@ -98,6 +101,7 @@ fn reset_replaces_live_bodies_and_cancels_unconsumed_input() {
     {
         let mut session = app.world_mut().resource_mut::<Session>();
         session.reset();
+        assert!(session.reset_pending());
         assert!(session.shoot(shot));
         session.reset();
         assert!(!session.shoot(ShotCommand {
@@ -114,11 +118,14 @@ fn reset_replaces_live_bodies_and_cancels_unconsumed_input() {
     let session = app.world().resource::<Session>();
     let sim = app.world().resource::<SimState>();
     assert_eq!(session.phase(), SessionPhase::Ready);
+    assert!(!session.reset_pending());
     assert!(session.last_report().is_none());
     assert!(!sim.moving && sim.facts.is_empty());
     for initial in &session.setup().practice.balls {
         let b = &sim.balls[&initial.id];
         assert!((b.position - initial.position).length() < 1e-5);
+        assert_eq!(b.previous_position, b.position);
+        assert_eq!(b.previous_rotation, b.rotation);
         assert_eq!(b.velocity, Point::default());
         assert_eq!(b.angular_velocity, [0.0; 3]);
         assert!(!b.pocketed);
@@ -233,4 +240,83 @@ fn extra_balls_alternate_cloth_and_custom_rules_use_the_public_session() {
         durations[1] < durations[0],
         "higher rolling resistance must shorten this shot"
     );
+}
+
+#[test]
+fn tuning_preserves_the_layout_and_only_changes_following_strokes() {
+    let mut app = host(catalog(), TrainingRules, 4);
+    let mut session = app.world_mut().resource_mut::<Session>();
+    assert!(session.select(2));
+    let original = session.original_cloth();
+    let mut dead = original.clone();
+    dead.rail_restitution = 0.40;
+    let generation = session.generation();
+    assert!(session.set_cloth(dead.clone()));
+    assert_eq!(session.generation(), generation);
+    assert_eq!(session.original_cloth(), original);
+    app.update();
+    shoot(&mut app, 2.);
+    assert!(
+        !app.world_mut()
+            .resource_mut::<Session>()
+            .set_cloth(original.clone())
+    );
+    let first = finish_shot(&mut app);
+    let before = app.world().resource::<SimState>().balls["cue"].clone();
+    let mut session = app.world_mut().resource_mut::<Session>();
+    assert!(session.set_cloth(original));
+    assert_eq!(session.last_report(), Some(&first));
+    app.update();
+    let after = &app.world().resource::<SimState>().balls["cue"];
+    assert_eq!(before.position, after.position);
+    assert_eq!(before.rotation, after.rotation);
+
+    // Same starting pose, no reset between changing calibration and shooting.
+    app.world_mut().resource_mut::<Session>().reset();
+    app.update();
+    shoot(&mut app, 2.);
+    let second = finish_shot(&mut app);
+    let [in_soft, out_soft] = first.first_cue_rail_mps.unwrap();
+    let [in_default, out_default] = second.first_cue_rail_mps.unwrap();
+    println!(
+        "2 m/s bank with soft rail: {in_soft:.3} -> {out_soft:.3} m/s, path {:.3} m",
+        first.cue_path_m
+    );
+    println!(
+        "2 m/s bank with default rail: {in_default:.3} -> {out_default:.3} m/s, path {:.3} m",
+        second.cue_path_m
+    );
+    assert_eq!(in_soft, in_default);
+    assert!(0.0 < out_soft && out_soft < out_default && out_default < in_default);
+    assert!(first.cue_path_m < second.cue_path_m);
+    let end = app.world().resource::<SimState>().balls["cue"].position;
+    assert!((before.position - end).length() > 0.05);
+    assert_ne!(first.facts, second.facts);
+    app.world_mut().resource_mut::<Session>().reset();
+    app.update();
+    assert!(app.world_mut().resource_mut::<Session>().set_cloth(dead));
+    shoot(&mut app, 2.);
+    assert_eq!(finish_shot(&mut app), first);
+}
+
+#[test]
+fn full_tv_rack_breaks_and_settles_without_losing_a_ball() {
+    let mut app = host(catalog(), TrainingRules, 8);
+    assert!(app.world_mut().resource_mut::<Session>().select(3));
+    app.update();
+    shoot(&mut app, 4.5);
+    let report = finish_shot(&mut app);
+    let contacts = report
+        .facts
+        .iter()
+        .filter(|f| matches!(f.kind, FactKind::BallContact { .. }))
+        .count();
+    assert!(contacts >= 15, "only {contacts} contacts across the rack");
+    let sim = app.world().resource::<SimState>();
+    assert_eq!(sim.balls.len(), 16);
+    for ball in sim.balls.values() {
+        assert_eq!(ball.velocity, Point::default());
+        assert_eq!(ball.angular_velocity, [0.; 3]);
+        assert!(ball.position.x.abs() < 1.35 && ball.position.z.abs() < 0.72);
+    }
 }

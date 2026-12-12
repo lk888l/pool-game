@@ -6,12 +6,11 @@ use bevy::{
 };
 use billiards_domain::Point;
 use billiards_game::Session;
-use billiards_sim::SimState;
 
 /// Near-field occlusion of the overhead luminaire strips, which do not cast
 /// shadow maps. Provides the unmistakable tight contact shadow right at the
 /// ball-to-cloth tangent point plus a soft broadcast multi-light penumbra,
-/// complementing the spotlight shadow map, GTAO, and screen-space contact shadows.
+/// complementing the spotlight shadow map.
 #[derive(Resource)]
 pub struct ContactPatches {
     disc: Handle<Mesh>,
@@ -25,14 +24,14 @@ impl ContactPatches {
         // the Liber Win 8848 napped Merino wool cloth without looking harsh.
         const TINT: [f32; 3] = [0.003, 0.019, 0.006];
         let mut positions = vec![[0.0, 0.0, 0.0]];
-        let mut colors = vec![[TINT[0], TINT[1], TINT[2], 0.78]];
+        let mut colors = vec![[TINT[0], TINT[1], TINT[2], 0.94]];
         let mut indices = Vec::new();
         for (i, (radius, opacity)) in [
-            (0.16, 0.72),
-            (0.32, 0.52),
-            (0.50, 0.28),
-            (0.70, 0.11),
-            (0.88, 0.028),
+            (0.16, 0.84),
+            (0.32, 0.70),
+            (0.50, 0.46),
+            (0.70, 0.19),
+            (0.88, 0.038),
             (1.0, 0.0),
         ]
         .into_iter()
@@ -82,31 +81,34 @@ impl ContactPatches {
 }
 
 #[derive(Component)]
-pub struct BallShade(pub String);
+pub struct BallShade(pub Entity);
 
 #[derive(Resource)]
 pub struct PocketMouths(pub Vec<Point>);
 
 pub fn update_ball_shades(
-    sim: Res<SimState>,
     session: Res<Session>,
     mouths: Res<PocketMouths>,
+    poses: Query<&Transform, Without<BallShade>>,
     mut shades: Query<(&BallShade, &mut Transform, &mut Visibility)>,
 ) {
     let table = &session.setup().table;
     for (shade, mut transform, mut visibility) in &mut shades {
-        let Some(ball) = sim.balls.get(&shade.0) else {
+        // Read the interpolated render pose so the shadow cannot lead the ball.
+        let Ok(ball) = poses.get(shade.0) else {
+            *visibility = Visibility::Hidden;
             continue;
         };
-        let p = ball.position;
+        let p = Point::new(ball.translation.x, ball.translation.z);
         // Let the contact patch contract at the cutout so it never spans a pocket.
         let gap = mouths
             .0
             .iter()
             .map(|&center| (center - p).length())
             .fold(f32::INFINITY, f32::min);
-        let radius = (gap - table.ball_radius_m * 1.95).clamp(0.0, table.ball_radius_m * 1.90);
-        *visibility = if ball.pocketed || radius < 0.001 {
+        let radius = (gap - table.ball_radius_m * 1.95).clamp(0.0, table.ball_radius_m * 2.03);
+        *visibility = if ball.translation.y < table.height_m + table.ball_radius_m || radius < 0.001
+        {
             Visibility::Hidden
         } else {
             Visibility::Inherited

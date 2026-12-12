@@ -1,4 +1,4 @@
-use billiards_domain::{BallRole, Catalog, Point};
+use billiards_domain::{BallFriction, BallRole, Catalog, Point};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -15,17 +15,21 @@ fn default_equipment_and_practices() {
     let ids: Vec<_> = (0..catalog.practice_count())
         .map(|i| catalog.setup(i).unwrap().practice.id)
         .collect();
-    assert_eq!(ids, ["straight", "cut", "cushion"]);
+    assert_eq!(ids, ["straight", "cut", "cushion", "rack", "spread"]);
     assert!(catalog.setup(catalog.practice_count()).is_none());
     let setup = catalog.setup(0).unwrap();
     let t = &setup.table;
     assert_eq!((t.length_m, t.width_m, t.height_m), (2.540, 1.270, 0.798));
     assert_eq!((t.ball_radius_m * 2.0, t.ball_mass_kg), (0.05715, 0.165));
     assert_eq!((t.corner_mouth_m, t.side_mouth_m), (0.084, 0.087));
-    assert_eq!(setup.cloth.rail_restitution, 0.85);
+    assert_eq!(setup.cloth.rail_restitution, 0.81);
+    assert_eq!(setup.cloth.rail_restitution_drop, 0.22);
+    assert_eq!(setup.cloth.rail_friction, 0.30);
+    assert_eq!(setup.cloth.rail_roll_loss_scale, 1.0);
+    assert_eq!(setup.cloth.ball_friction, BallFriction::Alciatore);
     for index in 0..catalog.practice_count() {
         let practice = catalog.setup(index).unwrap().practice;
-        assert_eq!(practice.balls.len(), 2);
+        assert_eq!(practice.balls.len(), if index < 3 { 2 } else { 16 });
         assert_eq!(
             practice
                 .balls
@@ -35,6 +39,23 @@ fn default_equipment_and_practices() {
             1
         );
         assert!((practice.aim.length() - 1.0).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn rail_roll_loss_scale_accepts_only_the_supported_range() {
+    let mut cloth = Catalog::load(assets().join("catalog.ron"))
+        .unwrap()
+        .setup(0)
+        .unwrap()
+        .cloth;
+    for value in [0.1, 0.5, 2.0] {
+        cloth.rail_roll_loss_scale = value;
+        cloth.validate().unwrap();
+    }
+    for value in [0.09, 2.01, f32::NAN, f32::INFINITY] {
+        cloth.rail_roll_loss_scale = value;
+        assert!(cloth.validate().is_err(), "unexpectedly accepted {value}");
     }
 }
 
@@ -174,7 +195,15 @@ fn ordered_practices_resolve_their_own_equipment_and_allow_single_cue() {
     fixture.replace("t2", "chinese-nine-foot", "second-table");
     fixture.replace("t2", "2.540", "2.600");
     fixture.replace("c2", "chinese-cloth", "second-cloth");
-    fixture.replace("c2", "0.85", "0.75");
+    fixture.replace("c2", "rail_restitution: 0.81", "rail_restitution: 0.75");
+    fixture.replace("c2", "rail_restitution_drop: 0.22,", "");
+    fixture.replace("c2", "rail_friction: 0.30,", "");
+    fixture.replace("c2", "rail_roll_loss_scale: 1.0,", "");
+    fixture.replace("c2", "ball_friction: Alciatore,", "");
+    fixture.replace("c2", "ball_friction_scale: 0.92,", "");
+    fixture.replace("c2", "ball_restitution_drop: 0.035,", "");
+    fixture.replace("c2", "spin_decel_rad_s2: 7.5,", "");
+    fixture.replace("c2", "impact_range_mps: (0.8, 4.5),", "");
     fixture.replace("p2", "chinese-nine-foot", "second-table");
     fixture.replace("p2", "chinese-cloth", "second-cloth");
     fixture.replace("p2", r#""straight""#, r#""one-ball""#);
@@ -190,6 +219,14 @@ fn ordered_practices_resolve_their_own_equipment_and_allow_single_cue() {
     let catalog = fixture.load().unwrap();
     let one = catalog.setup(0).unwrap();
     assert_eq!(one.practice.balls.len(), 1);
+    assert_eq!(one.cloth.rail_restitution_drop, 0.0);
+    assert_eq!(one.cloth.rail_friction, 0.0);
+    assert_eq!(one.cloth.rail_roll_loss_scale, 1.0);
+    assert_eq!(one.cloth.ball_friction_scale, 1.0);
+    assert_eq!(one.cloth.ball_restitution_drop, 0.0);
+    assert_eq!(one.cloth.spin_decel_rad_s2, 10.9);
+    assert_eq!(one.cloth.impact_range_mps, [2.0, 5.0]);
+    assert_eq!(one.cloth.ball_friction, BallFriction::Frictionless);
     assert_eq!(
         (one.table.length_m, one.cloth.rail_restitution),
         (2.6, 0.75)
@@ -198,7 +235,7 @@ fn ordered_practices_resolve_their_own_equipment_and_allow_single_cue() {
     assert_eq!(two.practice.balls.len(), 2);
     assert_eq!(
         (two.table.length_m, two.cloth.rail_restitution),
-        (2.54, 0.85)
+        (2.54, 0.81)
     );
 }
 
@@ -226,7 +263,14 @@ fn rejects_ambiguous_or_missing_content_with_context() {
         ("p", "x: -0.64", "x: 3.0", "on the cloth"),
         ("p", "x: 1.0", "x: 0.0", "aim"),
         ("t", "0.084", "0.05", "pocket mouths"),
-        ("c", "0.85", "1.2", "restitution"),
+        ("c", "0.81", "1.2", "restitution"),
+        ("c", "0.22", "0.82", "rail restitution drop"),
+        ("c", "0.30", "-0.1", "rail friction"),
+        ("c", "0.035", "0.99", "ball restitution drop"),
+        ("c", "0.92", "-0.1", "ball friction scale"),
+        ("c", "7.5", "0.0", "spin deceleration"),
+        ("c", "(0.8, 4.5)", "(4.5, 0.8)", "impact speed range"),
+        ("c", "(0.8, 4.5)", "(0.8, 0.8)", "impact speed range"),
         ("c", "0.20", "NaN", "finite"),
         ("catalog.ron", r#"["p"]"#, "[]", "include a practice"),
         (

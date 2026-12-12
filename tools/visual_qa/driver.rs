@@ -19,7 +19,9 @@ impl Plugin for VisualReview {
     fn build(&self, app: &mut App) {
         app.insert_resource(WinitSettings::continuous())
             .init_resource::<Review>()
-            .add_systems(Update, input.before(controls::read_input))
+            // Inject a single frame of input after the platform events, before
+            // both the settings UI and the normal cue controls can consume it.
+            .add_systems(PreUpdate, input.after(bevy::input::InputSystems))
             .add_systems(Update, review_view.after(scene::update_view))
             .add_systems(Last, release_pointer);
         if app.world().resource::<Review>().mode == "views" {
@@ -31,7 +33,10 @@ impl Plugin for VisualReview {
 
 fn advance_view_clock(mut main: ResMut<MainWorld>, pipelines: Res<PipelineCache>) {
     // The HUD can already render while the table and ball pipelines are still compiling.
-    if pipelines.pipelines().next().is_some() && pipelines.waiting_pipelines().next().is_none() {
+    if main.resource::<Review>().full_size
+        && pipelines.pipelines().next().is_some()
+        && pipelines.waiting_pipelines().next().is_none()
+    {
         let dt = main.resource::<Time<Real>>().delta_secs();
         main.resource_mut::<Review>().elapsed += dt.min(1. / 30.);
     }
@@ -49,6 +54,7 @@ enum Stage {
 
 #[derive(Resource)]
 struct Review {
+    full_size: bool,
     mode: String,
     output: PathBuf,
     elapsed: f32,
@@ -63,6 +69,7 @@ struct Review {
 impl Default for Review {
     fn default() -> Self {
         Self {
+            full_size: false,
             mode: std::env::var("BILLIARDS_QA_MODE").unwrap(),
             output: std::env::var_os("BILLIARDS_QA_OUT").unwrap().into(),
             elapsed: 0.,
@@ -109,6 +116,16 @@ fn input(
     mut exit: MessageWriter<AppExit>,
 ) {
     let dt = time.delta_secs();
+    review.full_size = window.0.resolution.physical_size() == UVec2::new(1920, 1080);
+    if !review.full_size {
+        // Never include minimized/small-window samples in the 1080p measurements.
+        if review.mode == "bench" {
+            review.samples.clear();
+            review.elapsed = 0.;
+            review.stage = Stage::Load;
+        }
+        return;
+    }
     window.0.focused = true;
     window.1.grab_mode = CursorGrabMode::Locked;
     controls.engaged = true;
@@ -128,6 +145,14 @@ fn input(
             ("nap-against", 16.5),
             ("resin-ball", 19.5),
             ("resin-cue", 21.0),
+            ("snooker", 22.0),
+            ("snooker-detail", 22.55),
+            ("american", 23.5),
+            ("settings", 25.0),
+            ("mouse", 26.0),
+            ("spread", 28.0),
+            ("rack", 29.5),
+            ("rack-detail", 31.0),
         ]
         .get(review.snapshots)
             && elapsed > *at
@@ -135,7 +160,24 @@ fn input(
             frame(&mut commands, &review, (*name).to_string());
             review.snapshots += 1;
         }
-        if elapsed > 21.5 && review.output.join("resin-cue.rgba").exists() {
+        for (time, key) in [
+            (21.65, KeyCode::KeyC),
+            (22.75, KeyCode::KeyC),
+            (23.75, KeyCode::KeyC),
+            (24.15, KeyCode::F2),
+            (25.2, KeyCode::Tab),
+            (25.6, KeyCode::Tab),
+            (26.4, KeyCode::Escape),
+            (26.8, KeyCode::Digit5),
+            (28.4, KeyCode::Digit4),
+        ] {
+            if elapsed >= time && review.timer < time {
+                keys.reset(key);
+                keys.press(key);
+            }
+        }
+        review.timer = elapsed;
+        if elapsed > 31.5 && review.output.join("rack-detail.rgba").exists() {
             exit.write(AppExit::Success);
         }
         return;
@@ -160,7 +202,118 @@ fn input(
     if review.elapsed < 8. {
         return;
     }
-    assert_eq!(window.0.resolution.physical_size(), UVec2::new(1920, 1080));
+    if review.mode == "calibrate" {
+        // Use the same keys as a player. Compare the default and a softer
+        // cushion without editing any data file or invoking the solver directly.
+        controls.overview = true;
+        keys.reset_all();
+        match review.stage {
+            Stage::Load => {
+                keys.press(KeyCode::Digit3);
+                review.stage = Stage::Aim;
+                review.timer = 0.;
+            }
+            Stage::Aim if review.timer > 0.6 => {
+                keys.press(KeyCode::KeyT);
+                review.stage = Stage::Observe;
+                review.timer = 0.;
+            }
+            Stage::Observe => {
+                if let Some(report) = session.last_report() {
+                    assert_eq!(report.command.speed_mps, 2.0);
+                    let rebound = session.setup().cloth.rail_restitution;
+                    let default = session.original_cloth().rail_restitution;
+                    assert!((rebound - [default, default - 0.02][review.layout]).abs() < 1e-5);
+                    println!("QA calibration {rebound:.3}: {report:?}");
+                    if review.layout == 0 {
+                        keys.press(KeyCode::F2);
+                        review.stage = Stage::Backswing;
+                    } else {
+                        frame(&mut commands, &review, "bank-softer".to_owned());
+                        review.stage = Stage::Finish;
+                    }
+                    review.timer = 0.;
+                } else {
+                    assert!(review.timer < 20., "bank did not settle");
+                }
+            }
+            Stage::Backswing if review.timer > 0.75 => {
+                match review.snapshots {
+                    0 => frame(&mut commands, &review, "bank-default".to_owned()),
+                    1..=4 => keys.press(KeyCode::ArrowLeft),
+                    _ => {
+                        keys.press(KeyCode::F2);
+                        review.stage = Stage::Strike;
+                    }
+                }
+                review.snapshots += 1;
+                review.timer = 0.;
+            }
+            Stage::Strike => {
+                keys.press(KeyCode::KeyR);
+                review.layout += 1;
+                review.stage = Stage::Aim;
+                review.timer = 0.;
+            }
+            Stage::Finish if review.timer > 1. => {
+                exit.write(AppExit::Success);
+            }
+            _ => {}
+        }
+        return;
+    }
+    if review.mode == "break" {
+        controls.overview = true;
+        match review.stage {
+            Stage::Load => {
+                assert!(session.select(3));
+                assert_eq!(session.setup().practice.id, "rack");
+                keys.reset_all();
+                review.stage = Stage::Aim;
+                review.timer = 0.;
+            }
+            Stage::Aim if review.timer > 1.5 => {
+                keys.press(KeyCode::ShiftLeft);
+                keys.press(KeyCode::KeyT);
+                review.stage = Stage::Observe;
+                review.timer = 0.;
+            }
+            Stage::Observe => {
+                keys.release(KeyCode::ShiftLeft);
+                keys.release(KeyCode::KeyT);
+                if review.snapshots < 30 && review.timer >= review.snapshots as f32 * 0.08 {
+                    frame(
+                        &mut commands,
+                        &review,
+                        format!("break-{:02}", review.snapshots),
+                    );
+                    review.snapshots += 1;
+                }
+                if let Some(report) = session.last_report() {
+                    assert_eq!(report.command.speed_mps, 4.5);
+                    let hits = report
+                        .facts
+                        .iter()
+                        .filter(|fact| matches!(fact.kind, FactKind::BallContact { .. }))
+                        .count();
+                    assert!(hits >= 12, "incomplete break: {report:?}");
+                    println!(
+                        "QA break: {hits} ball contacts, last event {:?}",
+                        report.facts.last()
+                    );
+                    review.stage = Stage::Finish;
+                    review.timer = 0.;
+                } else {
+                    assert!(review.timer < 40., "break did not settle");
+                }
+            }
+            Stage::Finish if review.timer > 1. => {
+                exit.write(AppExit::Success);
+            }
+            _ => {}
+        }
+        return;
+    }
     match review.stage {
         Stage::Load => {
             let layout = review.layout;
@@ -188,7 +341,8 @@ fn input(
                 );
                 review.snapshots += 1;
             }
-            if phase >= 1. {
+            // Let the real-time aiming filter settle before locking the view.
+            if review.timer >= 1.80 {
                 review.timer = 0.;
                 review.stage = Stage::Backswing;
             }
@@ -292,7 +446,8 @@ fn input(
 fn review_view(
     review: Res<Review>,
     session: Res<Session>,
-    mut camera: Single<&mut Transform, With<Camera3d>>,
+    mut camera: Single<(&mut Transform, &mut Projection), With<Camera3d>>,
+    mut saved_fov: Local<Option<f32>>,
 ) {
     let position = if review.mode == "views" {
         match review.elapsed {
@@ -302,7 +457,12 @@ fn review_view(
             e if (10.0..11.5).contains(&e) => {
                 Some((Vec3::new(0.84, 1.20, 0.27), Vec3::new(1.27, 0.798, 0.635)))
             }
-            e if e >= 17.5 => {
+            e if (22.25..22.75).contains(&e) => Some((
+                Vec3::new(-0.894, 0.994, 0.090),
+                Vec3::new(-0.777, 0.838, 0.0),
+            )),
+            e if e >= 30.0 => Some((Vec3::new(0.37, 1.03, 0.175), Vec3::new(0.735, 0.83, 0.))),
+            e if (17.5..21.5).contains(&e) => {
                 let (role, offset) = if e < 20.25 {
                     (BallRole::Object, Vec3::new(0.123, 0.047, 0.054))
                 } else {
@@ -319,13 +479,15 @@ fn review_view(
                 let at = Vec3::new(p.x, setup.table.height_m + setup.table.ball_radius_m, p.z);
                 Some((at + offset, at))
             }
-            e if e >= 13.5 => {
+            e if (13.5..17.5).contains(&e) => {
                 // Inspect the same patch of cloth at matching grazing angles.
                 let at = Vec3::new(0., 0.801, -0.045);
                 let sign = if e < 15.5 { -1. } else { 1. };
                 Some((at + Vec3::new(sign * 1.12, 0.18, sign * 0.16), at))
             }
-            e if e >= 11.5 => Some((Vec3::new(-2.8, 1.26, 2.65), Vec3::new(0., 0.55, 0.))),
+            e if (11.5..13.5).contains(&e) => {
+                Some((Vec3::new(-2.8, 1.26, 2.65), Vec3::new(0., 0.55, 0.)))
+            }
             _ => None,
         }
     } else if review.mode == "shots" && review.layout >= 3 {
@@ -333,7 +495,17 @@ fn review_view(
     } else {
         None
     };
+    if (position.is_some() || saved_fov.is_some())
+        && let Projection::Perspective(perspective) = &mut *camera.1
+    {
+        if position.is_some() {
+            saved_fov.get_or_insert(perspective.fov);
+            perspective.fov = 46.0_f32.to_radians();
+        } else if let Some(fov) = saved_fov.take() {
+            perspective.fov = fov;
+        }
+    }
     if let Some((eye, at)) = position {
-        **camera = Transform::from_translation(eye).looking_at(at, Vec3::Y);
+        *camera.0 = Transform::from_translation(eye).looking_at(at, Vec3::Y);
     }
 }

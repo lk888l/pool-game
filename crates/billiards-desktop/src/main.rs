@@ -1,8 +1,12 @@
+mod ball_set;
 mod controls;
+mod cue;
 mod hud;
 mod mesh;
 mod occlusion;
+mod panel;
 mod scene;
+mod settings;
 mod shaders;
 mod studio;
 mod surface;
@@ -35,11 +39,11 @@ fn bundled_file(name: &str) -> PathBuf {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let catalog = Catalog::load(
-        std::env::args_os()
-            .nth(1)
-            .map_or_else(|| bundled_file("catalog.ron"), PathBuf::from),
-    )?;
+    let path = std::env::args_os()
+        .nth(1)
+        .map_or_else(|| bundled_file("catalog.ron"), PathBuf::from);
+    let catalog = Catalog::load(&path)?;
+    let player = settings::Settings::load(&path);
     // Exercise catalogs can live anywhere. The renderer's models and textures
     // travel together with the installed desktop content.
     let visuals_file = bundled_file("table-visuals.ron");
@@ -50,11 +54,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         title: "中式台球训练".into(),
         resolution: (1280, 800).into(),
         present_mode: bevy::window::PresentMode::AutoVsync,
+        // Prefer a short presentation queue when aligning a fine cut.
+        desired_maximum_frame_latency: std::num::NonZeroU32::new(1),
         ..default()
     };
     window.set_maximized(true);
     App::new()
         .insert_resource(skins)
+        .insert_resource(player)
         .add_plugins(
             DefaultPlugins
                 .set(AssetPlugin {
@@ -78,15 +85,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .add_systems(
             Update,
             (
+                panel::input,
                 controls::read_input,
                 scene::update_table,
                 scene::spawn_balls,
                 scene::update_balls,
+                scene::update_reflections,
                 occlusion::update_ball_shades,
                 scene::update_view,
+                cue::select,
                 studio::disable_tree_shadows,
                 studio::fixture_visibility,
                 hud::refresh,
+                panel::refresh,
             )
                 .chain(),
         )

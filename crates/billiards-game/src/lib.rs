@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use bevy::prelude::*;
-use billiards_domain::{BallRole, Catalog, FactKind, Setup, ShotCommand, ShotFact};
+use billiards_domain::{BallRole, Catalog, ClothSpec, FactKind, Setup, ShotCommand, ShotFact};
 use billiards_sim::{SimControl, SimSet, SimState, SimulationPlugin};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +18,11 @@ pub struct ShotReport {
     pub command: ShotCommand,
     /// In fixed-step order. Ticks are relative to this shot.
     pub facts: Vec<ShotFact>,
+    /// Sum of tick-to-tick displacements on the cloth, excluding pocket descent.
+    pub cue_path_m: f32,
+    /// Total speeds bracketing the cue ball's first cushion contact. Includes
+    /// motion along the rail, so their ratio is not the normal restitution.
+    pub first_cue_rail_mps: Option<[f32; 2]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,12 +95,38 @@ impl Session {
         &self.setup
     }
 
+    /// The catalog remains the source of defaults even after interactive tuning.
+    pub fn original_cloth(&self) -> ClothSpec {
+        self.catalog
+            .setup(self.index)
+            .expect("active practice")
+            .cloth
+    }
+
+    /// Keep the current layout, orientation and report. The simulator receives
+    /// the calibration with the next command, never halfway through a shot.
+    pub fn set_cloth(&mut self, cloth: ClothSpec) -> bool {
+        if self.phase == SessionPhase::InMotion
+            || cloth.id != self.setup.cloth.id
+            || cloth.validate().is_err()
+        {
+            return false;
+        }
+        self.setup.cloth = cloth;
+        true
+    }
+
     pub fn phase(&self) -> SessionPhase {
         self.phase
     }
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Until the next fixed tick, the published poses still belong to the old layout.
+    pub fn reset_pending(&self) -> bool {
+        self.reset_pending
     }
 
     pub fn last_report(&self) -> Option<&ShotReport> {
@@ -193,7 +224,10 @@ fn submit<R: RuleSet>(
         session.active_shot = Some(ShotReport {
             command,
             facts: Vec::new(),
+            cue_path_m: 0.,
+            first_cue_rail_mps: None,
         });
+        control.set_cloth(session.setup.cloth.clone());
         control.strike(command);
     }
 }
@@ -203,9 +237,40 @@ fn collect<R: RuleSet>(
     sim: Res<SimState>,
     mut rules: ResMut<Rules<R>>,
 ) {
+    let session = &mut *session;
     let Some(report) = &mut session.active_shot else {
         return;
     };
+    if let Some(cue) = session
+        .setup
+        .practice
+        .balls
+        .iter()
+        .find(|b| b.role == BallRole::Cue)
+        && let Some(pose) = sim.balls.get(&cue.id)
+    {
+        if report.first_cue_rail_mps.is_none()
+            && !pose.pocketed
+            && let Some(impact) = sim.facts.iter().find(|event|
+                matches!(&event.kind, FactKind::RailContact { ball, .. } if *ball == cue.id))
+        {
+            // A strike against a frozen rail can rebound in the very first
+            // tick. The preceding snapshot then still shows the ball at rest.
+            let incoming = if impact.tick == 1 {
+                report.command.speed_mps
+            } else {
+                pose.previous_velocity.length()
+            };
+            report.first_cue_rail_mps = Some([incoming, pose.velocity.length()]);
+        }
+        if !pose.pocketed
+            || sim.facts.iter().any(
+                |event| matches!(&event.kind, FactKind::Pocketed { ball, .. } if *ball == cue.id),
+            )
+        {
+            report.cue_path_m += (pose.position - pose.previous_position).length();
+        }
+    }
     report.facts.extend_from_slice(&sim.facts);
     if sim
         .facts
