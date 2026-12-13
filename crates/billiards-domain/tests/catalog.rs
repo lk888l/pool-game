@@ -101,10 +101,33 @@ fn shared_geometry_has_open_mouths_rounded_shoulders_and_deeper_capture() {
         };
         assert!(((pocket.mouth[1] - pocket.mouth[0]).length() - width).abs() < 1e-5);
         assert!((pocket.outward.length() - 1.0).abs() < 1e-6);
+        let across = (pocket.mouth[1] - pocket.mouth[0]) * (1. / width);
+        let side = i == 1 || i == 4;
+        let expected_angle: f32 = if side { 0. } else { 1. };
+        let edge = pocket.shelf_edge;
+        assert!((edge.half_width * 2. - if side { 0.0976 } else { 0.084 }).abs() < 0.001);
         for j in 0..2 {
-            let tunnel = pocket.capture[j] - pocket.mouth[j];
+            let tunnel = pocket.capture[j] - edge.ends[j];
             assert!(tunnel.dot(pocket.outward) > table.ball_radius_m);
-            assert!(cross(tunnel, pocket.outward).abs() < 1e-6);
+            let sign = if j == 0 { -1. } else { 1. };
+            assert_eq!(sign * tunnel.dot(across) < 0., side);
+            let jaw = if j == 0 {
+                &geo.rails[(i + 5) % 6].face
+            } else {
+                &geo.rails[i].face
+            };
+            let neighbor = if j == 0 { jaw[jaw.len() - 2] } else { jaw[1] };
+            let facing = pocket.capture[j] - neighbor;
+            let angle = (sign * facing.dot(across)).atan2(facing.dot(pocket.outward));
+            assert!((angle.to_degrees() - expected_angle).abs() < 0.01);
+            // Neither the oval nor the relief can pinch the calibrated opening.
+            let middle = (pocket.mouth[0] + pocket.mouth[1]) * 0.5;
+            for &v in jaw {
+                assert!(sign * (v - middle).dot(across) >= 0.5 * width - 1e-5);
+            }
+        }
+        for j in 0..=24 {
+            assert!(geo.bed_outline.contains(&pocket.shelf(j as f32 / 24.)));
         }
         let rail = &geo.rails[i];
         assert_simple_ccw(&rail.outline);

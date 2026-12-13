@@ -1,3 +1,7 @@
+mod pockets;
+mod skirt;
+pub use pockets::flex_nets;
+
 use std::f32::consts::PI;
 
 use bevy::{
@@ -10,9 +14,10 @@ use bevy::{
     render::storage::ShaderBuffer,
 };
 use billiards_domain::{Pocket, Point, RailProfile, TableSpec};
+use billiards_sim::pocket::PocketPath;
 
 use crate::{
-    mesh::SurfaceMesh,
+    mesh::{SurfaceMesh, Tubes},
     shaders::{BaizeExtension, BaizeMaterial, ResinBallMaterial, polished_resin},
     studio::{ROOM_DIFFUSE as BALL_ROOM_DIFFUSE, ROOM_SPECULAR as BALL_ROOM_SPECULAR},
 };
@@ -26,6 +31,7 @@ const CLOTH_RUN: f32 = 0.060;
 const SHOULDER_RUN: f32 = 0.008;
 const SHOULDER_Y: f32 = 0.0405;
 const SEAM_Y: f32 = RAIL_CROWN - 0.0006;
+const HIDE_LAP: f32 = 0.010;
 const ARC_STEPS: usize = 40;
 const BALL_POLISH_NORMAL: &str = "materials/ball-normal.ktx2";
 const BALL_POLISH_ORM: &str = "materials/ball-orm.ktx2";
@@ -72,7 +78,8 @@ pub struct Palette {
     cushion_ao: Handle<StandardMaterial>,
     hide: Handle<StandardMaterial>,
     lining: Handle<StandardMaterial>,
-    shadow: Handle<StandardMaterial>,
+    steel: Handle<StandardMaterial>,
+    collar: Handle<StandardMaterial>,
     thread: Handle<StandardMaterial>,
     cord: Handle<StandardMaterial>,
     pub chalk: Handle<StandardMaterial>,
@@ -131,6 +138,9 @@ impl Palette {
                 ball_irradiance.clone(),
             )
         };
+        // The pressed hide is pale ivory in direct light. Use the same
+        // multiplier on its roll and skirt to avoid a seam at the crown.
+        let ivory_hide = Color::linear_rgb(1.30, 1.31, 1.32);
         Self {
             cushion: baize_materials.add(ExtendedMaterial {
                 base: StandardMaterial {
@@ -183,9 +193,8 @@ impl Palette {
                 reflectance: 0.24,
                 ..default()
             }),
-            // JOY Q8 warm champagne-tan / light-camel mechanically molded calfskin cowhide.
             hide: materials.add(StandardMaterial {
-                base_color: Color::WHITE,
+                base_color: ivory_hide,
                 base_color_texture: Some(hide_color.clone()),
                 normal_map_texture: Some(hide_normal.clone()),
                 metallic_roughness_texture: Some(hide_orm.clone()),
@@ -201,7 +210,7 @@ impl Palette {
             // Use the same finish up to the turned lip. The occlusion gradient
             // is baked into vertices only inside the well.
             lining: materials.add(StandardMaterial {
-                base_color: Color::WHITE,
+                base_color: ivory_hide,
                 base_color_texture: Some(hide_color),
                 normal_map_texture: Some(hide_normal),
                 metallic_roughness_texture: Some(hide_orm.clone()),
@@ -214,14 +223,8 @@ impl Palette {
                 uv_transform: Affine2::from_scale(Vec2::splat(1.0 / 0.078)),
                 ..default()
             }),
-            // Below the shelf the cloth-lined well receives only the baked
-            // falloff. A clear line to a RectLight here would light the
-            // bottom cap like a little mirror in the orthographic view.
-            shadow: materials.add(StandardMaterial {
-                base_color: Color::srgb_u8(50, 42, 34),
-                unlit: true,
-                ..default()
-            }),
+            steel: materials.add(finish([59, 48, 41], 0.27, 0.72)),
+            collar: materials.add(finish([215, 168, 95], 0.26, 0.82)),
             thread: materials.add(finish([127, 91, 56], 0.83, 0.0)),
             // JOY Q8 crisp white braided cotton drop pocket net (白色棉线网兜).
             cord: materials.add(StandardMaterial {
@@ -330,7 +333,7 @@ impl RailTop {
             .fold(f32::INFINITY, f32::min);
         let offset = outward * (nose + CLOTH_RUN);
         // The leather laps the ends, not the full width of a second cushion facing.
-        let lap = axis * 0.010;
+        let lap = axis * HIDE_LAP;
         let total_run = if outward.x.abs() > 0.5 {
             END_RAIL_RUN
         } else {
@@ -348,6 +351,15 @@ impl RailTop {
         0.020_f32.min(self.seam[0].distance(self.seam[1]) * 0.25)
     }
 
+    /// Continue the actual jaw cross-section to the end cut of the timber.
+    /// This keeps the edge of the pressed leather straight across the shoulder.
+    fn joint(&self, i: usize, throat: Vec3, shoulder: Vec3) -> Vec3 {
+        let bearing = (shoulder - throat).with_y(0.);
+        let extension = HIDE_LAP / bearing.dot(self.axis).abs().max(1e-6);
+        let d = (throat + bearing * extension - self.seam[i]).dot(self.outward);
+        self.seam[i] + self.outward * d.clamp(0.0, self.return_radius())
+    }
+
     /// The routed timber turns away from the nose at each pocket. Sample from
     /// the end cut back to the tangent on the straight seam.
     fn seam_return(&self, end: usize) -> [Vec3; 7] {
@@ -362,7 +374,7 @@ impl RailTop {
     /// At a curved jaw the shoulder approaches the wood. Keep it on the same
     /// sloping plane as the straight top so triangulating the cap can't twist it.
     fn shoulder_lift(&self, shoulder: Vec3) -> f32 {
-        let from_seam = (shoulder - self.seam[0]).dot(self.outward);
+        let from_seam = (shoulder - self.seam[0]).dot(self.outward).min(0.);
         (SEAM_Y - SHOULDER_Y) * (1.0 + from_seam / (CLOTH_RUN - SHOULDER_RUN))
     }
 }
@@ -426,9 +438,12 @@ struct Surface {
     wood: SurfaceMesh,
     hide: SurfaceMesh,
     lining: SurfaceMesh,
-    shadow: SurfaceMesh,
+    steel: Tubes,
+    collar: Tubes,
+    stitches: SurfaceMesh,
+    stamp: SurfaceMesh,
     thread: SurfaceMesh,
-    basket: SurfaceMesh,
+    nets: Vec<(PocketPath, Tubes, Tubes)>,
     sights: SurfaceMesh,
     brass: SurfaceMesh,
 }
@@ -468,20 +483,49 @@ impl Surface {
                 })
                 .collect::<Vec<Vec3>>()
         };
+        // Turn the underside of the cloth into the exact slate cut, then
+        // continue around the jaw. This avoids a visible end cap in the bag.
         let mut last = layer(0.012, -0.003, 0.0);
+        let [a, b] = rail.shelf_indices;
+        let rows = nose_rows(ball_radius);
+        let (inset, height, _) = rows[0];
+        let binding = layer(inset, height, 0.);
+        for (i, base) in last.iter_mut().enumerate() {
+            let lip = path[i.clamp(a, b)] - Vec3::Y * 0.008;
+            *base = if i < a {
+                lip.lerp(binding[0], (a - i) as f32 / a as f32)
+            } else if i > b {
+                let n = path.len() - 1;
+                lip.lerp(binding[n], (i - b) as f32 / (n - b) as f32)
+            } else {
+                let dist = path[i].distance(path[a]).min(path[i].distance(path[b]));
+                let t = (dist / 0.024).min(1.);
+                lip.lerp(*base, t * t * (3. - 2. * t))
+            };
+        }
+        let mut ends = [vec![last[0]], vec![last[path.len() - 1]]];
         let mut wrap_v = 0.0;
-        for (inset, height, lift) in nose_rows(ball_radius) {
+        for (inset, height, lift) in rows {
             let row = layer(inset, height, lift);
+            ends[0].push(row[0]);
+            ends[1].push(row[path.len() - 1]);
             self.cushion.band_at(&last, &row, wrap_v, |a, b| {
                 (b - a).cross(Vec3::Y) + Vec3::Y * 0.001
             });
-            wrap_v += last[0].distance(row[0]);
+            let straight = path.len() / 2;
+            wrap_v += last[straight].distance(row[straight]);
             last = row;
         }
-        let n = last.len() - 1;
         let cap_y = bed + SEAM_Y;
         let returns = [top.seam_return(0), top.seam_return(1)];
-        last.extend([end, returns[1][6], returns[0][6], start].map(|p| p.with_y(cap_y)));
+        let n = path.len() - 1;
+        let cuts = [
+            top.joint(0, path[0], last[0]),
+            top.joint(1, path[n], last[n]),
+        ];
+        last.extend(
+            [cuts[1], end, returns[1][6], returns[0][6], start, cuts[0]].map(|p| p.with_y(cap_y)),
+        );
         let cloth_uv =
             |p: Vec3| Vec2::new((p - path[0]).dot(axis), (p - last[0]).dot(outward) + wrap_v);
         self.cushion.cap(&last, cloth_uv);
@@ -489,15 +533,14 @@ impl Surface {
             let facing: Vec<_> = arc.iter().chain([&seat]).map(|p| p.with_y(cap_y)).collect();
             self.cushion.cap(&facing, cloth_uv);
         }
-        for (i, backing, facing) in [(0, start, -axis), (n, end, axis)] {
-            let v = [
-                last[i],
-                backing.with_y(cap_y),
-                backing.with_y(bed - 0.003),
-                path[i].with_y(bed - 0.003),
-            ];
-            self.cushion
-                .quad(v, v.map(|p| Vec2::new(p.dot(outward), p.y)), facing);
+        // Close each jaw on its actual bevel. A flat triangle down to the
+        // contact line would hang inside the lace when seen through a pocket.
+        for (edge, backing, facing) in [
+            (ends[0].as_slice(), cuts[0], -axis),
+            (ends[1].as_slice(), cuts[1], axis),
+        ] {
+            let cut: Vec<_> = edge.iter().map(|v| backing.with_y(v.y)).collect();
+            self.cushion.band(edge, &cut, |_, _| facing);
         }
 
         // The cloth and inner bevel share an edge. The small highlight at this
@@ -628,11 +671,15 @@ impl Surface {
             let reach_in = max_reach_in_bed(p, inward_dir, MAX_INWARD, 0.002, bed_outline);
             let reach_out = max_reach_in_bed(p, outward_dir, MAX_UNDER, 0.001, bed_outline);
             let edge_dist = idx.min(count - 1 - idx);
-            let fade = match edge_dist {
-                0 => 0.0,
-                1 => 0.35,
-                2 => 0.72,
-                _ => 1.0,
+            let fade = if reach_in == 0. || !inside_bed(p, bed_outline) {
+                0.
+            } else {
+                match edge_dist {
+                    0 => 0.0,
+                    1 => 0.35,
+                    2 => 0.72,
+                    _ => 1.0,
+                }
             };
             let samples = [
                 (p + outward_dir * reach_out, 0.48 * fade),
@@ -659,10 +706,10 @@ impl Surface {
         pocket: &Pocket,
         previous: &RailProfile,
         next: &RailProfile,
-        bed_outline: &[Point],
-        bed: f32,
-        ball_radius: f32,
+        table: &TableSpec,
     ) {
+        let path = PocketPath::new(table, pocket);
+        let (bed, ball_radius) = (table.height_m, table.ball_radius_m);
         let [a, b] = pocket.capture.map(|p| point(p, bed));
         let center = (a + b) * 0.5;
         let radius = a.distance(b) * 0.5;
@@ -674,18 +721,15 @@ impl Surface {
                 tangent * t.cos() + outward * t.sin()
             })
             .collect();
-        let arc = |offset, height| {
-            directions
-                .iter()
-                .map(|&v| center + v * (radius + offset) + Vec3::Y * height)
-                .collect::<Vec<Vec3>>()
-        };
         // At each end the pressed roll meets the cushion at its actual
         // section. A constant semicircle would leave a slit beside the jaw.
         let prev_top = RailTop::new(previous, bed);
         let next_top = RailTop::new(next, bed);
-        let prev_lift = prev_top.shoulder_lift(a + tangent * SHOULDER_RUN);
-        let next_lift = next_top.shoulder_lift(b - tangent * SHOULDER_RUN);
+        let prev_normal =
+            Vec3::Y.cross((a - point(previous.face[previous.face.len() - 2], bed)).normalize());
+        let next_normal = Vec3::Y.cross((point(next.face[1], bed) - b).normalize());
+        let prev_lift = prev_top.shoulder_lift(a + prev_normal * SHOULDER_RUN);
+        let next_lift = next_top.shoulder_lift(b + next_normal * SHOULDER_RUN);
         let [jaw_inner, _, jaw_nose, _, jaw_shoulder, jaw_roll, jaw_top] = nose_rows(ball_radius);
         let rolled_arc =
             |offset: f32, height: f32, (jaw_offset, jaw_height, lift): (f32, f32, f32)| {
@@ -695,15 +739,23 @@ impl Surface {
                         let side = dir.dot(tangent);
                         let blend = side.abs().powi(12);
                         let rise = if side > 0.0 { prev_lift } else { next_lift };
+                        let correction = if side > 0. {
+                            prev_normal - tangent
+                        } else {
+                            next_normal + tangent
+                        };
                         center
                             + dir * (radius + offset + (jaw_offset - offset) * blend)
+                            + correction * (jaw_offset * blend)
                             + Vec3::Y * (height + (jaw_height + lift * rise - height) * blend)
                     })
                     .collect::<Vec<Vec3>>()
             };
         let toward_well = |a: Vec3, b: Vec3| (center - (a + b) * 0.5).with_y(0.);
-        let back = arc(0., -0.008);
-        let inner = rolled_arc(0., 0.016, jaw_inner);
+        // Only a shallow turned hide covers the iron. The cotton hangs
+        // directly from this binding so the full depth can be seen from above.
+        let back = rolled_arc(0.0018, 0.024, jaw_inner);
+        let inner = rolled_arc(0.0005, 0.027, jaw_inner);
         let lower = rolled_arc(0., 0.034, jaw_nose);
         let shoulder = rolled_arc(0.0014, 0.0425, jaw_shoulder);
         let roll = rolled_arc(0.0045, 0.0482, jaw_roll);
@@ -718,22 +770,27 @@ impl Surface {
         let start = rail_edge(&next_top, 0);
         let end = rail_edge(&prev_top, 1);
         let (prev_axis, next_axis) = (prev_top.axis, next_top.axis);
-        let previous_seat = prev_top.seam[1] + Vec3::Y * SEAM_Y;
-        let next_seat = next_top.seam[0] + Vec3::Y * SEAM_Y;
-        let prev_return = previous_seat + prev_top.outward * prev_top.return_radius();
-        let next_return = next_seat + next_top.outward * next_top.return_radius();
+        let previous_seat = prev_top.joint(1, a, top[0]) + Vec3::Y * SEAM_Y;
+        let next_seat = next_top.joint(0, b, top[ARC_STEPS]) + Vec3::Y * SEAM_Y;
+        let prev_return = prev_top.seam_return(1)[0] + Vec3::Y * SEAM_Y;
+        let next_return = next_top.seam_return(0)[0] + Vec3::Y * SEAM_Y;
         let mut rim = top.clone();
         rim.extend([next_seat, next_return]);
         let outer_start = rim.len();
         rim.push(start);
         if prev_axis.dot(next_axis).abs() < 0.5 {
             let corner = end + prev_axis * (start - end).dot(prev_axis);
-            let r = (start - corner).length().min((end - corner).length()) * 0.76;
+            let r = (start - corner).length().min((end - corner).length()) * 0.99;
             let p = corner + (start - corner).normalize() * r;
             let q = corner + (end - corner).normalize() * r;
-            for i in 0..=12 {
-                let t = i as f32 / 12.;
-                rim.push(p.lerp(corner, t).lerp(corner.lerp(q, t), t));
+            let origin = p + q - corner;
+            for i in 0..=32 {
+                let (s, c) = (PI * i as f32 / 64.).sin_cos();
+                // The corner hide follows a slightly flattened bend. Preserve
+                // the tangents where it leaves the two straight wooden rails.
+                rim.push(
+                    origin + (p - origin) * c.max(0.).powf(1.12) + (q - origin) * s.powf(1.12),
+                );
             }
         } else {
             // Sample the side flap too, so its lower welt can curve under the hide.
@@ -762,31 +819,7 @@ impl Surface {
         self.hide.band(outer, &shoulder, |a, b| {
             ((a + b) * 0.5 - center).with_y(0.) + Vec3::Y * radius
         });
-        let outer_extent = shoulder
-            .iter()
-            .map(|p| (*p - center).dot(outward))
-            .fold(0.0, f32::max);
-        let side_normal = |a: Vec3, b: Vec3| ((a + b) * 0.5 - center).with_y(0.0);
-        // A pressed hide swells below the crown and turns in around its rolled hem.
-        let flap = |offset: f32, height: f32| -> Vec<Vec3> {
-            shoulder
-                .iter()
-                .map(|&p| {
-                    let radial = (p - center).with_y(0.0).normalize_or_zero();
-                    let dip = 0.006 * radial.dot(outward).max(0.0).powi(3);
-                    (p + offset * radial).with_y(bed + height - dip)
-                })
-                .collect()
-        };
-        let full = flap(0.0018, 0.021);
-        let hem = flap(0.0006, -0.033);
-        let bead = flap(0.0016, -0.036);
-        let turn = flap(-0.001, -0.039);
-        let bottom = flap(-0.006, -0.0405);
-        self.hide.wrap(
-            &[&shoulder, &full, &hem, &bead, &turn, &bottom],
-            side_normal,
-        );
+        let (fold, bottom) = self.skirt(&path, bed, &shoulder);
         for (join, facing) in [
             ([top[0], previous_seat, prev_return, end], -prev_axis),
             ([top[ARC_STEPS], next_seat, next_return, start], next_axis),
@@ -811,130 +844,7 @@ impl Surface {
             self.thread.cord(p, lip + stitch, 0.00035);
         }
 
-        // Join the back semicircle to the actual cloth cutout. The loop is open
-        // from the playing surface down to the recessed bowl, including its shelf.
-        // The jaw rolls back above and below its contact nose. Cover its
-        // underside cleanly inside the throat so no gap or cheek pokes out.
-        for (mouth, endpoint, side) in [
-            (pocket.mouth[0], 0, tangent),
-            (pocket.mouth[1], ARC_STEPS, -tangent),
-        ] {
-            let m = point(mouth, bed - 0.008);
-            // Share both vertices at the open ends of the pressed roll.
-            // Even a millimetre-wide offset here exposes the black flange.
-            let lip = [m, back[endpoint]];
-            let folded = [
-                m.with_y(bed + jaw_inner.1) + side * jaw_inner.0,
-                inner[endpoint],
-            ];
-            self.lining.band(&lip, &folded, |_, _| -side);
-        }
-        let [left, right] = pocket.mouth;
-        let start = bed_outline
-            .iter()
-            .position(|&p| p == left)
-            .expect("mouth starts on cloth");
-        let end = bed_outline
-            .iter()
-            .position(|&p| p == right)
-            .expect("mouth ends on cloth");
-        let cut: Vec<_> = bed_outline
-            .iter()
-            .cycle()
-            .skip(start)
-            .take((end + bed_outline.len() - start) % bed_outline.len() + 1)
-            .map(|&p| point(p, bed - 0.008))
-            .collect();
-        let mut throat = back;
-        throat.extend(cut.into_iter().rev());
-        let throat = close(&throat);
-        let well_center = center - outward * 0.014;
-        let depth_layer = |scale, height| {
-            throat
-                .iter()
-                .map(|&p| well_center.lerp(p, scale).with_y(bed + height))
-                .collect::<Vec<Vec3>>()
-        };
-        let middle = depth_layer(1.02, -0.063);
-        let deep = depth_layer(0.82, -0.119);
-        let floor = depth_layer(0.45, -0.162);
-        // Below the cutout, a flange supports the rolled cloth and closes the
-        // gap where its shelf meets the underside of the curved cushion jaws.
-        let flange = depth_layer(1.55, -0.009);
-        self.shadow.band(&throat, &flange, |_, _| Vec3::Y);
-        self.lining.band(&throat, &middle, toward_well);
-        self.shadow.band(&middle, &deep, toward_well);
-        self.shadow
-            .band(&deep, &floor, |a, b| toward_well(a, b) + Vec3::Y * radius);
-        self.shadow.cap(&floor[..floor.len() - 1], |p| p.xz());
-        let hoop = center + outward * (outer_extent - radius * 1.18 - 0.004);
-        self.basket(hoop, well_center, radius, tangent, outward, &throat);
-    }
-
-    // A laced cotton funnel hangs from the underside of the hide. The bottom
-    // hoop is open above the return irons and wide enough for a ball to pass.
-    fn basket(
-        &mut self,
-        hoop: Vec3,
-        well: Vec3,
-        radius: f32,
-        tangent: Vec3,
-        outward: Vec3,
-        throat: &[Vec3],
-    ) {
-        let profile = [
-            (1.0, -0.045),
-            (1.02, -0.060),
-            (1.01, -0.077),
-            (0.98, -0.095),
-            (0.93, -0.113),
-            (0.87, -0.131),
-            (0.80, -0.149),
-            (0.75, -0.165),
-            (0.73, -0.179),
-        ];
-        const STRANDS: usize = 32;
-        let delta = 2.0 * PI / STRANDS as f32;
-        let point = |angle: f32, (scale, height): (f32, f32)| {
-            let descent = (-height - 0.045) / 0.134;
-            let dir = tangent * angle.cos() + outward * angle.sin();
-            let desired = radius * scale * (1.0 + 0.18 * angle.sin().powi(2))
-                + (hoop - well).dot(dir) * (1.0 - descent * 0.50);
-            // Keep the lacing outside the D-shaped liner for the full descent.
-            let liner = throat
-                .iter()
-                .map(|p| (*p - well).dot(dir))
-                .fold(0.0, f32::max);
-            let liner_scale = if height > -0.063 {
-                1.02
-            } else if height > -0.119 {
-                1.02 - 0.20 * (-height - 0.063) / 0.056
-            } else {
-                (0.82 - 0.37 * (-height - 0.119) / 0.043).max(0.45)
-            };
-            well + Vec3::Y * height + dir * desired.max(liner * liner_scale + 0.005)
-        };
-        for (row, pair) in profile.windows(2).enumerate() {
-            let offset = (row % 2) as f32 * 0.5;
-            for i in 0..STRANDS {
-                let angle = (i as f32 + offset) * delta;
-                let start = point(angle, pair[0]);
-                let knot = start - Vec3::Y * 0.0026;
-                self.basket.cord(start, knot, 0.00185);
-                for offset in [-0.5, 0.5] {
-                    self.basket
-                        .cord(knot, point(angle + delta * offset, pair[1]), 0.0015);
-                }
-                if row == profile.len() - 2 {
-                    self.basket
-                        .cord(point(angle, pair[1]), point(angle + delta, pair[1]), 0.0022);
-                }
-                if row == 0 {
-                    self.basket
-                        .cord(start, point(angle + delta, pair[0]), 0.0026);
-                }
-            }
-        }
+        self.pocket_hardware(path, pocket, bed, &back, &fold, &bottom);
     }
 }
 
@@ -946,6 +856,12 @@ pub fn build_surface(
     table: &TableSpec,
 ) {
     let geo = table.geometry();
+    commands
+        .entity(parent)
+        .insert(crate::table_light::Openings::new(
+            &geo,
+            outer_rail_size(table) * 0.5,
+        ));
     let mut s = Surface::default();
     s.bed(&geo.bed_outline, table.height_m);
     for rail in &geo.rails {
@@ -954,20 +870,33 @@ pub fn build_surface(
     }
     for (i, pocket) in geo.pockets.iter().enumerate() {
         let prev = (i + geo.rails.len() - 1) % geo.rails.len();
-        s.pocket(
-            pocket,
-            &geo.rails[prev],
-            &geo.rails[i],
-            &geo.bed_outline,
-            table.height_m,
-            table.ball_radius_m,
-        );
+        s.pocket(pocket, &geo.rails[prev], &geo.rails[i], table);
     }
-    // The rolled leather and the deeper, matte bowl have different albedos.
     s.lining
-        .shade_well(table.height_m + 0.048, table.height_m - 0.070);
-    s.shadow
-        .shade_well(table.height_m - 0.009, table.height_m - 0.162);
+        .shade_well(table.height_m + HIDE_CROWN, table.height_m + 0.012);
+    for (path, net, distant) in s.nets {
+        let far = meshes.add(distant.finish());
+        commands.spawn((
+            Name::new("Knotted cotton pocket"),
+            ChildOf(parent),
+            pockets::Net::new(path, table.height_m, net.finish(), far.clone(), meshes),
+            Mesh3d(far),
+            MeshMaterial3d(palette.cord.clone()),
+            NotShadowCaster,
+        ));
+    }
+    for (tubes, material, name) in [
+        (s.steel, &palette.steel, "Blackened twin return wires"),
+        (s.collar, &palette.collar, "Pocket irons and brass collars"),
+    ] {
+        commands.spawn((
+            Name::new(name),
+            ChildOf(parent),
+            Mesh3d(meshes.add(tubes.finish())),
+            MeshMaterial3d(material.clone()),
+            NotShadowCaster,
+        ));
+    }
     // The forward shader evaluates chalk, contact and direct shadows together.
     commands.spawn((
         Name::new("Playing cloth"),
@@ -985,11 +914,11 @@ pub fn build_surface(
     for (geometry, material, name) in [
         (s.wood, &palette.walnut, "Milled timber rails"),
         (s.hide, &palette.hide, "Turned pocket hides"),
+        (s.stitches, &palette.cord, "Linen binding on pocket flaps"),
+        (s.stamp, &palette.hide, "Maker stamped into leather"),
         (s.lining, &palette.lining, "Pocket linings"),
-        (s.shadow, &palette.shadow, "Recessed pocket wells"),
         (s.sights, &palette.brass, "Rail sights"),
         (s.thread, &palette.thread, "Saddle stitching"),
-        (s.basket, &palette.cord, "Laced drop pockets"),
         (s.brass, &palette.brass, "Rail pinstripe"),
         (
             s.cushion_ao,
@@ -1144,7 +1073,7 @@ mod tests {
             for (i, back) in rail.backing.into_iter().enumerate() {
                 let p = point(back, table.height_m + SEAM_Y);
                 let inward = if i == 0 { axis } else { -axis };
-                let cut = p + outward * (min - p.dot(outward)) + inward * 0.010;
+                let cut = p + outward * (min - p.dot(outward)) + inward * HIDE_LAP;
                 for joint in [cut + inward * 0.020, cut + outward * 0.020] {
                     for part in [&cloth, &wood] {
                         assert!(
@@ -1159,7 +1088,7 @@ mod tests {
     }
 
     #[test]
-    fn every_capture_chord_opens_onto_a_deep_well() {
+    fn every_capture_chord_opens_through_the_net_and_return() {
         let table: TableSpec =
             ron::from_str(include_str!("../../../assets/tables/chinese-nine-foot.ron")).unwrap();
         let g = table.geometry();
@@ -1169,19 +1098,35 @@ mod tests {
                 pocket,
                 &g.rails[(i + g.rails.len() - 1) % g.rails.len()],
                 &g.rails[i],
-                &g.bed_outline,
-                table.height_m,
-                table.ball_radius_m,
+                &table,
             );
             let p = point((pocket.capture[0] + pocket.capture[1]) * 0.5, 0.0).xz();
             let mut top = f32::NEG_INFINITY;
-            for part in [s.hide, s.lining, s.shadow, s.basket] {
-                let mesh = part.finish();
+            let (_, net, distant) = s.nets.pop().unwrap();
+            for mut mesh in [
+                s.hide.finish(),
+                s.lining.finish(),
+                net.finish(),
+                distant.finish(),
+                s.collar.finish(),
+                s.steel.finish(),
+                s.stitches.finish(),
+                s.stamp.finish(),
+                s.thread.finish(),
+            ] {
+                mesh.duplicate_vertices();
+                let Some(VertexAttributeValues::Float32x3(normals)) =
+                    mesh.attribute(Mesh::ATTRIBUTE_NORMAL)
+                else {
+                    unreachable!()
+                };
+                assert!(normals.iter().all(|n| Vec3::from(*n).is_normalized()));
                 let Some(VertexAttributeValues::Float32x3(positions)) =
                     mesh.attribute(Mesh::ATTRIBUTE_POSITION)
                 else {
                     unreachable!()
                 };
+                assert!(positions.iter().flatten().all(|f| f.is_finite()));
                 for face in positions.as_chunks::<3>().0 {
                     let [a, b, c] = face.map(Vec3::from);
                     let [u, v] = [(b - a).xz(), (c - a).xz()];
@@ -1198,7 +1143,7 @@ mod tests {
                 }
             }
             assert!(
-                top.is_finite() && top < table.height_m - 0.12,
+                top < table.height_m - 0.15,
                 "{} has its first surface at {top}",
                 pocket.id
             );

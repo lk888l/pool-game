@@ -327,13 +327,15 @@ pub fn finish_gallery(
 
 pub fn fixture_visibility(
     controls: Res<Controls>,
+    replay: Res<crate::replay::Replay>,
     camera: Single<&Transform, With<Camera3d>>,
     fixture: Single<&mut Visibility, (With<Fixture>, Without<Ceiling>)>,
     mut ceilings: Query<&mut Visibility, (With<Ceiling>, Without<Fixture>)>,
 ) {
     // Overhead observation can put the lens above the hanging lamp or ceiling.
     // The lights are siblings, so the same illumination is retained in all views.
-    let fixture_vis = if controls.overview || camera.translation.y > CANOPY.height - 0.10 {
+    let overhead = controls.overview && replay.player.is_none();
+    let fixture_vis = if overhead || camera.translation.y > CANOPY.height - 0.10 {
         Visibility::Hidden
     } else {
         Visibility::Inherited
@@ -343,7 +345,7 @@ pub fn fixture_visibility(
         *current = fixture_vis;
     }
 
-    let ceiling_vis = if controls.overview || camera.translation.y > ROOM_H - 0.55 {
+    let ceiling_vis = if overhead || camera.translation.y > ROOM_H - 0.55 {
         Visibility::Hidden
     } else {
         Visibility::Inherited

@@ -8,12 +8,14 @@ use crate::{
     studio::{CANOPY, ENVIRONMENT_SCALE},
 };
 use bevy::{prelude::*, render::storage::ShaderBuffer};
+use billiards_domain::{Pocket, TableGeometry};
 use billiards_game::Session;
 
 // Storage layout matches assets/shaders/table_light.wesl. Each cell carries
 // one u32 bitset. This covers a full rack plus spare slots for custom layouts.
 const GRID: UVec2 = UVec2::new(32, 16);
-const TILE_START: usize = 5 + 7;
+const POCKET_START: usize = 5 + 7;
+const TILE_START: usize = POCKET_START + 4;
 const CUE_START: usize = TILE_START + 32 * 16 / 4;
 const MAX_SECTIONS: usize = 24;
 const FIRST_BALL: usize = CUE_START + 2 * MAX_SECTIONS;
@@ -22,6 +24,35 @@ const MIN_ROWS: usize = FIRST_BALL + 16 * STRIDE;
 
 #[derive(Resource)]
 pub struct TableLight(pub Handle<ShaderBuffer>);
+
+/// Symmetry reduces the six holes in the reflected slate to two profiles.
+/// Pack the actual slate cuts when building the table, including custom sizes.
+#[derive(Component)]
+pub struct Openings([[f32; 4]; 4]);
+
+impl Openings {
+    pub fn new(geometry: &TableGeometry, extent: Vec2) -> Self {
+        let profile = |p: &Pocket| {
+            let [a, b] = p.capture;
+            let center = (a + b) * 0.5;
+            let depth = (a - p.shelf_edge.ends[0]).dot(p.outward);
+            [
+                center.x.abs(),
+                center.z.abs(),
+                (a - b).length() * 0.5,
+                depth,
+            ]
+        };
+        let [corner, side] = [&geometry.pockets[0], &geometry.pockets[1]];
+        let [a, b] = [corner.shelf_edge, side.shelf_edge];
+        Self([
+            profile(corner),
+            profile(side),
+            [a.half_width, a.sag, b.half_width, b.sag],
+            [extent.x, extent.y, a.radius(), b.radius()],
+        ])
+    }
+}
 
 impl TableLight {
     pub fn new(buffers: &mut Assets<ShaderBuffer>) -> Self {
@@ -52,7 +83,7 @@ fn bin(tiles: &mut [[f32; 4]], half: Vec2, center: Vec2, radius: f32, index: usi
 }
 
 pub fn upload(
-    session: Res<Session>,
+    (session, openings): (Res<Session>, Single<&Openings>),
     profiles: Query<(&CueSections, &Visibility)>,
     light: Res<TableLight>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
@@ -89,6 +120,7 @@ pub fn upload(
     for (i, (x, z, w, d)) in CANOPY.strips.into_iter().enumerate() {
         rows[5 + i] = [x, z, 0.5 * w, 0.5 * d];
     }
+    rows[POCKET_START..TILE_START].copy_from_slice(&openings.0);
     let mut count = 0;
     for (ball, pose, vis) in &balls {
         if *vis == Visibility::Hidden {
@@ -132,6 +164,28 @@ pub fn upload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reflected_openings_share_the_positions_and_curvature_of_all_six_cuts() {
+        let table: billiards_domain::TableSpec =
+            ron::from_str(include_str!("../../../assets/tables/chinese-nine-foot.ron")).unwrap();
+        let geometry = table.geometry();
+        let extent = crate::surface::outer_rail_size(&table) * 0.5;
+        let Openings([corner, side, shelf, frame]) = Openings::new(&geometry, extent);
+        assert_eq!(Vec2::new(frame[0], frame[1]), extent);
+        for p in &geometry.pockets {
+            let middle = p.outward.x == 0.;
+            let [x, z, r, depth] = if middle { side } else { corner };
+            let centre = (p.capture[0] + p.capture[1]) * 0.5;
+            assert!((centre.x.abs() - x).abs() < 1e-6 && (centre.z.abs() - z).abs() < 1e-6);
+            assert!(((p.capture[0] - centre).length() - r).abs() < 1e-6);
+            let index = usize::from(middle);
+            let sag = shelf[2 * index + 1];
+            assert!(((centre - p.shelf(0.5)).length() - depth - sag).abs() < 1e-6);
+            assert!((frame[2 + index] - p.shelf_edge.radius()).abs() < 1e-6);
+        }
+    }
+
     #[test]
     fn near_field_masks_cover_edges_and_do_not_wrap_rows() {
         let half = Vec2::new(1.27, 0.635);

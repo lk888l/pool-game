@@ -399,13 +399,14 @@ pub fn spawn(commands: &mut Commands, lang: &Language, font: impl Fn(f32, FontWe
 pub fn input(
     mut settings: ResMut<Settings>,
     mut session: ResMut<Session>,
+    replay: Res<crate::replay::Replay>,
     keys: Res<ButtonInput<KeyCode>>,
     buttons: Res<ButtonInput<MouseButton>>,
     window: Single<&Window, With<PrimaryWindow>>,
     actions: Query<(&Action, &RelativeCursorPosition)>,
 ) {
     settings.consumed = false;
-    if !window.focused {
+    if !window.focused || replay.player.is_some() || replay.queued {
         if let Some(d) = &mut settings.draft {
             d.dragging = None;
         }
@@ -651,6 +652,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("pool-panel-{}.ron", std::process::id()));
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, GamePlugin::new(catalog)))
+            .add_plugins(crate::replay::ReplayPlugin)
             .init_resource::<Controls>()
             .init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<ButtonInput<MouseButton>>()
@@ -729,7 +731,8 @@ mod tests {
         assert_eq!(saved.cue(), CueKind::Snooker);
         assert!((saved.aim().squirt_scale - 1.05).abs() < 1e-6);
         app.insert_resource(saved);
-        key(&mut app, KeyCode::KeyR);
+        app.world_mut().resource_mut::<Session>().reset();
+        app.update();
         assert!((read(&app) - 0.625).abs() < 1e-6);
         let cloth = &app.world().resource::<Session>().setup().cloth;
         assert_eq!(cloth.spin_decel_rad_s2, 0.1);

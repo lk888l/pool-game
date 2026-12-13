@@ -2,7 +2,13 @@ mod tip;
 pub mod warmup;
 pub use tip::update_tip;
 
-use crate::{ball_set, controls::Controls, panel, settings::Settings};
+use crate::{
+    ball_set,
+    controls::Controls,
+    panel,
+    replay::{Clip, Player, Replay},
+    settings::Settings,
+};
 use bevy::{
     prelude::*,
     text::{FontCx, FontWeight},
@@ -29,6 +35,13 @@ pub enum Label {
     Phase,
     Readout,
     Hint,
+}
+
+#[derive(Component)]
+pub enum Timeline {
+    Bar,
+    Elapsed,
+    Pot(usize),
 }
 
 #[derive(Component)]
@@ -225,6 +238,44 @@ pub fn spawn(
         ))
         .with_children(|p| {
             p.spawn((
+                Timeline::Bar,
+                Node {
+                    display: Display::None,
+                    width: percent(100),
+                    height: px(4),
+                    margin: UiRect::vertical(px(6)),
+                    border_radius: BorderRadius::MAX,
+                    ..default()
+                },
+                BackgroundColor(ink(74, 86, 90)),
+            ))
+            .with_children(|bar| {
+                bar.spawn((
+                    Timeline::Elapsed,
+                    Node {
+                        height: percent(100),
+                        border_radius: BorderRadius::MAX,
+                        ..default()
+                    },
+                    BackgroundColor(ink(122, 198, 158)),
+                ));
+                for i in 0..session.setup().practice.balls.len() {
+                    bar.spawn((
+                        Timeline::Pot(i),
+                        Node {
+                            position_type: PositionType::Absolute,
+                            display: Display::None,
+                            width: px(3),
+                            height: px(10),
+                            top: px(-3),
+                            border_radius: BorderRadius::MAX,
+                            ..default()
+                        },
+                        BackgroundColor(ink(244, 195, 105)),
+                    ));
+                }
+            });
+            p.spawn((
                 Label::Hint,
                 Text::default(),
                 font(13.5, FontWeight::NORMAL),
@@ -415,7 +466,7 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
                 "按住 S，向后拉杆，再向前推杆击球。提前松开可取消\n",
                 "仅剩原地侧旋时，按空格跳过余转。下一杆打点自动回中\n",
                 "T 试杆 2 m/s  ·  Shift + T 试杆 4.5 m/s  ·  C 换杆  ·  F2 打感设置\n",
-                "F3 打乱全部号码球，母球不动  ·  R 重新开球  ·  F11 全屏  ·  Esc 释放鼠标"
+                "F3 打乱全部号码球，母球不动  ·  R 回放上一杆  ·  F11 全屏  ·  Esc 释放鼠标"
             ),
             concat!(
                 "Move to aim and tilt. Scroll to adjust distance.\n",
@@ -425,12 +476,12 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
                 "Hold S, pull back, then push forward to strike. Release S early to cancel.\n",
                 "Space skips spin in place. Each new shot starts at center.\n",
                 "Shift / RMB  Fine aim     C  Cue     F2  Settings     T / Shift+T  Test shot 2 / 4.5 m/s\n",
-                "F3  Shuffle all object balls     R  Re-rack     F11  Fullscreen     Esc  Release mouse"
+                "F3  Shuffle all object balls     R  Replay     F11  Fullscreen     Esc  Release mouse"
             ),
         );
     }
     if phase == SessionPhase::AwaitReset {
-        return lang.text("R  重新开球", "R  Re-rack");
+        return lang.text("R  回放上一杆", "R  Replay");
     }
     if controls.adjusting_tip() {
         return lang.text(
@@ -450,18 +501,99 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
     }
     if controls.overview {
         return lang.text(
-            "左键拖动桌上球或左上方的落袋球     O  返回杆后     T  试杆     F3  打乱号码球     R  重新开球",
-            "Drag a table or pocketed ball     O  Cue view     T  Test shot     F3  Shuffle     R  Re-rack",
+            "左键拖动桌上球或左上方的落袋球     O  返回杆后     T  试杆     F3  打乱号码球     R  回放上一杆",
+            "Drag a table or pocketed ball     O  Cue view     T  Test shot     F3  Shuffle     R  Replay",
         );
     }
     lang.text(
-        "按住 E  调打点     S  后拉前推     Shift  精瞄     左键拖动  缩放     M  移母球     O  全台摆球     F3  打乱号码球     C  换杆     F2  设置     R  重新开球     H  帮助",
-        "Hold E  Spin     S  Stroke     Shift  Fine aim     Drag LMB  Zoom     M  Move cue ball     O  Overview     F3  Shuffle     C  Cue     F2  Settings     R  Re-rack     H  Help",
+        "按住 E  调打点     S  后拉前推     Shift  精瞄     左键拖动  缩放     M  移母球     O  全台摆球     F3  打乱号码球     C  换杆     F2  设置     R  回放上一杆     H  帮助",
+        "Hold E  Spin     S  Stroke     Shift  Fine aim     Drag LMB  Zoom     M  Move cue ball     O  Overview     F3  Shuffle     C  Cue     F2  Settings     R  Replay     H  Help",
     )
 }
 
+fn replay_text(
+    lang: &Language,
+    label: &Label,
+    controls: &Controls,
+    clip: &Clip,
+    player: &Player,
+) -> String {
+    let end = clip.duration();
+    match label {
+        Label::Mode => {
+            let mut title = lang.text("上一杆回放", "Shot replay").to_owned();
+            if !clip.pots.is_empty() {
+                let count = clip.pots.iter().filter(|pot| pot.time <= player.time).count();
+                title.push_str(&format!("   ·   {} {count}/{}", lang.text("落袋", "Pots"), clip.pots.len()));
+            }
+            title
+        }
+        Label::Phase => {
+            let state = if player.time >= end {
+                lang.text("回放结束", "Replay complete")
+            } else if player.paused {
+                lang.text("已暂停", "Paused")
+            } else {
+                lang.text("自由镜头", "Free camera")
+            };
+            format!("{state}    {}×", player.speed)
+        }
+        Label::Readout => format!("{:05.2}  /  {:05.2} s", player.time, end),
+        Label::Hint if !controls.engaged => lang.text("点击球桌恢复操作，按空格继续回放", "Click to recapture, then press Space to resume").to_owned(),
+        Label::Hint if controls.help => lang.text(
+            concat!(
+                "鼠标转向  ·  WASD 移动  ·  Q 降低  E 升高  ·  滚轮前后移动  ·  Shift 加速  Ctrl 微移\n",
+                "空格 暂停或继续  ·  ← → 快退快进，暂停时逐帧查看  ·  ↓ ↑ 调速  ·  Home 从头播放\n",
+                "金色刻度是落袋时刻  ·  F 逐个查看落袋  ·  V 切换袋口与滑道特写  ·  O 全台  ·  R 或 Esc 退出"
+            ),
+            concat!(
+                "Mouse  Look     WASD  Fly     Q / E  Down / up     Scroll  Dolly     Shift  Fast     Ctrl  Fine\n",
+                "Space  Pause / resume     Left / right  Seek or step while paused     Down / up  Speed     Home  Restart\n",
+                "Gold ticks mark pots     F  Next pot     V  Pocket / return     O  Wide     R / Esc  Exit"
+            )
+        ).to_owned(),
+        Label::Hint => {
+            let view = lang.text("鼠标转向   WASD 移动   Q/E 升降", "Mouse  Look   WASD  Move   Q/E  Height");
+            let transport = if player.time >= end {
+                lang.text("空格 重播", "Space  Restart")
+            } else if player.paused {
+                lang.text("空格 继续   ← → 逐帧", "Space  Resume   Left/right  Step")
+            } else {
+                lang.text("空格 暂停   ← → 快退快进", "Space  Pause   Left/right  Seek")
+            };
+            let pots = if clip.pots.is_empty() { "" } else { lang.text("   F 落袋   V 滑道", "   F  Pots   V  Return") };
+            let more = lang.text("↓ ↑ 调速   H 帮助   R 退出", "Down/up  Speed   H  Help   R  Exit");
+            format!("{view}   ·   {transport}{pots}   ·   {more}")
+        }
+    }
+}
+
+pub fn timeline(replay: Res<Replay>, mut parts: Query<(&Timeline, &mut Node)>) {
+    for (part, mut node) in &mut parts {
+        let Some((clip, player)) = replay.active() else {
+            if matches!(part, Timeline::Bar) && node.display != Display::None {
+                node.display = Display::None;
+            }
+            continue;
+        };
+        let position = |t: f64| percent((t / clip.duration() * 100.) as f32);
+        match part {
+            Timeline::Bar => node.display = Display::Flex,
+            Timeline::Elapsed => node.width = position(player.time),
+            Timeline::Pot(i) => {
+                if let Some(pot) = clip.pots.get(*i) {
+                    node.display = Display::Flex;
+                    node.left = position(pot.time);
+                } else {
+                    node.display = Display::None;
+                }
+            }
+        }
+    }
+}
+
 pub fn refresh(
-    (session, sim): (Res<Session>, Res<SimState>),
+    (session, sim, replay): (Res<Session>, Res<SimState>, Res<Replay>),
     controls: Res<Controls>,
     lang: Res<Language>,
     settings: Res<Settings>,
@@ -481,7 +613,8 @@ pub fn refresh(
     });
     let mut pocketed = 0;
     for (ball, cursor, mut node, mut border) in &mut slots {
-        let visible = controls.overview
+        let visible = replay.player.is_none()
+            && controls.overview
             && !session.reset_pending()
             && sim.balls.get(&ball.0).is_some_and(|b| b.pocketed);
         let display = if visible {
@@ -506,6 +639,26 @@ pub fn refresh(
     }
     for (label, mut text) in &mut labels {
         let value = match label {
+            _ if let Some((clip, player)) = replay.active() => {
+                replay_text(&lang, label, &controls, clip, player)
+            }
+            Label::Hint if replay.queued => lang
+                .text(
+                    "停球后自动回放这一杆     R 取消     仅剩余转时可按空格跳过",
+                    "Replay queued     R  Cancel     Space  Skip residual spin",
+                )
+                .to_owned(),
+            Label::Hint
+                if replay.notice > 0.
+                    && settings.draft.is_none()
+                    && session.phase() == SessionPhase::Ready =>
+            {
+                lang.text(
+                    "还没有可回放的击球，先打出一杆",
+                    "Play a shot before starting a replay",
+                )
+                .to_owned()
+            }
             Label::Mode if controls.overview => {
                 format!("{}  {pocketed}", lang.text("已落袋", "Pocketed"))
             }
@@ -552,8 +705,8 @@ pub fn refresh(
             ),
             Label::Hint if settings.draft.is_some() => {
                 let hint = lang.text(
-                    "保存后按 R 复位，T 试杆，Shift + T 大力试杆",
-                    "Save, reset with R, test with T or Shift + T",
+                    "保存后按 T 试杆，Shift + T 大力试杆，R 回放上一杆",
+                    "Save, test with T or Shift + T, replay with R",
                 );
                 if let Some(report) = session.last_report() {
                     format!(
@@ -568,8 +721,8 @@ pub fn refresh(
             }
             Label::Hint if controls.engaged && !controls.help && sim.only_spinning() => lang
                 .text(
-                    "空格  跳过余转     O  俯视     R  复位",
-                    "Space  Skip remaining spin     O  Overview     R  Reset",
+                    "空格  跳过余转     O  俯视     R  停球后回放",
+                    "Space  Skip remaining spin     O  Overview     R  Replay when settled",
                 )
                 .to_owned(),
             Label::Hint
@@ -578,8 +731,8 @@ pub fn refresh(
                     && !controls.help =>
             {
                 lang.text(
-                    "O  俯视     R  复位     停球后按 F2 调整打感",
-                    "O  Overview     R  Reset     F2  Adjust when settled",
+                    "O  俯视     R  停球后回放     停球后按 F2 调整打感",
+                    "O  Overview     R  Replay when settled     F2  Adjust when settled",
                 )
                 .to_owned()
             }

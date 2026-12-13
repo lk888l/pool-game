@@ -107,7 +107,7 @@ pub(super) fn spawn(p: &mut ChildSpawnerCommands, ivory: Handle<Image>) {
 }
 
 pub fn update_tip(
-    controls: Res<Controls>,
+    (controls, replay): (Res<Controls>, Res<crate::replay::Replay>),
     session: Res<Session>,
     settings: Res<Settings>,
     time: Res<Time<Real>>,
@@ -116,6 +116,7 @@ pub fn update_tip(
     marker: Single<(&mut Node, &mut UiTransform), With<Marker>>,
 ) {
     let visible = controls.engaged
+        && replay.player.is_none()
         && !controls.overview
         && controls.placement.is_none()
         && settings.draft.is_none()

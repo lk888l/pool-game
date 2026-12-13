@@ -29,13 +29,30 @@ impl Plugin for VisualReview {
                     free_play,
                     #[cfg(feature = "review-spin")]
                     spin_review,
+                    #[cfg(feature = "review-replay")]
+                    replay_review,
                 )
                     .chain()
                     .after(bevy::input::InputSystems)
                     .before(bevy::ui::UiSystems::Focus),
             )
-            .add_systems(Update, review_view.after(scene::update_view))
             .add_systems(Last, release_pointer);
+        #[cfg(feature = "review-replay")]
+        app.add_systems(
+            FixedUpdate,
+            verify_replay_poses
+                .after(billiards_sim::SimSet::Snapshot)
+                .before(billiards_sim::SimSet::Output),
+        );
+        #[cfg(feature = "review-replay")]
+        app.add_systems(
+            Update,
+            review_view
+                .after(scene::update_view)
+                .before(crate::surface::flex_nets),
+        );
+        #[cfg(not(feature = "review-replay"))]
+        app.add_systems(Update, review_view.after(scene::update_view));
         if app.world().resource::<Review>().mode == "views" {
             app.sub_app_mut(RenderApp)
                 .add_systems(ExtractSchedule, advance_view_clock);
@@ -47,6 +64,43 @@ impl Plugin for VisualReview {
                 .add_systems(ExtractSchedule, check_measured_frame);
         } else if app.world().resource::<Review>().is_break() {
             app.add_systems(FixedPostUpdate, record_break_pose);
+        }
+    }
+}
+
+// Compare each shot against its own recorded clip, including the last fixed
+// step before a scratch is re-spotted. A second break is a separate shot.
+#[cfg(feature = "review-replay")]
+fn verify_replay_poses(
+    session: Res<Session>,
+    sim: Res<SimState>,
+    replay: Res<crate::replay::Replay>,
+) {
+    let Some(shot) = session.active_command() else {
+        return;
+    };
+    let clip = replay
+        .clip
+        .as_ref()
+        .expect("recording from the first physics step");
+    assert_eq!(shot, clip.shot);
+    let tick = sim.tick();
+    let now = clip.strike_time() + tick as f64 / billiards_sim::HZ;
+    for id in sim.balls.keys() {
+        let actual = clip.pose(id, now);
+        match (sim.poses(id), actual) {
+            (Some([_, expected]), Some(played)) => {
+                assert!(
+                    expected.position.distance(played.position) < 1e-6,
+                    "{id} position, tick {tick}"
+                );
+                assert!(
+                    expected.rotation.dot(played.rotation).abs() > 0.99999,
+                    "{id} rotation, tick {tick}"
+                );
+            }
+            (None, None) => {}
+            _ => panic!("{id} visibility, tick {tick}"),
         }
     }
 }
@@ -209,9 +263,12 @@ fn free_play(
             assert_eq!(sim.balls.len(), 16);
             frame(&mut commands, &review, "free-opening".into());
         }
-        1 => buttons.press(MouseButton::Left),
-        2 => motion.delta = Vec2::new(80., -160.),
-        3 => {
+        1 => {
+            buttons.press(MouseButton::Left);
+            motion.delta = Vec2::new(80., 320.);
+            frame(&mut commands, &review, "free-half".into());
+        }
+        2 | 3 => {
             assert_eq!(controls.yaw, 0.);
             let lens = match &*camera.2 {
                 Projection::Perspective(lens) => Some(lens),
@@ -219,8 +276,19 @@ fn free_play(
                 _ => None,
             }
             .expect("lost cue view");
-            assert!((22.0..23.0).contains(&lens.fov.to_degrees()));
-            frame(&mut commands, &review, "free-zoom".into());
+            let table = &session.setup().table;
+            let ball = Vec3::new(cue.x, table.height_m + table.ball_radius_m, cue.z);
+            let distance = camera.1.translation().distance(ball);
+            if review.snapshots == 2 {
+                assert!((lens.fov.to_degrees() - 25.).abs() < 0.01);
+                assert!((distance - 2. * controls.distance).abs() < 1e-4);
+                // Drag from 0.5x through 1x to sqrt(2)x.
+                motion.delta = Vec2::new(80., -480.);
+            } else {
+                assert!((17.0..18.0).contains(&lens.fov.to_degrees()));
+                assert!((distance - controls.distance).abs() < 1e-4);
+                frame(&mut commands, &review, "free-zoom".into());
+            }
         }
         4 => buttons.release(MouseButton::Left),
         5 => keys.press(KeyCode::KeyM),
@@ -320,7 +388,7 @@ fn spin_review(
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mut buttons: ResMut<ButtonInput<MouseButton>>,
     mut motion: ResMut<AccumulatedMouseMotion>,
-    (controls, session): (Res<controls::Controls>, Res<Session>),
+    (controls, mut session): (Res<controls::Controls>, ResMut<Session>),
     time: Res<Time<Real>>,
     mut commands: Commands,
     mut exit: MessageWriter<AppExit>,
@@ -440,7 +508,7 @@ fn spin_review(
             assert!(tip.side < 0. && tip.height < 0.);
             capture(&mut commands, "strike");
         }
-        16 => keys.press(KeyR),
+        16 => session.reset(),
         17 => keys.press(F2),
         18 => keys.press(Tab),
         19 => {
@@ -463,6 +531,94 @@ fn spin_review(
     }
     review.timer = 0.;
     review.snapshots += 1;
+}
+
+// Enter the player with R during a real shot. Capture the normal replay
+// controls, including both camera presets and the transition back to live play.
+#[cfg(feature = "review-replay")]
+fn replay_review(
+    mut review: ResMut<Review>,
+    mut session: ResMut<Session>,
+    replay: Res<crate::replay::Replay>,
+    sim: Res<SimState>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut commands: Commands,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if review.mode != "replay" || !review.full_size || review.elapsed < 8. {
+        return;
+    }
+    // Keep the end stop and the paused frame visible before the preview loops.
+    const FRAMES: usize = 138;
+    keys.reset_all();
+    let (layout, take, id) = [(4, "side", "cue"), (8, "corner", "10")][review.layout];
+    match review.stage {
+        Stage::Load => {
+            commands.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(40),
+            ));
+            assert!(session.select(layout));
+            review.timer = 0.;
+            review.snapshots = 0;
+            review.stage = Stage::Aim;
+        }
+        Stage::Aim if review.timer > 0.6 => {
+            keys.press(KeyCode::KeyT);
+            review.stage = Stage::Strike;
+        }
+        Stage::Strike => {
+            assert_eq!(session.phase(), SessionPhase::InMotion);
+            keys.press(KeyCode::KeyR);
+            review.stage = Stage::Observe;
+        }
+        Stage::Observe => {
+            let Some((clip, player)) = replay.active() else {
+                assert!(review.timer < 25., "replay never opened");
+                return;
+            };
+            assert_eq!(clip.pots.len(), 1, "{:?}", session.last_report());
+            assert!(!sim.moving && session.last_report().is_some());
+            assert_eq!(sim.balls[id].pocketed, id != "cue");
+            let i = review.snapshots;
+            match i {
+                10 => keys.press(KeyCode::KeyF),
+                11 | 83 | 86 => keys.press(KeyCode::ArrowUp),
+                23 => keys.press(KeyCode::ArrowDown),
+                56 => keys.press(KeyCode::KeyV),
+                82 => {
+                    let pose = clip.pose(id, player.time).unwrap();
+                    assert!(pose.position.y < -0.04, "missing descent: {pose:?}");
+                }
+                FRAMES => {
+                    assert!(player.paused && player.time == clip.duration());
+                    assert!(clip.pose(id, player.time).unwrap().position.y < -0.1);
+                    keys.press(KeyCode::KeyR);
+                    review.stage = Stage::Finish;
+                    return;
+                }
+                _ => {}
+            }
+            frame(&mut commands, &review, format!("replay-{take}-{i:03}"));
+            review.snapshots += 1;
+        }
+        Stage::Finish => {
+            assert!(replay.player.is_none() && session.last_report().is_some());
+            assert_eq!(sim.balls[id].pocketed, id != "cue");
+            if review
+                .output
+                .join(format!("replay-{take}-{:03}.rgba", FRAMES - 1))
+                .exists()
+            {
+                if review.layout == 0 {
+                    review.layout += 1;
+                    review.stage = Stage::Load;
+                } else {
+                    exit.write(AppExit::Success);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn input(
@@ -520,6 +676,15 @@ fn input(
             ("shaft", 37.0),
             ("ferrule", 38.5),
             ("reflections", 40.0),
+            ("side-vertical", 41.5),
+            ("corner-vertical", 43.0),
+            ("side-bed", 44.5),
+            ("corner-bed", 46.),
+            ("side-return", 47.5),
+            ("corner-return", 49.),
+            ("corner-flap", 50.5),
+            ("side-flap", 52.),
+            ("corner-end", 53.5),
         ]
         .get(review.snapshots)
             && elapsed > *at
@@ -547,7 +712,7 @@ fn input(
             }
         }
         review.timer = elapsed;
-        if elapsed > 40.5 && review.output.join("reflections.rgba").exists() {
+        if elapsed > 54. && review.output.join("corner-end.rgba").exists() {
             exit.write(AppExit::Success);
         }
         return;
@@ -606,7 +771,7 @@ fn input(
         }
         return;
     }
-    if review.elapsed < 8. || matches!(review.mode.as_str(), "free" | "spin") {
+    if review.elapsed < 8. || matches!(review.mode.as_str(), "free" | "spin" | "replay") {
         return;
     }
     if review.mode == "switch" {
@@ -736,7 +901,7 @@ fn input(
                 review.timer = 0.;
             }
             Stage::Strike => {
-                keys.press(KeyCode::KeyR);
+                session.reset();
                 review.layout += 1;
                 review.stage = Stage::Aim;
                 review.timer = 0.;
@@ -758,7 +923,7 @@ fn input(
                 } else {
                     assert_eq!(session.practice_count(), 1);
                     if review.mode == "repeat" {
-                        keys.press(KeyCode::KeyR);
+                        session.reset();
                     }
                 }
                 assert_eq!(session.setup().practice.balls.len(), 16);
@@ -766,7 +931,6 @@ fn input(
                 review.timer = 0.;
             }
             Stage::Aim if review.timer > 1.5 => {
-                keys.release(KeyCode::KeyR);
                 keys.press(KeyCode::ShiftLeft);
                 keys.press(KeyCode::KeyT);
                 review.stage = Stage::Observe;
@@ -884,7 +1048,7 @@ fn input(
                 review.snapshots += 1;
             }
             let moments: &[f32] = if review.layout == 4 {
-                &[0.02, 0.12, 0.40, 0.62, 0.68, 0.88]
+                &[0.02, 0.30, 0.49, 0.55, 0.59, 0.68]
             } else {
                 &[0.02, 0.12, 0.40]
             };
@@ -965,6 +1129,18 @@ fn review_view(
                 Vec3::new(-0.894, 0.994, 0.090),
                 Vec3::new(-0.777, 0.838, 0.0),
             )),
+            e if e >= 52.5 => Some((Vec3::new(2.20, 0.95, 0.85), Vec3::new(1.19, 0.786, 0.565))),
+            e if e >= 51. => Some((
+                Vec3::new(-0.06, 0.862, -1.245),
+                Vec3::new(0., 0.775, -0.727),
+            )),
+            e if e >= 49.5 => Some((Vec3::new(1.55, 0.91, 1.29), Vec3::new(1.255, 0.78, 0.716))),
+            e if e >= 48. => Some((Vec3::new(1.82, 0.95, 1.12), Vec3::new(1.29, 0.702, 0.682))),
+            e if e >= 46.5 => Some((Vec3::new(0.14, 0.96, 1.39), Vec3::new(0., 0.715, 0.71))),
+            e if e >= 45. => Some((Vec3::new(1., 0.946, 0.365), Vec3::new(1.27, 0.826, 0.635))),
+            e if e >= 43.5 => Some((Vec3::new(0., 0.946, 0.235), Vec3::new(0., 0.826, 0.685))),
+            e if e >= 42. => Some((Vec3::new(1.269, 1.38, 0.634), Vec3::new(1.27, 0.80, 0.635))),
+            e if e >= 40.5 => Some((Vec3::new(0., 1.38, 0.669), Vec3::new(0., 0.8, 0.67))),
             e if e >= 39. => Some((
                 Vec3::new(-0.592, 0.889, -0.102),
                 Vec3::new(-0.636, 0.831, 0.),

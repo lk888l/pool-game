@@ -16,6 +16,10 @@ struct TableLight {
     axis: vec4<f32>,       // toward the butt, length
     counts: vec4<f32>,     // sections, environment intensity, padding, visible balls
     strip: array<vec4<f32>, 7>, // x,z and half widths
+    corner: vec4<f32>,     // absolute centre x,z, back radius, facing depth
+    middle: vec4<f32>,
+    shelf: vec4<f32>,      // corner and middle shelf half-width and sag
+    frame: vec4<f32>,      // outer half-extents and radii of the two slate arcs
     tiles: array<u32, 512>,
     pieces: array<CueSection, 24>,
     balls: array<Ball>,
@@ -63,21 +67,25 @@ fn strip_axis(rect: vec4<f32>) -> vec3<f32> {
 
 // Unit Lambert response, two Gauss points along the long dimension.
 // Each aperture is small along its other axis. E/pi per unit radiance.
-fn strip_weight(delta: vec3<f32>, normal: vec3<f32>, rect: vec4<f32>) -> f32 {
+fn strip_response(delta: vec3<f32>, normal: vec3<f32>, rect: vec4<f32>) -> vec2<f32> {
     let offset = strip_axis(rect) * (max(rect.z,rect.w) * 0.57735027);
     let a = delta - offset;
     let b = delta + offset;
     let ia = 1.0 / max(dot(a,a), 1e-5);
     let ib = 1.0 / max(dot(b,b), 1e-5);
-    let sum = max(dot(normal,a),0.)*ia*ia + max(dot(normal,b),0.)*ib*ib;
-    return (0.63661977*rect.z*rect.w)*max(delta.y,0.)*sum;
+    let lit = max(vec2<f32>(dot(normal,a),dot(normal,b)),vec2<f32>(0.));
+    let sum = lit.x*ia*ia + lit.y*ib*ib;
+    let weight = (0.63661977*rect.z*rect.w)*max(delta.y,0.)*sum;
+    // Mean projected length of the same two lit samples. Near a curved
+    // cushion one end can still be bright when the midpoint is hidden.
+    return vec2<f32>(weight, 0.5*(lit.x+lit.y));
 }
 
 fn canopy(p: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     var energy = 0.;
     for (var i = 0u; i < 7u; i++) {
         let rect = scene.strip[i];
-        energy += strip_weight(strip_delta(p,rect),normal,rect);
+        energy += strip_response(strip_delta(p,rect),normal,rect).x;
     }
     return scene.lamp.rgb * energy;
 }

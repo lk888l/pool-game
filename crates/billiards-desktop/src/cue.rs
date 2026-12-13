@@ -247,10 +247,14 @@ pub fn spawn(
 
 pub fn select(
     settings: Res<crate::settings::Settings>,
+    replay: Res<crate::replay::Replay>,
     mut cues: Query<(&CueKind, &mut Visibility)>,
 ) {
+    let selected = replay
+        .active()
+        .map_or_else(|| settings.cue(), |(clip, _)| clip.cue);
     for (kind, mut visible) in &mut cues {
-        visible.set_if_neq(if settings.cue() == *kind {
+        visible.set_if_neq(if selected == *kind {
             Visibility::Inherited
         } else {
             Visibility::Hidden

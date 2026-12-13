@@ -14,6 +14,8 @@ pub struct RailProfile {
     pub id: RailId,
     /// Open collision polyline from throat to throat, following the cushion nose.
     pub face: Vec<Point>,
+    /// The first and last vertices supported by the slate.
+    pub shelf_indices: [usize; 2],
     /// Implicitly closed CCW polygon, including the cushion backing.
     pub outline: Vec<Point>,
     /// Outer edge where the wooden rail meets the rubber, ordered like the face.
@@ -23,11 +25,53 @@ pub struct RailProfile {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pocket {
     pub id: PocketId,
+    /// Narrowest chord of the rubber. The slate ends sooner at a side pocket.
     pub mouth: [Point; 2],
+    pub shelf_edge: ShelfEdge,
     /// Unit direction from the playing area into the pocket.
     pub outward: Point,
-    /// Ordered like the mouth, one throat depth farther into the pocket.
+    /// Back of the jaws, in the same order as the narrowest chord.
     pub capture: [Point; 2],
+}
+
+/// Segment of a circle cut in the slate between the two rubber facings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShelfEdge {
+    pub ends: [Point; 2],
+    pub half_width: f32,
+    pub sag: f32,
+}
+
+impl ShelfEdge {
+    fn new(ends: [Point; 2], side: bool) -> Self {
+        let half_width = (ends[0] - ends[1]).length() * 0.5;
+        Self {
+            ends,
+            half_width,
+            sag: half_width * if side { 0.57 } else { 0.36 },
+        }
+    }
+
+    pub fn radius(self) -> f32 {
+        (self.half_width * self.half_width + self.sag * self.sag) / (2. * self.sag)
+    }
+
+    pub fn inset(self, across: f32) -> f32 {
+        let radius = self.radius();
+        (self.sag + (radius * radius - across * across).max(0.).sqrt() - radius).max(0.)
+    }
+}
+
+impl Pocket {
+    /// Curved edge of the slate, from one jaw to the other. A ball loses
+    /// support here, ahead of the narrowest part of the rubber.
+    pub fn shelf(&self, t: f32) -> Point {
+        let [a, b] = self.shelf_edge.ends;
+        let inset = self
+            .shelf_edge
+            .inset((2. * t - 1.) * self.shelf_edge.half_width);
+        a + (b - a) * t - self.outward * inset
+    }
 }
 
 /// One micrometre of tolerance for positions serialized in metres.
@@ -36,9 +80,14 @@ pub(crate) const PLACEMENT_TOLERANCE: f32 = 1e-6;
 impl TableGeometry {
     /// The same bed cutouts and cushion faces constrain initial and in-game placement.
     pub fn supports_ball(&self, center: Point, radius: f32) -> bool {
+        self.clears_cushions(center, radius) && contains(&self.bed_outline, center)
+    }
+
+    /// The space between the curved rubber faces continues beyond the slate.
+    /// A ball there can strike the opposite facing before it falls below it.
+    pub fn clears_cushions(&self, center: Point, radius: f32) -> bool {
         center.x.is_finite()
             && center.z.is_finite()
-            && contains(&self.bed_outline, center)
             && self.rails.iter().all(|rail| {
                 !contains(&rail.outline, center)
                     && rail.face.windows(2).all(|edge| {
@@ -99,20 +148,23 @@ struct Jaw {
     nose: Point,
     arc: Vec<Point>,
     mouth: Point,
+    lip: Point,
     throat: Point,
 }
 
 impl TableSpec {
-    fn jaw_radius(&self) -> f32 {
-        self.ball_radius_m * 0.68
+    // Fit the plan silhouettes in ball diameters. Corners have a long, nearly
+    // parallel channel. The side jaws continue to converge above the slate cut.
+    fn jaw_radii(&self) -> (f32, f32) {
+        (self.ball_radius_m * 2.65, self.ball_radius_m * 1.80)
     }
 
     /// Distances along the rail from the nominal corner/side opening to the straight nose.
     pub(crate) fn nose_offsets(&self) -> (f32, f32) {
-        let radius = self.jaw_radius();
+        let (corner_radius, side_radius) = self.jaw_radii();
         // Project the end of the 45° corner fillet onto the diagonal mouth chord.
-        let corner = self.corner_mouth_m * FRAC_1_SQRT_2 + radius * (SQRT_2 - 1.0);
-        let side = self.side_mouth_m / 2.0 + radius;
+        let corner = self.corner_mouth_m * FRAC_1_SQRT_2 + corner_radius * (SQRT_2 - 1.0);
+        let side = self.side_mouth_m / 2.0 + side_radius;
         (corner, side)
     }
 
@@ -158,17 +210,11 @@ impl TableSpec {
             outline.reverse();
             rails.push(RailProfile {
                 id: RAIL_NAMES[i].into(),
+                shelf_indices: [start.lip, end.lip]
+                    .map(|lip| face.iter().position(|&p| p == lip).expect("shelf on jaw")),
                 face,
                 outline,
                 backing,
-            });
-
-            let previous_end = &ends[(i + 5) % 6].1;
-            pockets.push(Pocket {
-                id: POCKET_NAMES[i].into(),
-                mouth: [previous_end.mouth, start.mouth],
-                outward: OUTWARD[i],
-                capture: [previous_end.throat, start.throat],
             });
 
             // Extend the cloth under the cushion, then cut an inward curve across
@@ -176,15 +222,26 @@ impl TableSpec {
             let under_cushion = *normal * (self.ball_radius_m * 1.25);
             bed_outline.extend([start.nose + under_cushion, end.nose + under_cushion]);
             let next = (i + 1) % 6;
-            let a = end.mouth;
-            let b = ends[next].0.mouth;
-            let control = (a + b) * 0.5 - OUTWARD[next] * ((b - a).length() * 0.36);
-            for sample in 0..=8 {
-                let t = sample as f32 / 8.0;
-                let s = 1.0 - t;
-                bed_outline.push(a * (s * s) + control * (2.0 * s * t) + b * (t * t));
-            }
+            let pocket = Pocket {
+                id: POCKET_NAMES[next].into(),
+                mouth: [end.mouth, ends[next].0.mouth],
+                shelf_edge: ShelfEdge::new([end.lip, ends[next].0.lip], next == 1 || next == 4),
+                outward: OUTWARD[next],
+                capture: [end.throat, ends[next].0.throat],
+            };
+            // Continue the slate a short way beneath each facing. Without
+            // this return the cut runs diagonally out from under the rubber.
+            let [left, right] = pocket.shelf_edge.ends;
+            let chord = left - right;
+            let allowance = chord * (0.65 * self.ball_radius_m / chord.length());
+            let under_facing = pocket.outward * (0.10 * self.ball_radius_m);
+            bed_outline.push(left + allowance + under_facing);
+            bed_outline.extend((0..=24).map(|j| pocket.shelf(j as f32 / 24.)));
+            bed_outline.push(right - allowance + under_facing);
+            pockets.push(pocket);
         }
+        // Pocket i sits between rails i - 1 and i.
+        pockets.rotate_right(1);
         TableGeometry {
             rails,
             pockets,
@@ -193,26 +250,41 @@ impl TableSpec {
     }
 
     fn jaw(&self, pocket: usize, vertex: Point, into_rail: Point, normal: Point) -> Jaw {
-        let radius = self.jaw_radius();
+        let (corner_radius, side_radius) = self.jaw_radii();
         let (corner, side) = self.nose_offsets();
-        let (theta, offset) = if pocket == 1 || pocket == 4 {
-            (FRAC_PI_2, side)
+        let is_side = pocket == 1 || pocket == 4;
+        let (theta, offset, rx, rz) = if is_side {
+            (FRAC_PI_2, side, side_radius, self.ball_radius_m * 2.45)
         } else {
-            (FRAC_PI_4, corner)
+            (FRAC_PI_4, corner, corner_radius, corner_radius)
         };
         let nose = vertex + into_rail * offset;
-        let arc: Vec<_> = (0..=8)
+        let arc: Vec<_> = (0..=24)
             .map(|sample| {
-                let angle = theta * sample as f32 / 8.0;
-                nose - into_rail * (radius * angle.sin()) + normal * (radius * (1.0 - angle.cos()))
+                let angle = theta * sample as f32 / 24.0;
+                nose - into_rail * (rx * angle.sin()) + normal * (rz * (1.0 - angle.cos()))
             })
             .collect();
-        let mouth = arc[8];
-        let throat = mouth + OUTWARD[pocket] * (self.ball_radius_m * 1.4);
+        let mouth = arc[24];
+        // The oval side nose is still turning when the slate ends. Only
+        // the short section under the leather is parallel. On a corner the
+        // circular nose ends at the slate, followed by a very slight relief.
+        let lip = if is_side { arc[17] } else { mouth };
+        let out = OUTWARD[pocket];
+        let lateral = into_rail - out * into_rail.dot(out);
+        let across = lateral * (1. / lateral.length());
+        let depth = self.ball_radius_m * if is_side { 0.08 } else { 1.78 };
+        let relief = if is_side {
+            0.
+        } else {
+            1_f32.to_radians().tan()
+        };
+        let throat = mouth + (out + across * relief) * depth;
         Jaw {
             nose,
             arc,
             mouth,
+            lip,
             throat,
         }
     }

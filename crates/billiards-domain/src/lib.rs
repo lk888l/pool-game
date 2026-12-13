@@ -4,7 +4,7 @@ mod catalog;
 mod geometry;
 
 pub use catalog::{Catalog, CatalogError};
-pub use geometry::{Pocket, RailProfile, TableGeometry};
+pub use geometry::{Pocket, RailProfile, ShelfEdge, TableGeometry};
 use serde::{Deserialize, Serialize};
 use std::ops::{Add, Mul, Sub};
 

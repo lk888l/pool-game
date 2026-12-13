@@ -28,15 +28,18 @@ CLIPS = {
     "motion": (("pan", 16, 100), ("roll", 20, 100)),
     "break": (("break", 30, 80),),
     "spin-demo": (("tip", 125, 40),),
+    "replay": tuple((name, 138, 40) for name in ("replay-side", "replay-corner")),
 }
-FREE_VIEWS = ("opening", "zoom", "move", "pocket", "drag", "return", "shuffle")
+FREE_VIEWS = ("opening", "half", "zoom", "move", "pocket", "drag", "return", "shuffle")
 SPIN_VIEWS = ("center", "high-right", "locked", "low-left", "limit", "backswing", "strike", "settings", "help")
 VIEW_NAMES = (
     "aim", "overview", "pocket", "corner", "side",
     "nap-with", "nap-against", "resin-ball", "resin-cue",
     "snooker", "snooker-detail", "american", "settings", "mouse", "spread", "rack", "rack-detail",
     "inlay", "lip", "club", "shaft",
-    "ferrule", "reflections",
+    "ferrule", "reflections", "side-vertical", "corner-vertical",
+    "side-bed", "corner-bed", "side-return", "corner-return",
+    "corner-flap", "side-flap", "corner-end",
 )
 WINDOW_SETTINGS = """resolution: bevy::window::WindowResolution::new(1920, 1080).with_scale_factor_override(1.),
                 focused: false,
@@ -57,6 +60,7 @@ def add_review_layouts(assets):
         ("cushion", (-0.56, -0.14), (0.56, -0.30), (0.8, 0.6)),
         ("jaw", (0.0435, 0.475), (-0.8, -0.42), (0.0, 1.0)),
         ("side-pocket", (0.0, 0.475), (-0.8, -0.42), (0.0, 1.0)),
+        ("corner-pocket", (0.99, 0.355), (1.155, 0.52), (0.70710678, 0.70710678)),
     ]:
         fixture = f"""(
     id: "{layout}", name: "{layout}",
@@ -67,6 +71,8 @@ def add_review_layouts(assets):
     ],
     aim: (x: {aim[0]}, z: {aim[1]}),
 )"""
+        if layout == "corner-pocket":
+            fixture = fixture.replace('id: "object"', 'id: "10"')
         (folder / f"{layout}.ron").write_text(fixture, encoding="utf-8")
     opening = "free" if (folder / "free.ron").is_file() else "rack"
     if not (folder / "spread.ron").is_file():
@@ -89,7 +95,7 @@ def add_review_layouts(assets):
     ],
     aim: (x: 1.0, z: 0.0),
 )""", encoding="utf-8")
-    names = ["straight", "cut", "cushion", "jaw", "side-pocket", opening, "spread", "optics"]
+    names = ["straight", "cut", "cushion", "jaw", "side-pocket", opening, "spread", "optics", "corner-pocket"]
     paths = ", ".join(f'"practices/{name}.ron"' for name in names)
     catalog = (assets / "catalog.ron").read_text(encoding="utf-8")
     catalog = re.sub(r"practices:\s*\[[^\]]*\]", f"practices: [{paths}]", catalog)
@@ -116,9 +122,13 @@ def prepare(source, work, binary="billiards-visual-review", *, vsync=False):
     with (desktop / "Cargo.toml").open("a", encoding="utf-8") as manifest:
         manifest.write(f'\n[[bin]]\nname="{binary}"\npath="src/review.rs"\n')
         # The comparative view and timing passes also build pre-spin versions.
-        manifest.write('\n[features]\nreview-spin=[]\n')
+        manifest.write('\n[features]\nreview-spin=[]\nreview-replay=[]\n')
+        features = []
         if 'fn adjusting_tip(' in (desktop / "src/controls.rs").read_text(encoding="utf-8"):
-            manifest.write('default=["review-spin"]\n')
+            features.append("review-spin")
+        if (desktop / "src/replay.rs").is_file():
+            features.append("review-replay")
+        manifest.write(f'default={json.dumps(features)}\n')
     add_review_layouts(work / "assets")
 
 
@@ -150,8 +160,8 @@ def export_frames(output, mode, keep_native=False):
                 output / (take + ".webp"), save_all=True, append_images=frames[1:],
                 duration=duration, loop=0, quality=88,
             )
-            if keep_native:
-                for raw in sequence:
+            for index, raw in enumerate(sequence):
+                if keep_native or (mode == "replay" and index in (0, 9, 28, 34, 39, 44, 51, 70, 81, 93, 115, 137)):
                     open_frame(raw).save(raw.with_suffix(".png"), compress_level=2)
             for raw in sequence:
                 raw.unlink()
@@ -251,10 +261,10 @@ def summarize(output, log, full_table, *, vsync=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("label", choices=["before", "after", "review", "control", "feel", "free", "spin", "studio-before", "studio-after", "studio-test"])
+    parser.add_argument("label", choices=["before", "after", "review", "control", "feel", "free", "spin", "studio-before", "studio-after", "studio-test", "pockets", "pockets-test"])
     parser.add_argument(
         "--modes", nargs="+", default=MODES,
-        choices=(*MODES, "bench16", "break", "opening", "repeat", "calibrate", "free", "spin", "spin-demo", "switch"),
+        choices=(*MODES, "bench16", "break", "opening", "repeat", "calibrate", "free", "spin", "spin-demo", "switch", "replay"),
     )
     parser.add_argument("--keep-native", action="store_true", help="save unscaled, lossless PNG motion sequences")
     parser.add_argument("--quick-views", action="store_true", help="shorten pauses between stills during material development")

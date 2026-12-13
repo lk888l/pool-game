@@ -17,8 +17,8 @@ Design reference: https://www.joy147.com/newsinfo/106285.html (Q8 乔氏金腿)
   and vertical leg pilasters (扣板 / 小扣板) — low-glare, rich deep tone with no
   washed-out specular sheen.
 - Wide upper champagne-gold side trim band (插条), stepped lower gold apron valance,
-  gold pilaster borders, curved antique-brass ball-return tracks (滑道), and curved
-  brass rest-cue hooks (大铜钩 / 小铜钩).
+  gold pilaster borders and curved brass rest-cue hooks (大铜钩 / 小铜钩).
+  The pocket irons and return wires follow the simulation path at runtime.
 """
 
 from __future__ import annotations
@@ -29,11 +29,11 @@ import math
 import struct
 import tempfile
 import time
+from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw
-
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT_GLB = ROOT / "assets" / "models" / "q8-cabinet.glb"
@@ -484,7 +484,7 @@ class MeshBucket:
         pts = [np.array(p, dtype=np.float64) for p in points]
         for _ in range(2):
             rounded = [pts[0]]
-            for a, b in zip(pts, pts[1:]):
+            for a, b in pairwise(pts):
                 rounded.extend((a * 0.75 + b * 0.25, a * 0.25 + b * 0.75))
             rounded.append(pts[-1])
             pts = rounded
@@ -689,11 +689,8 @@ def add_hex_paneled_shaft(
 
         # Outward unit normal of this flat hexagonal face
         fnx, fnz = math.cos(a_center), math.sin(a_center)
-        # Tangent along face width (rightward when facing outward)
-        ftx, ftz = -fnz, fnx
-
         # Helper to map (u_frac in [-1, 1], v_frac in [0, 1], depth_inward) onto the tapered face
-        def face_pt(u_frac: float, v_frac: float, depth: float = 0.0):
+        def face_pt(u_frac: float, v_frac: float, depth: float = 0.0, normal=(fnx, fnz)):
             y = yb_in + (yt_in - yb_in) * v_frac
             t_full = (y - y_bot) / h
             r_corner = r_bot + (r_top - r_bot) * t_full
@@ -701,8 +698,9 @@ def add_hex_paneled_shaft(
             # Using chamfered corner at angle (pi/6 - chamfer_ang):
             d_face = r_corner * math.cos(math.pi / sides - chamfer_ang)
             half_w = r_corner * math.sin(math.pi / sides - chamfer_ang)
-            x = cx + (d_face - depth) * fnx + (u_frac * half_w) * ftx
-            z = cz + (d_face - depth) * fnz + (u_frac * half_w) * ftz
+            nx, nz = normal
+            x = cx + (d_face - depth) * nx - (u_frac * half_w) * nz
+            z = cz + (d_face - depth) * nz + (u_frac * half_w) * nx
             return (x, y, z)
 
         out_hint = (fnx, 0.0, fnz)
@@ -914,13 +912,24 @@ def build_q8_cabinet() -> dict[str, MeshBucket]:
 
     def insert(along_x, start, end, side):
         out = 0.767 if along_x else 1.407
+        def lip_end(station):
+            if not along_x:
+                return math.copysign(0.631, station)
+            return math.copysign(1.265 if abs(station) > 1.0 else 0.048, station)
+
         for bucket, depth, setback, low, high, bevel in [
-            (graphite, 0.034, 0.003, 0.789, 0.797, 0.0012),
-            (trim,     0.038, 0.000, 0.737, 0.791, 0.0025),
-            (bronze,   0.039, 0.002, 0.732, 0.737, 0.0010),
-            (wood,     0.038, 0.003, 0.725, 0.732, 0.0018),
+            (graphite, 0.027, 0.003, 0.789, 0.797, 0.0012),
+            (trim,     0.030, 0.000, 0.737, 0.791, 0.0025),
+            (bronze,   0.031, 0.002, 0.732, 0.737, 0.0010),
+            (wood,     0.030, 0.003, 0.725, 0.732, 0.0018),
         ]:
             rail_box(bucket, along_x, start, end, side, out-setback, depth, low, high, bevel)
+            # The thin face of the insert continues under the edge of the
+            # leather. Only the backing has to stop short of the net.
+            for edge in (start, end):
+                a, b = sorted((edge, lip_end(edge)))
+                rail_box(bucket, along_x, a - 0.001, b + 0.001, side,
+                         out-setback-0.0004, 0.009, low+0.00015, high-0.00015, min(bevel, 0.001))
 
     def apron(along_x, start, end, side):
         # The lower moulding sweeps up between the leg blocks. The veneer is a
@@ -941,31 +950,33 @@ def build_q8_cabinet() -> dict[str, MeshBucket]:
                     point(t, bottom+0.026, 0.0010), point(t, bottom+0.003, 0.0010),
                     point(t, bottom, 0.0040), point(t, bottom, 0.032)]
         sections = [section(t) for t in [0, .018, .040, .065, .085, .10, .90, .915, .935, .960, .982, 1]]
-        for a, b in zip(sections, sections[1:]):
+        for a, b in pairwise(sections):
             for i, material in enumerate([wood, wood, bronze, trim, trim, trim, graphite]):
                 normal = (0, 1, 0) if i == 0 else (0, -1, 0) if i == 6 else facing
                 material.add_quad_flat(a[i], b[i], b[i+1], a[i+1], normal, uv_axis)
             wood.add_quad_flat(a[-1], b[-1], b[0], a[0], tuple(-v for v in facing), uv_axis)
 
     for side in (-1, 1):
-        for start, end in [(-1.246, -0.044), (0.044, 1.246)]:
+        # The insert stops short of the bulge in the woven bag, including
+        # a few millimetres of allowance for cotton deflection on impact.
+        for start, end in [(-1.238, -0.058), (0.058, 1.238)]:
             insert(True, start, end, side)
         insert(False, -0.611, 0.611, side)
         for start, end in [(-1.138, -0.136), (0.136, 1.138)]:
             apron(True, start, end, side)
         apron(False, -0.508, 0.508, side)
 
-        # Veneered leg blocks flank the bag; their narrow metal stiles sit
-        # flush with the panel face, leaving room for the hanging net and cage.
-        for along_x, ranges in [(True, [(-1.265, -1.136), (-.138, -.075),
-                                        (.075, .138), (1.136, 1.265)]),
-                                (False, [(-.621, -.506), (.506, .621)])]:
+        # The metal stiles wrap just past the veneer. Let the foot stand a
+        # little prouder still, so neither shares an end face at grazing angles.
+        for along_x, ranges in [(True, [(-1.238, -1.136), (-.138, -.075),
+                                        (.075, .138), (1.136, 1.238)]),
+                                (False, [(-.602, -.506), (.506, .602)])]:
             out = .760 if along_x else 1.400
             for start, end in ranges:
                 rail_box(wood, along_x, start, end, side, out, .078, .555, .730, .003)
-                for edge in [start, end-.006]:
+                for edge in (start-.0006, end-.0054):
                     rail_box(trim, along_x, edge, edge+.006, side, out+.001, .018, .556, .727, .001)
-                rail_box(trim, along_x, start, end, side, out+.001, .078, .551, .562, .002)
+                rail_box(trim, along_x, start-.0009, end+.0009, side, out+.0013, .078, .551, .562, .002)
         for x in [-1.16, 0.0, 1.16]:
             z = side * (.585 if x == 0 else .560)
             # Offset the head of each leg into the chassis. The shoe remains
@@ -995,54 +1006,8 @@ def build_q8_cabinet() -> dict[str, MeshBucket]:
     for lx, lz in leg_positions:
         build_diamond_leg(gold, trim, rubber, lx, lz)
 
-    # 6. Authentic Brass Ball-Return Tracks ("滑道") & Rest-Cue Hooks ("大铜钩" / "小铜钩")
-    # 6A. Twin curved brass ball-return guide rails under each corner pocket sweeping toward the long side
-    for sx in (-1.0, 1.0):
-        for sz in (-1.0, 1.0):
-            for y_off, z_off in ((0.0, 0.0), (0.014, 0.016)):
-                pts = [
-                    (sx * 1.345, 0.606 + y_off, sz * (0.640 + z_off)),
-                    (sx * 1.358, 0.584 + y_off, sz * (0.693 + z_off)),
-                    (sx * 1.315, 0.574 + y_off, sz * (0.756 + z_off)),
-                    (sx * 1.210, 0.578 + y_off, sz * (0.772 + z_off)),
-                    (sx * 1.055, 0.585 + y_off, sz * (0.768 + z_off)),
-                    (sx * 1.015, 0.596 + y_off, sz * (0.754 + z_off)),
-                ]
-                bronze.add_tube(pts, radius=0.0042, sides=10)
-            # Vertical brass hanger strap & mounting nut ("滑道螺母")
-            bronze.add_tube(
-                [
-                    (sx * 1.020, 0.586, sz * 0.763),
-                    (sx * 1.020, 0.688, sz * 0.760),
-                    (sx * 1.020, 0.700, sz * 0.752),
-                ],
-                radius=0.0038,
-                sides=8,
-            )
-            trim.add_turned(sx * 1.020, sz * 0.762, [(0.692, 0.008), (0.706, 0.008)], steps=10)
-
-    # 6B. Twin curved brass ball-return guide rails under each middle pocket sweeping toward -X
-    for sz in (-1.0, 1.0):
-        for y_off, z_off in ((0.0, 0.0), (0.014, 0.015)):
-            pts = [
-                (0.055, 0.602 + y_off, sz * (0.720 + z_off)),
-                (0.000, 0.576 + y_off, sz * (0.758 + z_off)),
-                (-0.115, 0.576 + y_off, sz * (0.770 + z_off)),
-                (-0.245, 0.584 + y_off, sz * (0.768 + z_off)),
-                (-0.285, 0.595 + y_off, sz * (0.754 + z_off)),
-            ]
-            bronze.add_tube(pts, radius=0.0042, sides=10)
-        bronze.add_tube(
-            [
-                (-0.280, 0.586, sz * 0.763),
-                (-0.280, 0.688, sz * 0.760),
-                (-0.280, 0.700, sz * 0.752),
-            ],
-            radius=0.0038,
-            sides=8,
-        )
-
-    # 6C. Curved brass rest-cue hooks ("大铜钩" on long aprons, "小铜钩" on end aprons)
+    # 6. Curved brass rest-cue hooks. Leave the six lanes clear for the
+    # runtime irons, generated from the same curve as the moving balls.
     for sz in (-1.0, 1.0):
         for hx in (-0.64, 0.64):
             hook_pts = [

@@ -46,7 +46,9 @@ class GalleryTests(unittest.TestCase):
                 offset=28 + length + view.get("byteOffset", 0) + attr.get("byteOffset", 0),
             )
 
-        # Conservative clearance boxes between the shelf and bowl floor.
+        # Conservative clearance boxes in the exported cabinet. The falling
+        # centre must clear the underside of the trim and the shoe on each
+        # leg, including a ball radius on both sides of the brass outlet.
         for mesh in doc["meshes"]:
             for part in mesh["primitives"]:
                 xyz = accessor(part["attributes"]["POSITION"]).reshape(-1, 3)
@@ -61,9 +63,23 @@ class GalleryTests(unittest.TestCase):
                             )
                         else:
                             bounds = ((-0.039, 0.637, side * 0.645), (0.039, 0.799, side * 0.722))
-                        corner, opposite = np.sort(bounds, axis=0)
-                        overlaps = np.all((hi > corner) & (lo < opposite), axis=1)
-                        self.assertFalse(np.any(overlaps), (mesh["name"], end, side))
+                        x = end * 1.3035
+                        z = 0.6685 if end else 0.7030
+                        outlet = (
+                            (x - 0.029, 0.527, side * (z - 0.029)),
+                            (x + 0.029, 0.662, side * 0.775),
+                        )
+                        # Both middle returns go towards -X. Corner returns
+                        # curve inwards from their respective ends.
+                        direction = 1 if end == -1 else -1
+                        track = (
+                            (x - direction * 0.029, 0.490, side * 0.774),
+                            (x + direction * 0.430, 0.596, side * 0.834),
+                        )
+                        for region in (bounds, outlet, track):
+                            corner, opposite = np.sort(region, axis=0)
+                            overlaps = np.all((hi > corner) & (lo < opposite), axis=1)
+                            self.assertFalse(np.any(overlaps), (mesh["name"], end, side, region))
 
     def test_canopy_configuration_is_shared_and_symmetric(self):
         height, radiance, strips = ast.literal_eval((STUDIO / "canopy.ron").read_text())

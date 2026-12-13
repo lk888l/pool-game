@@ -1,6 +1,9 @@
 //! Fixed-step billiard dynamics. All physics coordinates and velocities use SI units.
 mod cloth;
 mod cue;
+pub mod pocket;
+
+use pocket::{BallPose, PocketPath, ReturnedBall};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,6 +25,8 @@ const NOSE_LIFT: f32 = 0.15;
 pub enum SimSet {
     /// Submit commands here, before the current fixed step starts.
     Input,
+    /// Read completed poses before rules can re-spot a scratched cue ball.
+    Snapshot,
     /// Consume the complete snapshot and facts for this fixed step here.
     Output,
 }
@@ -57,9 +62,14 @@ impl BallState {
 #[derive(Resource, Default)]
 pub struct SimState {
     pub balls: BTreeMap<BallId, BallState>,
+    /// Ordered by entry. Parked object balls stay on the rails until retrieved.
+    pub returns: Vec<ReturnedBall>,
+    paths: Vec<PocketPath>,
     /// Cleared at the next fixed step. Ticks are relative to the current shot.
     pub facts: Vec<ShotFact>,
     pub moving: bool,
+    // The cloth can become still while balls are still travelling beneath it.
+    cloth_moving: bool,
     tick: u64,
     bed: Option<(TableGeometry, f32)>,
     placed: BTreeSet<BallId>,
@@ -67,10 +77,43 @@ pub struct SimState {
 }
 
 impl SimState {
+    pub fn tick(&self) -> u64 {
+        self.tick
+    }
+
+    pub fn returning(&self) -> bool {
+        self.returns.iter().any(|ball| !ball.parked())
+    }
+
+    /// The same opening, bag and wire path used to capture this ball.
+    pub fn return_path(&self, id: &str) -> Option<PocketPath> {
+        let ball = self.returns.iter().find(|b| b.id == id)?;
+        self.paths.get(ball.pocket).copied()
+    }
+
+    /// Both live rendering and the shot recorder read these same two poses.
+    pub fn poses(&self, id: &str) -> Option<[BallPose; 2]> {
+        let ball = self.balls.get(id)?;
+        if ball.pocketed {
+            let returned = self.returns.iter().find(|b| b.id == id)?;
+            return Some([returned.previous, returned.pose]);
+        }
+        let r = self.bed.as_ref()?.1;
+        let pose = |p: Point, q| BallPose {
+            position: Vec3::new(p.x, r, p.z),
+            rotation: Quat::from_array(q),
+        };
+        Some([
+            pose(ball.previous_position, ball.previous_rotation),
+            pose(ball.position, ball.rotation),
+        ])
+    }
+
     /// A zero instantaneous linear velocity can also be the turning point of a
     /// draw shot. Require both horizontal components of spin to be gone too.
     pub fn only_spinning(&self) -> bool {
         self.moving
+            && !self.returning()
             && self.balls.values().all(|ball| {
                 let [x, spin, z] = ball.angular_velocity;
                 // Rapier rotates through the local inertia frame. A pure vertical
@@ -116,6 +159,7 @@ impl SimState {
         }
         let ball = self.balls.get_mut(id).unwrap();
         *ball = BallState::at_rest(at, ball.rotation);
+        self.returns.retain(|b| b.id != id);
         self.placed.insert(id.to_owned());
         true
     }
@@ -146,6 +190,7 @@ impl SimState {
             return false;
         }
         let objects = self.balls.iter_mut().filter(|(id, _)| id.as_str() != cue);
+        self.returns.retain(|b| b.id == cue);
         for ((id, ball), at) in objects.zip(spots.into_iter().skip(1)) {
             *ball = BallState::at_rest(at, ball.rotation);
             self.placed.insert(id.clone());
@@ -379,8 +424,9 @@ impl Plugin for SimulationPlugin {
             )
             .configure_sets(
                 FixedUpdate,
-                PhysicsSet::StepSimulation.run_if(|state: Res<SimState>| state.moving),
+                PhysicsSet::StepSimulation.run_if(|state: Res<SimState>| state.cloth_moving),
             )
+            .configure_sets(FixedUpdate, SimSet::Snapshot.before(SimSet::Output))
             .add_systems(
                 FixedUpdate,
                 (reset, apply_placements, strike, evolve_on_cloth)
@@ -404,7 +450,7 @@ impl Plugin for SimulationPlugin {
                 )
                     .chain()
                     .after(PhysicsSet::Writeback)
-                    .before(SimSet::Output),
+                    .before(SimSet::Snapshot),
             );
     }
 }
@@ -448,6 +494,11 @@ fn reset(
             },
         ));
     }
+    state.paths = geometry
+        .pockets
+        .iter()
+        .map(|p| PocketPath::new(&setup.table, p))
+        .collect();
     state.bed = Some((geometry, radius));
     for spec in &setup.practice.balls {
         let pose = BallState::at_rest(spec.position, Quat::IDENTITY.to_array());
@@ -531,6 +582,7 @@ fn strike(
         {
             *velocity = initial;
             state.moving = true;
+            state.cloth_moving = true;
             state.tick = 0;
         }
     }
@@ -550,7 +602,7 @@ fn evolve_on_cloth(
     mut balls: Query<(&mut Velocity, &mut ImpactState)>,
 ) {
     let Some(table) = table else { return };
-    if state.moving {
+    if state.cloth_moving {
         for (mut velocity, mut roll) in &mut balls {
             let after_rail = state.tick > 1 && roll.sliding;
             let sliding = cloth::advance(
@@ -570,7 +622,7 @@ fn remember_incoming(
     state: Res<SimState>,
     mut balls: Query<(&Velocity, &Transform, &mut ImpactState)>,
 ) {
-    if state.moving {
+    if state.cloth_moving {
         for (velocity, pose, mut impact) in &mut balls {
             impact.incoming = *velocity;
             impact.start = *pose;
@@ -750,16 +802,45 @@ fn crosses(from: Point, to: Point, pocket: &Pocket) -> bool {
 
 fn publish(
     mut commands: Commands,
-    balls: Query<(Entity, &Ball, &Transform, &Velocity)>,
+    mut balls: Query<(Entity, &Ball, &mut Transform, &mut Velocity)>,
     mut state: ResMut<SimState>,
 ) {
     let state = &mut *state;
-    let Some((geometry, _)) = &state.bed else {
+    let Some((geometry, r)) = &state.bed else {
         return;
     };
+    if state.moving {
+        pocket::advance(&mut state.returns, &state.paths);
+        // Keep the actual orientation when dragging a parked ball back out
+        // of the tray. Do not add its travel below the table to shot metrics.
+        for returned in &state.returns {
+            let entry = state.balls.get_mut(&returned.id).unwrap();
+            entry.previous_rotation = returned.previous.rotation.to_array();
+            entry.rotation = returned.pose.rotation.to_array();
+        }
+    }
     let tick = state.tick;
     let mut any_moving = false;
-    for (entity, ball, transform, velocity) in &balls {
+    for (entity, ball, mut transform, mut velocity) in &mut balls {
+        for other in &mut state.returns {
+            if other.pose.position.y > -*r
+                && other.pose.position.distance_squared(transform.translation) < (2. * *r).powi(2)
+                && other.meet_on_cloth(
+                    &state.paths[other.pocket],
+                    &mut transform.translation,
+                    &mut velocity.linear,
+                )
+            {
+                let [mut first, mut second] = [ball.id.clone(), other.id.clone()];
+                if first > second {
+                    std::mem::swap(&mut first, &mut second);
+                }
+                state.facts.push(ShotFact {
+                    tick,
+                    kind: FactKind::BallContact { first, second },
+                });
+            }
+        }
         let entry = state
             .balls
             .get_mut(&ball.id)
@@ -771,11 +852,20 @@ fn publish(
         entry.rotation = transform.rotation.to_array();
         entry.velocity = point(velocity.linear);
         entry.angular_velocity = velocity.angular.to_array();
-        let pocket = geometry
-            .pockets
-            .iter()
-            .find(|p| crosses(entry.previous_position, entry.position, p));
-        if let Some(pocket) = pocket {
+        if !state.moving {
+            continue;
+        }
+        let pocket = geometry.pockets.iter().enumerate().find(|(i, p)| {
+            state.paths[*i].captures(entry, geometry)
+                || crosses(entry.previous_position, entry.position, p)
+        });
+        if let Some((index, pocket)) = pocket {
+            // Preserve the exact velocity and spin before retiring the planar
+            // body. The shot report continues to measure just the cloth path.
+            pocket::receive(
+                &mut state.returns,
+                ReturnedBall::enter(ball.id.clone(), index, entry, *r),
+            );
             entry.pocketed = true;
             entry.velocity = point(Vec3::ZERO);
             entry.angular_velocity = [0.0; 3];
@@ -797,6 +887,8 @@ fn publish(
         .sort_by(|a, b| fact_key(&a.kind).cmp(&fact_key(&b.kind)));
     // A pair may generate impulses on several internal contact substeps.
     state.facts.dedup();
+    state.cloth_moving = any_moving;
+    any_moving |= state.returning();
     if state.moving && !any_moving {
         state.facts.push(ShotFact {
             tick,

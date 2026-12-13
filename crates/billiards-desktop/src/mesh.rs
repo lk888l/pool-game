@@ -160,11 +160,15 @@ impl SurfaceMesh {
 
     /// Ear clipping keeps the concave cuts at each pocket mouth.
     pub fn cap(&mut self, ring: &[Vec3], uv: impl Fn(Vec3) -> Vec2) {
+        self.cap_facing(ring, uv, Vec3::Y);
+    }
+
+    pub fn cap_facing(&mut self, ring: &[Vec3], uv: impl Fn(Vec3) -> Vec2, normal: Vec3) {
         let coords: Vec<_> = ring.iter().flat_map(|p| [p.x as f64, p.z as f64]).collect();
         let indices = earcutr::earcut(&coords, &[], 2).expect("valid table polygon");
         for &[a, b, c] in indices.as_chunks::<3>().0 {
             let positions = [a, b, c].map(|i| ring[i]);
-            self.triangle(positions, positions.map(&uv), Vec3::Y);
+            self.triangle(positions, positions.map(&uv), normal);
         }
     }
 
@@ -282,6 +286,122 @@ impl SurfaceMesh {
         }
         mesh.with_generated_tangents()
             .expect("surface mesh has triangle positions, normals and UVs")
+    }
+}
+
+/// Smooth, indexed tubes for the laces and bent pocket hardware. Transporting
+/// the cross-section avoids a twist at the apex of a bend. Unlike milled
+/// surfaces, yarn needs neither crease detection nor tangent-space textures.
+#[derive(Default)]
+pub struct Tubes {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    colors: Vec<[f32; 4]>,
+    indices: Vec<u32>,
+}
+
+impl Tubes {
+    pub fn shade(&mut self, attenuation: impl Fn(Vec3, Vec3) -> f32) {
+        for ((color, &p), &n) in self
+            .colors
+            .iter_mut()
+            .zip(&self.positions)
+            .zip(&self.normals)
+        {
+            let light = color[0] * attenuation(p.into(), n.into());
+            *color = [light, light, light, 1.];
+        }
+    }
+
+    /// Each sample is (centre, radius, local light level).
+    pub fn strand(&mut self, samples: &[(Vec3, f32, f32)], sides: u32) {
+        self.sweep(samples, sides, false);
+    }
+
+    pub fn cotton(&mut self, samples: &[(Vec3, f32, f32)]) {
+        self.sweep(samples, 8, true);
+    }
+
+    fn sweep(&mut self, samples: &[(Vec3, f32, f32)], sides: u32, cotton: bool) {
+        let mut u = (samples[1].0 - samples[0].0)
+            .normalize()
+            .any_orthonormal_vector();
+        for (i, &(p, radius, light)) in samples.iter().enumerate() {
+            let prev = samples[i.saturating_sub(1)].0;
+            let next = samples[(i + 1).min(samples.len() - 1)].0;
+            let axis =
+                ((p - prev).normalize_or_zero() + (next - p).normalize_or_zero()).normalize();
+            u = u
+                .reject_from_normalized(axis)
+                .try_normalize()
+                .unwrap_or_else(|| axis.any_orthonormal_vector());
+            let v = axis.cross(u);
+            let base = self.positions.len() as u32;
+            for j in 0..sides {
+                let angle = std::f32::consts::TAU * j as f32 / sides as f32;
+                let (s, c) = angle.sin_cos();
+                let radial = u * c + v * s;
+                // The two plies turn as the strand weaves through the mesh.
+                let (radius, normal, light) = if cotton {
+                    let (slope, ridge) = (angle * 2. + i as f32 * 2.14).sin_cos();
+                    let groove = axis.cross(radial) * 0.21 + axis * 0.14;
+                    (
+                        radius * (1. + 0.09 * ridge),
+                        (radial + groove * slope).normalize(),
+                        light * (0.96 + 0.20 * ridge),
+                    )
+                } else {
+                    (radius, radial, light)
+                };
+                self.positions.push((p + radial * radius).to_array());
+                self.normals.push(normal.to_array());
+                self.colors.push([light, light, light, 1.]);
+                if i > 0 {
+                    let a = base + j;
+                    let b = base + (j + 1) % sides;
+                    self.indices
+                        .extend([a - sides, b - sides, b, a - sides, b, a]);
+                }
+            }
+        }
+    }
+
+    pub fn tube(&mut self, points: &[Vec3], radius: f32) {
+        let samples: Vec<_> = points.iter().map(|&p| (p, radius, 1.)).collect();
+        let first = self.positions.len();
+        self.strand(&samples, 12);
+        if points[0].distance_squared(*points.last().unwrap()) < 1e-10 {
+            return;
+        }
+        // The free camera can look down on the open ends of the stop irons.
+        let n = points.len() - 1;
+        for (i, j) in [(0, 1), (n, n - 1)] {
+            let normal = (points[i] - points[j]).normalize();
+            let base = self.positions.len() as u32;
+            let start = first + i * 12;
+            self.positions.extend_from_within(start..start + 12);
+            self.normals.extend([normal.to_array(); 12]);
+            self.colors.extend([[1.; 4]; 12]);
+            for k in 1..11 {
+                let p = base + k;
+                self.indices.extend(if i == 0 {
+                    [base, p + 1, p]
+                } else {
+                    [base, p, p + 1]
+                });
+            }
+        }
+    }
+
+    pub fn finish(self) -> Mesh {
+        Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors)
+        .with_inserted_indices(bevy::mesh::Indices::U32(self.indices))
     }
 }
 

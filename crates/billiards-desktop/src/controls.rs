@@ -2,6 +2,7 @@ mod placement;
 
 pub use placement::{Placement, TableInput};
 
+use crate::replay::{Replay, StrokeTrace};
 use crate::settings::{Aim, Settings};
 use bevy::{
     ecs::system::SystemParam,
@@ -12,15 +13,16 @@ use bevy::{
 use billiards_domain::{CueTipOffset, Point, ShotCommand};
 use billiards_game::{Session, SessionPhase};
 
-// At address the eye is about 0.84 m behind the cue ball and 0.20 m above the cloth.
+// At 1x the eye is about 1.08 m behind the cue ball and 0.25 m above the cloth.
 const DEFAULT_ELEVATION: f32 = 11.7_f32.to_radians();
-const DEFAULT_DISTANCE: f32 = 0.86;
+const DEFAULT_DISTANCE: f32 = 1.10;
 
 /// Distances are metres along the horizontal cue axis. The timer is used only
 /// for converting the player's forward hand motion into a cue speed.
 #[derive(Default)]
 struct Stroke {
     withdrawn: f32,
+    trace: StrokeTrace,
     peak: f32,
     forward_speed: Option<f32>,
 }
@@ -43,6 +45,8 @@ impl Stroke {
         }
         self.peak = self.peak.max(next);
         self.withdrawn = next;
+        self.trace
+            .sample(dt, if contact { 0. } else { 0.009 + next });
         contact.then(|| {
             self.forward_speed
                 .unwrap()
@@ -219,24 +223,46 @@ pub fn read_input(
     window: Single<(&Window, &mut CursorOptions), With<PrimaryWindow>>,
     mut controls: ResMut<Controls>,
     mut settings: ResMut<Settings>,
-    mut session: ResMut<Session>,
+    (mut session, mut replay): (ResMut<Session>, ResMut<Replay>),
 ) {
     let (window, mut cursor) = window.into_inner();
+    let replay = &mut *replay;
+    replay.sync(session.generation());
+    let dt = time.delta_secs().min(0.25);
+    replay.notice = (replay.notice - dt).max(0.);
     let configuring = settings.draft.is_some() || settings.consumed;
     let left_click = input.buttons.just_pressed(MouseButton::Left);
     let escape = input.keys.just_pressed(KeyCode::Escape);
     let recapture = left_click && !controls.engaged;
     let cancel_tip = escape && controls.adjusting_tip();
-    if !window.focused || (!configuring && escape && controls.placement.is_none() && !cancel_tip) {
+    let was_replaying = replay.player.is_some();
+    if !window.focused
+        || (!was_replaying && !configuring && escape && controls.placement.is_none() && !cancel_tip)
+    {
         controls.engaged = false;
     } else if !configuring && left_click {
         controls.engaged = true;
     }
-    let toggle_view = controls.engaged && !configuring && input.keys.just_pressed(KeyCode::KeyO);
+    let request = input.keys.just_pressed(KeyCode::KeyR);
+    let queued = replay.queued && session.phase() != SessionPhase::InMotion;
+    if controls.engaged && !configuring && !recapture {
+        if was_replaying && (request || escape) {
+            replay.player = None;
+        } else if !was_replaying && (request || queued) {
+            replay.request(&session);
+        }
+    }
+    let replaying = replay.player.is_some();
+    let toggle_view = !was_replaying
+        && !replaying
+        && controls.engaged
+        && !configuring
+        && input.keys.just_pressed(KeyCode::KeyO);
     if toggle_view {
         controls.overview = !controls.overview;
     }
-    let grab = if controls.engaged && !controls.overview && settings.draft.is_none() {
+    let grab = if controls.engaged && (!controls.overview || replaying) && settings.draft.is_none()
+    {
         CursorGrabMode::Locked
     } else {
         CursorGrabMode::None
@@ -252,17 +278,37 @@ pub fn read_input(
         settings.apply_to(&mut session);
         controls.align(&session);
     }
+    // Replay owns all input until exit. Preserve the live lens, tip and aim,
+    // including the unlocked overhead cursor. Never let S start a real stroke.
+    let lines = match input.wheel.unit {
+        MouseScrollUnit::Line => input.wheel.delta.y,
+        MouseScrollUnit::Pixel => input.wheel.delta.y / 100.0,
+    };
+    if was_replaying || replaying {
+        controls.stop_aiming();
+        controls.placement = None;
+        controls.help = replaying && controls.engaged && input.keys.pressed(KeyCode::KeyH);
+        if let (Some(player), Some(clip)) = (&mut replay.player, &replay.clip) {
+            if !window.focused {
+                player.paused = true;
+            } else if was_replaying && controls.engaged && !recapture && !grab_changed {
+                player.controls(
+                    clip,
+                    &session.setup().table,
+                    &input.keys,
+                    input.motion.delta,
+                    lines,
+                    dt,
+                );
+            }
+        }
+        return;
+    }
     // The click that recaptures the mouse after Esc or focus loss only resumes input.
     if !controls.engaged || configuring || recapture || toggle_view || cancel_tip {
         controls.stop_aiming();
         controls.placement = None;
         controls.help = false;
-        return;
-    }
-    if input.keys.just_pressed(KeyCode::KeyR) {
-        session.reset();
-        controls.align(&session);
-        info!("Reset practice {}", session.setup().practice.id);
         return;
     }
     if input.keys.just_pressed(KeyCode::KeyC) && controls.stroke.is_none() {
@@ -374,11 +420,8 @@ pub fn read_input(
             controls.yaw %= std::f32::consts::TAU;
         }
         controls.elevation = (controls.elevation + angles.y).clamp(0.12, 1.12);
-        let lines = match input.wheel.unit {
-            MouseScrollUnit::Line => input.wheel.delta.y,
-            MouseScrollUnit::Pixel => input.wheel.delta.y / 100.0,
-        };
-        controls.distance = (controls.distance - lines * 0.065).clamp(0.55, 2.60);
+        // Leave room for the whole cue ball above the bottom HUD at 2x.
+        controls.distance = (controls.distance - lines * 0.065).clamp(0.70, 2.60);
         None
     } else {
         None
@@ -392,6 +435,7 @@ pub fn read_input(
             squirt_scale: aim.squirt_scale,
         };
         if session.shoot(shot) {
+            replay.hand = controls.stroke.take().map(|stroke| stroke.trace);
             controls.last_shot = Some(shot);
             controls.tip = CueTipOffset::CENTER;
             info!(
@@ -426,6 +470,7 @@ mod tests {
             let catalog = billiards_domain::Catalog::load(&path).unwrap();
             let mut app = App::new();
             app.add_plugins((MinimalPlugins, billiards_game::GamePlugin::new(catalog)))
+                .add_plugins(crate::replay::ReplayPlugin)
                 .init_resource::<Controls>()
                 .init_resource::<ButtonInput<KeyCode>>()
                 .init_resource::<ButtonInput<MouseButton>>()
@@ -494,6 +539,11 @@ mod tests {
 
         fn key(&mut self, key: KeyCode) {
             self.frame(&[key], false, Vec2::ZERO);
+        }
+
+        fn reset_layout(&mut self) {
+            self.app.world_mut().resource_mut::<Session>().reset();
+            self.frame(&[], false, Vec2::ZERO);
         }
 
         fn held_motion(&mut self, delta: Vec2) {
@@ -634,7 +684,7 @@ mod tests {
         assert!(velocity[1] < 0. && velocity[2] > 0.);
 
         for hard in [false, true] {
-            player.key(KeyCode::KeyR);
+            player.reset_layout();
             if player.controls().overview {
                 player.key(KeyCode::KeyO);
             }
@@ -784,7 +834,7 @@ mod tests {
         player.key(KeyCode::F3);
         assert_eq!(player.ball("8"), second);
         player.key(KeyCode::Escape);
-        player.key(KeyCode::KeyR);
+        player.reset_layout();
         player.frame(&[], false, Vec2::ZERO);
         assert_eq!(player.ball("8"), opening);
     }
@@ -898,15 +948,232 @@ mod tests {
         player.overview();
         player.point_at(player.ball("8"), true);
         assert!(player.controls().placement.is_none());
-        player.key(KeyCode::KeyR);
+        player.reset_layout();
         player.frame(&[], false, Vec2::ZERO);
         player.point_at(start, true);
         player.point_at(Point::default(), true);
         assert!(player.controls().placement.is_some());
-        player.key(KeyCode::KeyR);
+        player.reset_layout();
         player.frame(&[], false, Vec2::ZERO);
         assert_eq!(player.ball("cue"), start);
         assert!(player.controls().placement.is_none());
+    }
+
+    #[test]
+    fn the_previous_shot_replays_the_hand_and_every_fixed_pose_through_the_return() {
+        let mut player = Player::new();
+        let world = player.app.world_mut();
+        let mut sim = world.resource_mut::<SimState>();
+        assert!(sim.place_ball("cue", Point::new(0.99, 0.355)));
+        assert!(sim.place_ball("10", Point::new(1.155, 0.52)));
+        world.resource_mut::<Controls>().yaw = std::f32::consts::FRAC_PI_4;
+        player.key(KeyCode::KeyS);
+        player.held_motion(Vec2::new(0., 50.));
+        let pulled = player.controls().withdrawal().unwrap() + 0.009;
+        player.held_motion(Vec2::ZERO);
+        player.held_motion(Vec2::new(0., -20.));
+        let forward = player.controls().withdrawal().unwrap() + 0.009;
+        player.held_motion(Vec2::new(0., -35.));
+        let shot = player.controls().last_shot.unwrap();
+        let world = player.app.world_mut();
+        let mut path = Vec::new();
+        while world.resource::<Session>().phase() == SessionPhase::InMotion {
+            world.run_schedule(FixedUpdate);
+            let sim = world.resource::<SimState>();
+            path.push(sim.poses("10").unwrap());
+            assert!(path.len() < 2500);
+        }
+        let clip = world.resource::<Replay>().clip.as_ref().unwrap();
+        assert_eq!(clip.pots.len(), 1);
+        assert_eq!(clip.shot, shot);
+        let hit = clip.strike_time();
+        assert!((clip.cue_gap(hit - 0.06) - pulled).abs() < 1e-6);
+        assert!((clip.cue_gap(hit - 0.04) - pulled).abs() < 1e-6);
+        assert!((clip.cue_gap(hit - 0.02) - forward).abs() < 1e-6);
+        assert_eq!(clip.cue_gap(hit), 0.);
+        assert!(path.last().unwrap()[1].position.y < -0.25);
+        // Visit in reverse order, at both exact and intermediate instants.
+        for (i, [a, b]) in path.into_iter().enumerate().rev() {
+            for u in [0., 0.25, 0.8, 1.] {
+                let t = hit + (i as f64 + u) / billiards_sim::HZ;
+                let expected = a.interpolate(b, u as f32);
+                let played = clip.pose("10", t).unwrap();
+                assert!(expected.position.distance(played.position) < 1e-6);
+                assert!(expected.rotation.dot(played.rotation).abs() > 0.99999);
+            }
+        }
+        assert!(
+            world
+                .resource_mut::<SimState>()
+                .place_ball("cue", Point::new(0., -0.5))
+        );
+        world.resource_mut::<Controls>().yaw = -std::f32::consts::FRAC_PI_2;
+        player.key(KeyCode::KeyT);
+        player.frame(&[], false, Vec2::ZERO);
+        let fresh = player
+            .app
+            .world()
+            .resource::<Replay>()
+            .clip
+            .as_ref()
+            .unwrap();
+        assert_eq!(fresh.pose("cue", 0.).unwrap().position.z, -0.5);
+        assert!(fresh.pots.is_empty() && fresh.shot != shot);
+        player.reset_layout();
+        assert!(player.app.world().resource::<Replay>().clip.is_none());
+    }
+
+    #[test]
+    fn r_never_resets_and_replay_isolated_from_the_live_session() {
+        let mut player = Player::new();
+        let world = player.app.world_mut();
+        assert!(
+            world
+                .resource_mut::<SimState>()
+                .place_ball("cue", Point::new(0., 0.54))
+        );
+        world.resource_mut::<Controls>().yaw = std::f32::consts::FRAC_PI_2;
+        let initial = player.ball("cue");
+        player.key(KeyCode::KeyR);
+        assert_eq!(player.ball("cue"), initial);
+        assert!(player.app.world().resource::<Replay>().active().is_none());
+        player.key(KeyCode::KeyT);
+        player.key(KeyCode::KeyR);
+        assert!(player.app.world().resource::<Replay>().queued);
+        player.key(KeyCode::KeyR);
+        assert!(!player.app.world().resource::<Replay>().queued);
+        player.key(KeyCode::KeyR);
+        for _ in 0..250 {
+            player.frame(&[], false, Vec2::ZERO);
+            if player.app.world().resource::<Replay>().active().is_some() {
+                break;
+            }
+        }
+        let world = player.app.world();
+        let report = world.resource::<Session>().last_report().unwrap().clone();
+        assert_eq!(world.resource::<Session>().generation(), 0);
+        assert_eq!(world.resource::<Session>().phase(), SessionPhase::Ready);
+        assert_eq!(player.ball("cue"), Point::default());
+        assert!(world.resource::<SimState>().returns.is_empty());
+        let (clip, view) = world.resource::<Replay>().active().unwrap();
+        assert_eq!(clip.pots.len(), 1);
+        assert_eq!(view.time, 0.);
+        let pot = clip.pots[0];
+        let start = clip.pose("cue", 0.).unwrap();
+        assert_eq!(start.position.z, initial.z);
+        let in_net = clip.pose("cue", pot.time + 0.14).unwrap();
+        assert!(in_net.position.y < -0.03 && in_net.position.y > pot.path.neck.y);
+        assert_ne!(
+            in_net.rotation,
+            clip.pose("cue", pot.time + 0.08).unwrap().rotation
+        );
+        let parked = clip.pose("cue", clip.duration()).unwrap();
+        assert!(parked.position.y < -0.24);
+        assert!(
+            parked
+                .position
+                .distance(pot.path.rail(pot.path.rail_length()).0)
+                < 0.00001
+        );
+
+        player.key(KeyCode::KeyF);
+        player.key(KeyCode::Space);
+        let state = player
+            .app
+            .world()
+            .resource::<Replay>()
+            .player
+            .as_ref()
+            .unwrap();
+        let before = state.camera.pose();
+        let at = state.time;
+        assert!(state.paused && state.speed == 0.25);
+        let cue = player.app.world().resource::<Settings>().cue();
+        let object = player.ball("1");
+        player.frame(
+            &[
+                KeyCode::KeyS,
+                KeyCode::KeyD,
+                KeyCode::KeyQ,
+                KeyCode::F2,
+                KeyCode::F3,
+                KeyCode::KeyT,
+                KeyCode::KeyC,
+                KeyCode::KeyM,
+            ],
+            true,
+            Vec2::new(90., -20.),
+        );
+        let world = player.app.world();
+        let state = world.resource::<Replay>().player.as_ref().unwrap();
+        assert_eq!(state.time, at);
+        let after = *world.get::<Transform>(player.camera).unwrap();
+        assert_ne!(before.translation, after.translation);
+        assert_ne!(before.rotation, after.rotation);
+        assert_eq!(after, state.camera.pose());
+        assert!(world.resource::<Settings>().draft.is_none());
+        assert_eq!(world.resource::<Settings>().cue(), cue);
+        assert!(player.controls().placement.is_none());
+        assert_eq!(player.ball("1"), object);
+        player.key(KeyCode::ArrowRight);
+        assert!(
+            player
+                .app
+                .world()
+                .resource::<Replay>()
+                .player
+                .as_ref()
+                .unwrap()
+                .time
+                > at
+        );
+        player.key(KeyCode::KeyV);
+        let view = player
+            .app
+            .world()
+            .resource::<Replay>()
+            .player
+            .as_ref()
+            .unwrap();
+        assert!(view.camera.pose().translation.y < 0.798 && !view.paused);
+        player.key(KeyCode::KeyR);
+        assert!(player.app.world().resource::<Replay>().active().is_none());
+        assert_eq!(player.controls().yaw, std::f32::consts::FRAC_PI_2);
+        assert_eq!(
+            player.app.world().resource::<Session>().last_report(),
+            Some(&report)
+        );
+        assert_eq!(player.ball("cue"), Point::default());
+
+        // Moving balls after the shot cannot change or invalidate the clip.
+        player.key(KeyCode::F3);
+        let shuffled = player.ball("1");
+        player.overview();
+        player.key(KeyCode::KeyR);
+        let world = player.app.world();
+        let (clip, _) = world.resource::<Replay>().active().unwrap();
+        assert_eq!(clip.pose("cue", pot.time + 0.14), Some(in_net));
+        assert_eq!(
+            world.get::<CursorOptions>(player.window).unwrap().grab_mode,
+            CursorGrabMode::Locked
+        );
+        player.key(KeyCode::Escape);
+        assert!(player.controls().engaged && player.controls().overview);
+        assert_eq!(player.ball("1"), shuffled);
+        assert_eq!(
+            player
+                .app
+                .world()
+                .get::<CursorOptions>(player.window)
+                .unwrap()
+                .grab_mode,
+            CursorGrabMode::None
+        );
+        player.key(KeyCode::KeyT);
+        assert_eq!(
+            player.app.world().resource::<Session>().phase(),
+            SessionPhase::InMotion
+        );
     }
 
     #[test]

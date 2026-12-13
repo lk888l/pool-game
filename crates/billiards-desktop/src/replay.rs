@@ -1,0 +1,539 @@
+//! A recording contains only poses, never bodies or a copy of the rules.
+//! Sample after physics but before adjudication can re-spot the cue ball.
+use std::collections::{BTreeMap, VecDeque};
+
+use bevy::prelude::*;
+use billiards_domain::{BallId, FactKind, ShotCommand, TableSpec};
+use billiards_game::{Session, SessionPhase};
+use billiards_sim::{
+    HZ, SimSet, SimState,
+    pocket::{BallPose, PocketPath},
+};
+
+use crate::settings::{CueKind, Settings};
+
+pub struct ReplayPlugin;
+
+impl Plugin for ReplayPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Replay>()
+            .add_systems(FixedUpdate, record.in_set(SimSet::Snapshot));
+    }
+}
+
+// Keep idle intervals compact, including long periods of residual sidespin.
+// A stationary ball needs no new samples as the other fifteen travel.
+#[derive(Default)]
+struct Track(Vec<(u64, Option<BallPose>)>);
+
+impl Track {
+    fn push(&mut self, tick: u64, pose: Option<BallPose>) {
+        if let Some(&(last, previous)) = self.0.last() {
+            if pose == previous {
+                return;
+            }
+            if tick > last + 1 {
+                self.0.push((tick - 1, previous));
+            }
+        }
+        self.0.push((tick, pose));
+    }
+
+    fn at(&self, tick: f64) -> Option<BallPose> {
+        let next = self.0.partition_point(|&(n, _)| n as f64 <= tick);
+        let (n, pose) = *self.0.get(next.saturating_sub(1))?;
+        let Some((_, Some(b))) = self.0.get(next) else {
+            return pose;
+        };
+        pose.map(|a| a.interpolate(*b, (tick - n as f64) as f32))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Pot {
+    pub time: f64,
+    pub path: PocketPath,
+}
+
+/// Keep the recent hand motion, including pauses and reversals. Limiting the
+/// pre-roll keeps a long wait at address out of the recording.
+#[derive(Default)]
+pub struct StrokeTrace {
+    samples: VecDeque<(f64, f32)>,
+    elapsed: f64,
+}
+
+impl StrokeTrace {
+    const KEEP: f64 = 1.5;
+
+    pub fn sample(&mut self, dt: f32, gap: f32) {
+        if self.samples.is_empty() {
+            self.samples.push_back((0., 0.009));
+        }
+        self.elapsed += dt as f64;
+        while self.samples.len() >= 2 && self.samples[1].0 <= self.elapsed - Self::KEEP {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((self.elapsed, gap));
+    }
+
+    fn gap(&self, before_hit: f64) -> f32 {
+        let t = self.elapsed - before_hit;
+        let i = self.samples.partition_point(|&(at, _)| at <= t);
+        let Some(&(next, b)) = self.samples.get(i) else {
+            return 0.;
+        };
+        if i == 0 {
+            return b;
+        }
+        let (prev, a) = self.samples[i - 1];
+        a.lerp(b, ((t - prev) / (next - prev)) as f32)
+    }
+}
+
+pub struct Clip {
+    pub shot: ShotCommand,
+    pub cue: CueKind,
+    pub anchor: Vec3,
+    pub pots: Vec<Pot>,
+    hand: Option<StrokeTrace>,
+    tracks: BTreeMap<BallId, Track>,
+    ticks: u64,
+}
+
+impl Clip {
+    pub fn strike_time(&self) -> f64 {
+        self.hand
+            .as_ref()
+            .map_or(0.38, |hand| hand.elapsed.clamp(0.38, StrokeTrace::KEEP))
+    }
+
+    pub fn cue_gap(&self, time: f64) -> f32 {
+        let lead = self.strike_time();
+        if let Some(hand) = &self.hand {
+            return hand.gap(lead - time);
+        }
+        // The fixed-power T shortcut has no hand movement to record.
+        let pull = (self.shot.speed_mps * 0.05).clamp(0.035, 0.21);
+        let u = (time / lead) as f32;
+        if u < 0.65 {
+            let t = u / 0.65;
+            0.009 + (pull - 0.009) * t * t * (3. - 2. * t)
+        } else {
+            pull * (1. - ((u - 0.65) / 0.35).powi(2))
+        }
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.strike_time() + self.ticks as f64 / HZ + 0.30
+    }
+
+    pub fn pose(&self, id: &str, time: f64) -> Option<BallPose> {
+        self.tracks
+            .get(id)?
+            .at(((time - self.strike_time()) * HZ).clamp(0., self.ticks as f64))
+    }
+}
+
+#[derive(Resource, Default)]
+pub struct Replay {
+    pub clip: Option<Clip>,
+    pub player: Option<Player>,
+    pub queued: bool,
+    pub notice: f32,
+    pub hand: Option<StrokeTrace>,
+    generation: Option<u64>,
+}
+
+fn record(
+    session: Res<Session>,
+    sim: Res<SimState>,
+    settings: Res<Settings>,
+    mut replay: ResMut<Replay>,
+) {
+    replay.sync(session.generation());
+    let Some(shot) = session.active_command() else {
+        return;
+    };
+    let tick = sim.tick();
+    let setup = session.setup();
+    if tick == 1 {
+        let mut tracks = BTreeMap::new();
+        for id in sim.balls.keys() {
+            let mut track = Track::default();
+            track.push(0, sim.poses(id).map(|poses| poses[0]));
+            tracks.insert(id.clone(), track);
+        }
+        let cue = setup.practice.cue_ball();
+        let anchor =
+            sim.poses(&cue.id).expect("cue at strike")[0].position + Vec3::Y * setup.table.height_m;
+        replay.clip = Some(Clip {
+            hand: replay.hand.take(),
+            shot,
+            cue: settings.cue(),
+            anchor,
+            tracks,
+            pots: Vec::new(),
+            ticks: 0,
+        });
+    }
+    let Some(clip) = &mut replay.clip else { return };
+    clip.ticks = tick;
+    for (id, track) in &mut clip.tracks {
+        track.push(tick, sim.poses(id).map(|poses| poses[1]));
+    }
+    for fact in &sim.facts {
+        if let FactKind::Pocketed { ball, .. } = &fact.kind
+            && let Some(path) = sim.return_path(ball)
+        {
+            clip.pots.push(Pot {
+                time: clip.strike_time() + tick as f64 / HZ,
+                path,
+            });
+        }
+    }
+}
+
+impl Replay {
+    pub fn sync(&mut self, generation: u64) {
+        if self.generation != Some(generation) {
+            *self = Self {
+                generation: Some(generation),
+                ..default()
+            };
+        }
+    }
+
+    pub fn active(&self) -> Option<(&Clip, &Player)> {
+        Some((self.clip.as_ref()?, self.player.as_ref()?))
+    }
+
+    pub fn request(&mut self, session: &Session) {
+        if session.phase() == SessionPhase::InMotion {
+            self.queued = !self.queued;
+        } else if self.clip.is_some() && !session.reset_pending() {
+            self.player = Some(Player::new(&session.setup().table));
+            self.queued = false;
+            self.notice = 0.;
+        } else {
+            self.notice = 1.8;
+        }
+    }
+}
+
+pub struct Player {
+    pub time: f64,
+    pub paused: bool,
+    pub speed: f64,
+    pub camera: FreeCamera,
+    focus: Option<usize>,
+    external: bool,
+}
+
+impl Player {
+    fn new(table: &TableSpec) -> Self {
+        Self {
+            time: 0.,
+            paused: false,
+            speed: 1.,
+            camera: FreeCamera::table(table),
+            focus: None,
+            external: false,
+        }
+    }
+
+    pub fn controls(
+        &mut self,
+        clip: &Clip,
+        table: &TableSpec,
+        keys: &ButtonInput<KeyCode>,
+        motion: Vec2,
+        wheel: f32,
+        dt: f32,
+    ) {
+        use KeyCode::*;
+        let end = clip.duration();
+        if keys.just_pressed(Space) {
+            if self.time >= end {
+                self.time = 0.;
+                self.paused = false;
+            } else {
+                self.paused = !self.paused;
+            }
+        }
+        if keys.just_pressed(Home) {
+            self.time = 0.;
+            self.paused = false;
+        }
+        if keys.just_pressed(ArrowUp) {
+            self.speed = (self.speed * 2.).min(2.);
+        }
+        if keys.just_pressed(ArrowDown) {
+            self.speed = (self.speed / 2.).max(0.125);
+        }
+        let seek = keys.just_pressed(ArrowRight) as i32 - keys.just_pressed(ArrowLeft) as i32;
+        let step = if self.paused { 1. / 60. } else { 0.5 };
+        if seek != 0 {
+            self.time = (self.time + seek as f64 * step).clamp(0., end);
+        } else if !self.paused {
+            self.time = (self.time + dt as f64 * self.speed).min(end);
+        }
+        if self.time >= end {
+            self.paused = true;
+        }
+
+        if keys.just_pressed(KeyO) {
+            self.camera = FreeCamera::table(table);
+            self.focus = None;
+        }
+        if !clip.pots.is_empty() && keys.any_just_pressed([KeyF, KeyV]) {
+            let i = if keys.just_pressed(KeyF) {
+                self.external = false;
+                self.focus.map_or(0, |i| (i + 1) % clip.pots.len())
+            } else {
+                self.external = if self.focus.is_some() {
+                    !self.external
+                } else {
+                    true
+                };
+                self.focus.unwrap_or(0)
+            };
+            self.focus = Some(i);
+            let pot = clip.pots[i];
+            self.camera = FreeCamera::pocket(table, pot.path, self.external);
+            self.time = (pot.time - if self.external { 0.10 } else { 0.36 }).max(0.);
+            self.speed = 0.25;
+            self.paused = false;
+        }
+        self.camera.fly(keys, motion, wheel, dt);
+    }
+}
+
+/// The replay camera has no parent and never writes the live aim or zoom.
+pub struct FreeCamera {
+    eye: Vec3,
+    yaw: f32,
+    pitch: f32,
+    fov: f32,
+}
+
+impl FreeCamera {
+    fn looking_at(eye: Vec3, target: Vec3, fov: f32) -> Self {
+        let d = (target - eye).normalize();
+        Self {
+            eye,
+            yaw: d.z.atan2(d.x),
+            pitch: d.y.asin(),
+            fov: fov.to_radians(),
+        }
+    }
+
+    fn table(table: &TableSpec) -> Self {
+        // Aim just short of centre to leave the near pair of pockets clear
+        // of the timeline. Keep the entire rail in view at 16:9 and 16:10.
+        let target =
+            Vec3::Y * (table.height_m + table.ball_radius_m) + Vec3::Z * (0.05 * table.length_m);
+        let eye = target + Vec3::new(-0.075, 0.89, 0.53) * table.length_m;
+        Self::looking_at(eye, target, 46.)
+    }
+
+    pub fn fov(&self, aspect: f32) -> f32 {
+        let scale = ((16. / 9.) / aspect.max(0.4)).max(1.);
+        2. * ((self.fov * 0.5).tan() * scale).atan()
+    }
+
+    fn pocket(table: &TableSpec, path: PocketPath, outside: bool) -> Self {
+        let bed = Vec3::Y * table.height_m;
+        let scale = table.ball_radius_m / 0.028575;
+        if outside {
+            // Include the rolled leather and the stop at the far end of the
+            // wires. Leave room below the turn for the replay timeline.
+            let at = bed
+                + path.neck
+                + (path.along * 0.15 + Vec3::Y * 0.024 + path.across * 0.057) * scale;
+            let eye = at + (path.across * 0.68 - path.along * 0.15 + Vec3::Y * 0.104) * scale;
+            Self::looking_at(eye, at, 38.5)
+        } else {
+            let at = bed + path.center - path.outward * (path.depth * 0.65);
+            let eye = at + (Vec3::Y * 0.27 - path.outward * 0.26 + path.tangent * 0.065) * scale;
+            Self::looking_at(eye, at, 34.)
+        }
+    }
+
+    pub fn pose(&self) -> Transform {
+        let (s, c) = self.pitch.sin_cos();
+        Transform::from_translation(self.eye).looking_to(
+            Vec3::new(c * self.yaw.cos(), s, c * self.yaw.sin()),
+            Vec3::Y,
+        )
+    }
+
+    fn fly(&mut self, keys: &ButtonInput<KeyCode>, motion: Vec2, wheel: f32, dt: f32) {
+        use KeyCode::*;
+        let precision = keys.any_pressed([ControlLeft, ControlRight]);
+        let look = if precision { 0.00055 } else { 0.0020 };
+        self.yaw = (self.yaw + motion.x * look) % std::f32::consts::TAU;
+        self.pitch = (self.pitch - motion.y * look).clamp(-1.565, 1.565);
+        let axis = |a, b| (keys.pressed(a) as i32 - keys.pressed(b) as i32) as f32;
+        let view = self.pose();
+        let delta = *view.forward() * axis(KeyW, KeyS)
+            + *view.right() * axis(KeyD, KeyA)
+            + Vec3::Y * axis(KeyE, KeyQ);
+        let speed = if precision {
+            0.16
+        } else if keys.any_pressed([ShiftLeft, ShiftRight]) {
+            2.8
+        } else {
+            0.86
+        };
+        self.eye += delta.normalize_or_zero() * speed * dt.min(0.1);
+        self.eye += *view.forward() * wheel * if precision { 0.009 } else { 0.064 };
+        self.eye = self
+            .eye
+            .clamp(Vec3::new(-4.12, 0.055, -3.32), Vec3::new(4.12, 3.36, 3.32));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use billiards_domain::Point;
+
+    fn table() -> TableSpec {
+        ron::from_str(include_str!("../../../assets/tables/chinese-nine-foot.ron")).unwrap()
+    }
+
+    #[test]
+    fn sparse_tracks_hold_stationary_intervals_and_do_not_bridge_removals() {
+        let mut track = Track::default();
+        let a = BallPose {
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+        };
+        let b = BallPose {
+            position: Vec3::X,
+            rotation: Quat::from_rotation_y(1.2),
+        };
+        for i in 0..2400 {
+            track.push(i, Some(a));
+        }
+        track.push(2400, Some(b));
+        track.push(2500, None);
+        assert_eq!(track.0.len(), 5);
+        assert_eq!(track.at(2399.0), Some(a));
+        assert_eq!(track.at(2399.5), Some(a.interpolate(b, 0.5)));
+        assert_eq!(track.at(2499.75), Some(b));
+        assert_eq!(track.at(2500.), None);
+    }
+
+    #[test]
+    fn wide_preset_leaves_room_for_the_hud_above_and_below_all_six_pockets() {
+        let table = table();
+        let camera = FreeCamera::table(&table);
+        let view = camera.pose().compute_affine().inverse();
+        for aspect in [4. / 3., 16. / 10., 16. / 9., 21. / 9.] {
+            let scale = (camera.fov(aspect) * 0.5).tan();
+            for x in [-1.41, 0., 1.41] {
+                for z in [-0.77, 0.77] {
+                    let p = view.transform_point3(Vec3::new(x, table.height_m + 0.052, z));
+                    let screen = p.xy() / Vec2::new(aspect, 1.) / (-p.z * scale);
+                    assert!(
+                        screen.x.abs() < 0.93 && screen.y.abs() < 0.81,
+                        "{aspect}: {screen}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exterior_preset_includes_the_binding_and_the_full_run_of_both_wires() {
+        let table = table();
+        for pocket in &table.geometry().pockets {
+            let path = PocketPath::new(&table, pocket);
+            let camera = FreeCamera::pocket(&table, path, true);
+            let view = camera.pose().compute_affine().inverse();
+            for aspect in [4. / 3., 16. / 10., 16. / 9., 21. / 9.] {
+                let scale = (camera.fov(aspect) * 0.5).tan();
+                let check = |point: Vec3| {
+                    let p = view.transform_point3(point + Vec3::Y * table.height_m);
+                    let screen = p.xy() / Vec2::new(aspect, 1.) / (-p.z * scale);
+                    assert!(
+                        p.z < 0. && screen.x.abs() < 0.94 && (-0.83..0.96).contains(&screen.y),
+                        "{point} at {aspect}: {screen}"
+                    );
+                };
+                check(path.center + path.outward * 0.08 + Vec3::Y * 0.052);
+                for i in 0..=32 {
+                    let s = path.rail_length() * i as f32 / 32.;
+                    for wire in path.wires(s) {
+                        check(wire - Vec3::Y * path.wire_radius());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn seek_and_speed_controls_keep_the_chosen_camera_and_cycle_pots() {
+        use KeyCode::*;
+        let table = table();
+        let pots = table
+            .geometry()
+            .pockets
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Pot {
+                path: PocketPath::new(&table, p),
+                time: 1. + i as f64,
+            })
+            .collect();
+        let clip = Clip {
+            shot: ShotCommand::centered(Point::new(1., 0.), 2.),
+            cue: CueKind::default(),
+            anchor: Vec3::ZERO,
+            pots,
+            tracks: BTreeMap::new(),
+            hand: None,
+            ticks: 1800,
+        };
+        let mut p = Player::new(&table);
+        let press = |player: &mut Player, key| {
+            let mut keys = ButtonInput::default();
+            keys.press(key);
+            player.controls(&clip, &table, &keys, Vec2::ZERO, 0., 0.);
+        };
+        for i in 0..7 {
+            press(&mut p, KeyF);
+            assert_eq!(p.focus, Some(i % 6));
+            assert_eq!(p.time, clip.pots[i % 6].time - 0.36);
+            assert!(p.camera.eye.y > table.height_m);
+            press(&mut p, KeyV);
+            assert!(p.camera.eye.y < table.height_m);
+            assert_eq!(p.time, clip.pots[i % 6].time - 0.10);
+        }
+        let camera = p.camera.pose();
+        press(&mut p, Space);
+        let t = p.time;
+        press(&mut p, ArrowLeft);
+        assert!(p.paused && (p.time - t + 1. / 60.).abs() < 1e-7);
+        for _ in 0..8 {
+            press(&mut p, ArrowDown);
+        }
+        assert_eq!(p.speed, 0.125);
+        for _ in 0..8 {
+            press(&mut p, ArrowUp);
+        }
+        assert_eq!(p.speed, 2.);
+        press(&mut p, Space);
+        for _ in 0..20 {
+            press(&mut p, ArrowRight);
+        }
+        assert!(p.paused && p.time == clip.duration());
+        press(&mut p, Space);
+        assert!(!p.paused && p.time == 0.);
+        assert_eq!(p.camera.pose(), camera);
+        press(&mut p, KeyO);
+        assert_eq!(p.camera.pose(), Player::new(&table).camera.pose());
+    }
+}

@@ -111,6 +111,23 @@ fn distance_to_cushion(xz: vec2<f32>) -> f32 {
     return min(gap.x, gap.y);
 }
 
+// Negative inside the opening. In front of the leather semicircle, clip
+// the facing channel against the circular cut in the slate.
+fn opening_gap(xz: vec2<f32>) -> f32 {
+    let corner = abs(xz.x) > scene.bed.x*.5;
+    let shape = select(scene.middle, scene.corner, corner);
+    let shelf = select(scene.shelf.zw, scene.shelf.xy, corner);
+    let arc = select(scene.frame.w, scene.frame.z, corner);
+    let axis = select(vec2<f32>(0.,1.), vec2<f32>(.70710678), corner);
+    let d = abs(xz) - shape.xy;
+    let along = dot(d, axis);
+    if along >= 0. { return length(d) - shape.z; }
+    let across = abs(dot(d,vec2<f32>(axis.y,-axis.x)));
+    let half_width = mix(shape.z,shelf.x,saturate(-along/max(shape.w,1e-6)));
+    let inset = shelf.y + sqrt(max(arc*arc - across*across,0.)) - arc;
+    return max(across - half_width, -along - shape.w - max(inset,0.));
+}
+
 // The shared Cycles probe has no baked table or ceiling lamps. Project onto the
 // room walls so window frames move with a ball instead of sticking to its skin.
 // These bounds/origin match art/bake_gallery.py, independently of table size.
@@ -126,12 +143,33 @@ fn room_direction(p: vec3<f32>, r: vec3<f32>) -> vec3<f32> {
 }
 
 
+// A returning ball sees the room on either side of the table. Only rays
+// clearing the apron or looking through a pocket can reach the light strips.
+fn below_table(p: vec3<f32>, ray: ReflectionRay, lod: f32) -> vec4<f32> {
+    let r = ray.dir;
+    let room = scene.counts.y*textureSampleLevel(room_specular,room_sampler,room_direction(p,r),lod).rgb;
+    if r.y <= 0. { return vec4<f32>(room,12.); }
+    let depth = scene.bed.z - p.y;
+    let t = depth/max(r.y,.0001);
+    let at = p.xz + r.xz*t;
+    let rim = abs(at) - scene.frame.xy;
+    let spread = max(.0015,t*max(.4*(length(ray.dx)+length(ray.dy)),ray.alpha));
+    let outside = smoothstep(-spread,spread,max(rim.x,rim.y));
+    let hole = 1.-smoothstep(-spread,spread,opening_gap(at));
+    let visibility = max(outside,hole);
+    let backing = room_light(-UP) * vec3<f32>(.14,.082,.044);
+    let offset = p - vec3<f32>(0.,scene.lamp.w,0.);
+    let sky = fixture(offset,ray,room);
+    return vec4<f32>(mix(backing,sky,visibility), select(t,12.,visibility>.5));
+}
+
 // Intersect the finite bed and the nearest rail before the distant room.
-// At the six openings transition from green noses to rolled leather and
-// a dark well. The geometry used for actual ball physics is independent.
+// Approximate the openings in reflections with a transition from green
+// noses to rolled leather, falling into shadow below the binding.
 fn surroundings(p: vec3<f32>, centre: vec3<f32>, ray: ReflectionRay, lod: f32,
                 bed_light: vec3<f32>) -> vec4<f32> {
     let r = ray.dir;
+    if p.y < scene.bed.z { return below_table(p,ray,lod); }
     let side = select(-scene.bed.xy, scene.bed.xy, r.xz>=vec2<f32>(0.));
     let travel = abs(side-p.xz)/max(abs(r.xz),vec2<f32>(1e-5));
     let rail = min(travel.x,travel.y);
@@ -145,6 +183,11 @@ fn surroundings(p: vec3<f32>, centre: vec3<f32>, ray: ReflectionRay, lod: f32,
         let spread = bed*max(0.5*(length(ray.dx)+length(ray.dy)),ray.alpha);
         let chalk = chalk_mark(xz,vec2<f32>(spread));
         let colour = mix(bed_light,vec3<f32>(0.76,0.80,0.70)*(bed_light.g/CLOTH.g),chalk);
+        if gap < .08 {
+            let blur = max(spread,.0005);
+            let cloth = smoothstep(-blur,blur,opening_gap(xz));
+            return vec4<f32>(mix(room_light(-UP)*.34,colour*shade,cloth),bed);
+        }
         return vec4<f32>(colour*shade,bed);
     }
     let edge = p + r*rail;
@@ -291,7 +334,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let cloth = CLOTH*(overhead+room_light(UP));
     let hit = reflections(p,centre,normal,ray,lod,cloth,room);
     let bed_factor = (.5-.5*normal.y)*smoothstep(-.5,2.7,distance_to_cushion(centre.xz)/radius);
-    let contact = mix(.23,1.,smoothstep(.0,.23,height));
+    // Only a ball sitting on the cloth has the tight green contact shadow.
+    // Below the edge the mesh admits side light, and the wire tray is open.
+    let centre_height = (centre.y-scene.bed.z)/radius;
+    let on_cloth = smoothstep(.15,.98,centre_height);
+    let contact = mix(1.,mix(.23,1.,smoothstep(.0,.23,height)),on_cloth);
     // A broad lobe in the pigmented body softens the terminator on the
     // inlays. The polished outer interface keeps its original sharpness.
     let body = canopy(p,normal);
@@ -300,7 +347,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let incoming = scattered + indirect*pbr.diffuse_occlusion;
     let diffuse = pigment*(1.-f0)*(1.-fresnel)*incoming*hit.a;
     let specular = fresnel*hit.rgb*pbr.specular_occlusion;
-    let pocket = mix(.05,1.,smoothstep(-1.7,.9,(centre.y-scene.bed.z)/radius));
+    let through_net = mix(.67,.40,smoothstep(-6.2,-2.5,centre_height));
+    let pocket = mix(through_net,1.,smoothstep(-1.4,.95,centre_height));
     var out: FragmentOutput;
     out.color = main_pass_post_lighting_processing(pbr,vec4<f32>(
         bindings::view.exposure * contact * pocket * (diffuse+specular),1.));

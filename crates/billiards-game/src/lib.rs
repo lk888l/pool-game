@@ -127,6 +127,11 @@ impl Session {
         self.last_report.as_ref()
     }
 
+    /// The normalized strike consumed at the start of this fixed step.
+    pub fn active_command(&self) -> Option<ShotCommand> {
+        self.active_shot.as_ref().map(|report| report.command)
+    }
+
     /// Edits are only allowed between strokes on the currently published table.
     pub fn place_ball(&self, sim: &mut SimState, id: &str, at: Point) -> bool {
         self.phase == SessionPhase::Ready && !self.reset_pending && sim.place_ball(id, at)

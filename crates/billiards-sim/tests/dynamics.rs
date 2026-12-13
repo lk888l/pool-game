@@ -977,23 +977,160 @@ fn every_corner_and_side_pocket_captures_once_at_full_power() {
         );
         let mut hits = 0;
         let mut settled = 0;
-        for _ in 0..75 {
+        let mut deepest = 0.0_f32;
+        let mut hit_at = None;
+        let mut parked_at = None;
+        for step in 0..600 {
             table.tick();
+            if let Some(ball) = table.state().returns.first() {
+                deepest = deepest.max(-ball.pose.position.y);
+                assert!(ball.pose.rotation.is_normalized());
+                assert!(ball.previous.position.distance(ball.pose.position) < 0.024);
+                if ball.parked() {
+                    parked_at.get_or_insert(step);
+                }
+            }
             for fact in &table.state().facts {
                 match &fact.kind {
                     FactKind::Pocketed { ball, pocket: id } => {
                         assert_eq!(ball, &table.cue);
                         assert_eq!(id, &pocket.id);
                         hits += 1;
+                        hit_at = Some(step);
                     }
                     FactKind::Settled => settled += 1,
                     other => panic!("centered shot into {} touched {other:?}", pocket.id),
                 }
             }
+            if settled > 0 {
+                break;
+            }
         }
         assert_eq!((hits, settled), (1, 1), "{}", pocket.id);
+        assert!(hit_at.unwrap() < 75 && parked_at.unwrap() > hit_at.unwrap() + 48);
+        assert!(deepest > 0.24);
         assert!(table.state().balls[&table.cue].pocketed);
         assert!(!table.state().moving);
+    }
+}
+
+#[test]
+fn a_soft_roll_can_hang_on_the_cloth_or_tip_over_the_curved_shelf() {
+    let setup = equipment();
+    for p in setup.table.geometry().pockets.into_iter().take(2) {
+        for (gap, sinks) in [(0.026, false), (0.003, true)] {
+            let start = p.shelf(0.5) - p.outward * gap;
+            let mut table = Table::start(setup.clone(), start, AWAY, p.outward, 0.08);
+            let mut entries = 0;
+            let mut seen_edge = false;
+            let mut reached_net = false;
+            let mut seen_stop = false;
+            for _ in 0..800 {
+                table.tick();
+                let sim = table.state();
+                entries += sim
+                    .facts
+                    .iter()
+                    .filter(|f| matches!(f.kind, FactKind::Pocketed { .. }))
+                    .count();
+                if let Some(b) = sim.returns.first() {
+                    let r = setup.table.ball_radius_m;
+                    if !reached_net && b.pose.position.y > r - 0.0005 {
+                        seen_edge = true;
+                        assert!(
+                            b.previous.position.distance(b.pose.position) < 0.0015,
+                            "pulled off lip {p:?} {b:?}"
+                        );
+                    }
+                    reached_net |= b.pose.position.y < -0.05;
+                    if !b.parked() {
+                        assert!(sim.moving && !sim.only_spinning());
+                    }
+                }
+                if !sim.moving {
+                    seen_stop = true;
+                    break;
+                }
+            }
+            assert!(seen_stop, "did not settle at {}", p.id);
+            assert_eq!(entries, sinks as usize, "{} gap {gap}", p.id);
+            assert_eq!(seen_edge && reached_net, sinks);
+            assert_eq!(table.state().balls[&table.cue].pocketed, sinks);
+        }
+    }
+}
+
+#[test]
+fn draw_can_pull_a_ball_back_across_the_edge_before_it_tips_in() {
+    let setup = equipment();
+    for p in setup.table.geometry().pockets.into_iter().take(2) {
+        let lip = p.shelf(0.5);
+        let start = lip - p.outward * 0.0001;
+        let mut table = Table::start(setup.clone(), start, AWAY, p.outward, 0.08);
+        let into = Vec3::new(p.outward.x, 0., p.outward.z);
+        table.impact_tick(
+            Velocity {
+                linear: into * 0.07,
+                angular: Vec3::Y.cross(into) * -15.,
+            },
+            Vec3::ZERO,
+        );
+        let mut overhang = 0_f32;
+        for _ in 0..500 {
+            table.tick();
+            let state = table.state();
+            let ball = &state.balls[&table.cue];
+            assert!(!ball.pocketed, "{}: {ball:?}", p.id);
+            overhang = overhang.max((ball.position - lip).dot(p.outward));
+            if !state.moving {
+                break;
+            }
+        }
+        assert!(overhang > 0.0005, "overhang {overhang}");
+        assert!(!table.state().moving);
+        assert!((table.state().balls[&table.cue].position - lip).dot(p.outward) < -0.002);
+    }
+}
+
+#[test]
+fn a_fast_oblique_entry_can_still_contact_the_far_facing() {
+    let setup = equipment();
+    let geometry = setup.table.geometry();
+    for (i, p) in geometry.pockets.iter().take(2).enumerate() {
+        let [a, b] = p.shelf_edge.ends;
+        let side = (b - a) * (1. / (b - a).length());
+        let half = (p.mouth[1] - p.mouth[0]).length() * 0.5 - setup.table.ball_radius_m;
+        for sign in [-1., 1.] {
+            let at = (a + b) * 0.5 + side * (sign * (half - 0.0015));
+            let dir = p.outward + side * (sign * 0.32);
+            let mut table = Table::start(
+                setup.clone(),
+                at - dir * 0.15,
+                AWAY,
+                dir * (1. / dir.length()),
+                3.6,
+            );
+            let expected = &geometry.rails[if sign > 0. { i } else { (i + 5) % 6 }].id;
+            let mut rail = None;
+            for _ in 0..80 {
+                table.tick();
+                for event in &table.state().facts {
+                    match &event.kind {
+                        FactKind::RailContact { rail: hit, .. } => {
+                            rail.get_or_insert(hit.clone());
+                        }
+                        FactKind::Pocketed { .. } => {
+                            assert!(rail.is_some(), "premature capture at {}", p.id)
+                        }
+                        _ => {}
+                    }
+                }
+                if rail.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(rail.as_ref(), Some(expected), "{} {sign}", p.id);
+        }
     }
 }
 

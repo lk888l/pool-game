@@ -5,6 +5,7 @@ mod hud;
 mod mesh;
 mod occlusion;
 mod panel;
+mod replay;
 mod scene;
 mod settings;
 mod shaders;
@@ -90,6 +91,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .add_plugins((
             GamePlugin::new(catalog),
+            replay::ReplayPlugin,
             shaders::BilliardsMaterialsPlugin,
             hud::warmup::WarmupPlugin,
         ))
@@ -106,11 +108,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 scene::spawn_balls,
                 scene::update_balls,
                 scene::update_view,
+                surface::flex_nets,
                 cue::select,
                 table_light::upload,
                 studio::finish_gallery,
                 studio::fixture_visibility,
                 hud::refresh,
+                hud::timeline,
                 hud::update_tip,
                 panel::refresh,
                 hud::drop_ring,

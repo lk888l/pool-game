@@ -4,7 +4,7 @@ import bevy_pbr::render::{
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::main_pass_post_lighting_processing,
 };
-import package::shaders::table_light::{scene, DYE, CLOTH, strip_weight, strip_delta, strip_axis, cue_radius, chalk_mark, room_light};
+import package::shaders::table_light::{scene, DYE, CLOTH, strip_response, strip_delta, strip_axis, cue_radius, chalk_mark, room_light};
 
 struct BaizeParams {
     pile: vec4<f32>,
@@ -127,9 +127,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     for (var i=0u; i<7u; i++) {
         let rect = scene.strip[i];
         let delta = strip_delta(p,rect);
-        let l = normalize(delta);
-        let nl = saturate(dot(n,l));
-        var weight = strip_weight(delta,n,rect);
+        let inv_distance = inverseSqrt(dot(delta,delta));
+        let l = delta * inv_distance;
+        let response = strip_response(delta,n,rect);
+        let nl = saturate(response.y * inv_distance);
+        var weight = response.x;
         if mask!=0u || scene.counts.w>32. {
             weight *= sphere_visibility(p,delta,rect,mask,pixel);
         }
