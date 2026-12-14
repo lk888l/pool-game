@@ -22,15 +22,13 @@ use crate::{
     studio::{ROOM_DIFFUSE as BALL_ROOM_DIFFUSE, ROOM_SPECULAR as BALL_ROOM_SPECULAR},
 };
 
-const RAIL_CROWN: f32 = 0.052;
-const HIDE_CROWN: f32 = RAIL_CROWN - 0.0007;
-// Plan dimensions from the *straight nose*, not widths measured along the sloping cloth.
+const HIDE_RECESS: f32 = 0.0007;
+const LINING_DROP: f32 = 0.040;
+// Plan dimensions from the straight cushion nose, measured towards the timber.
 const END_RAIL_RUN: f32 = 0.140;
 const SIDE_RAIL_RUN: f32 = 0.135;
 const CLOTH_RUN: f32 = 0.060;
-const SHOULDER_RUN: f32 = 0.008;
-const SHOULDER_Y: f32 = 0.0405;
-const SEAM_Y: f32 = RAIL_CROWN - 0.0006;
+const FOOT_RUN: f32 = 0.017;
 const HIDE_LAP: f32 = 0.010;
 const ARC_STEPS: usize = 40;
 const BALL_POLISH_NORMAL: &str = "materials/ball-normal.ktx2";
@@ -314,6 +312,12 @@ pub fn outer_rail_size(table: &TableSpec) -> Vec2 {
     )
 }
 
+/// Model the Q8 at 38 mm above the cloth for a 57.15 mm ball.
+/// Keep that proportion when a table uses a different ball size.
+pub(crate) fn rail_height(ball_radius: f32) -> f32 {
+    ball_radius * (38.0 / 28.575)
+}
+
 struct RailTop {
     seam: [Vec3; 2], // At bed height, for offsets shared by cloth, wood and pocket hide.
     axis: Vec3,
@@ -370,27 +374,42 @@ impl RailTop {
             self.seam[end] + inward * (r * (1.0 - c)) + self.outward * (r * (1.0 - s))
         })
     }
-
-    /// At a curved jaw the shoulder approaches the wood. Keep it on the same
-    /// sloping plane as the straight top so triangulating the cap can't twist it.
-    fn shoulder_lift(&self, shoulder: Vec3) -> f32 {
-        let from_seam = (shoulder - self.seam[0]).dot(self.outward).min(0.);
-        (SEAM_Y - SHOULDER_Y) * (1.0 + from_seam / (CLOTH_RUN - SHOULDER_RUN))
-    }
 }
 
-// Radial inset, elevation above the bed, and how much of the jaw's rise
-// reaches each row. Pocket leather picks up these same rows at the throat.
-fn nose_rows(radius: f32) -> [(f32, f32, f32); 7] {
+// (Inset, height above slate) from the pocket binding to the flat deck.
+// Turn away from the collision line within a few millimetres on both sides
+// of the ball's equator. Finish the bevel with a separate, tight roundover.
+// Two coplanar rows keep its smoothed normals off the flat deck.
+fn nose_rows(radius: f32) -> [(f32, f32); 9] {
+    // Fit the upper roll between the tangent and the crown without
+    // moving the tangent or stretching the raked face below the ball.
+    let crown = rail_height(radius);
+    let above = |t: f32| radius + (crown - radius) * t;
     [
-        (0.0050, radius - 0.010, 0.0),
-        (0.0014, radius - 0.004, 0.0),
-        (0.0, radius, 0.0),
-        (0.0004, radius + 0.004, 0.0),
-        (0.0014, radius + 0.007, 0.15),
-        (0.0040, 0.0388, 0.55),
-        (SHOULDER_RUN, SHOULDER_Y, 1.0),
+        (0.0054, radius - 0.010),
+        (0.00045, radius - 0.002),
+        (0.0, radius),
+        (0.00022, above(0.265)),
+        (0.00036, above(0.425)),
+        (0.00085, above(0.70)),
+        (0.0022, above(0.925)),
+        (0.0043, crown),
+        (0.0080, crown),
     ]
+}
+
+fn rail_normal(path: &[Vec3], i: usize) -> Vec3 {
+    let a = path[i.saturating_sub(1)];
+    let b = path[(i + 1).min(path.len() - 1)];
+    // Bisect unit tangents where a short arc segment meets a long straight.
+    let tangent = (path[i] - a).normalize_or_zero() + (b - path[i]).normalize_or_zero();
+    Vec3::Y.cross(tangent.normalize())
+}
+
+fn foot_taper(path: &[Vec3], [a, b]: [usize; 2], i: usize) -> f32 {
+    let distance = path[i].distance(path[a]).min(path[i].distance(path[b]));
+    let t = (distance / 0.042).min(1.);
+    t * t * (3. - 2. * t)
 }
 
 fn close(ring: &[Vec3]) -> Vec<Vec3> {
@@ -463,150 +482,119 @@ impl Surface {
         let [start, end] = top.seam;
         let (axis, outward) = (top.axis, top.outward);
         let path: Vec<_> = rail.face.iter().map(|&p| point(p, bed)).collect();
-        let right: Vec<_> = (0..path.len())
-            .map(|i| {
-                let a = path[i.saturating_sub(1)];
-                let b = path[(i + 1).min(path.len() - 1)];
-                // Bisect the two unit segment normals. The arc ends meet long straight segments.
-                let tangent = (path[i] - a).normalize_or_zero() + (b - path[i]).normalize_or_zero();
-                Vec3::Y.cross(tangent.normalize())
-            })
-            .collect();
-        // Keep the actual contact line at ball-centre height; round only the
-        // first 8 mm of the nose before stretching the cloth up to the timber.
-        let layer = |inset, height, lift| {
+        let right: Vec<_> = (0..path.len()).map(|i| rail_normal(&path, i)).collect();
+        let layer = |(inset, height): (f32, f32)| {
             path.iter()
                 .zip(&right)
-                .map(|(&p, &n)| {
-                    let rise = top.shoulder_lift(p + n * SHOULDER_RUN);
-                    p + n * inset + Vec3::Y * (height + lift * rise)
-                })
+                .map(|(&p, &n)| p + n * inset + Vec3::Y * height)
                 .collect::<Vec<Vec3>>()
         };
-        // Turn the underside of the cloth into the exact slate cut, then
-        // continue around the jaw. This avoids a visible end cap in the bag.
-        let mut last = layer(0.012, -0.003, 0.0);
+        let mut nose = nose_rows(ball_radius).map(layer);
+        // The raked face turns down into a short foot against the slate.
+        // Fade that foot into the actual cut at each jaw, then carry the
+        // underside up to the pocket binding beyond the unsupported edge.
+        let mut foot = layer((FOOT_RUN, -0.003));
+        let mut turn = layer((FOOT_RUN - 0.0006, 0.003));
         let [a, b] = rail.shelf_indices;
-        let rows = nose_rows(ball_radius);
-        let (inset, height, _) = rows[0];
-        let binding = layer(inset, height, 0.);
-        for (i, base) in last.iter_mut().enumerate() {
-            let lip = path[i.clamp(a, b)] - Vec3::Y * 0.008;
-            *base = if i < a {
-                lip.lerp(binding[0], (a - i) as f32 / a as f32)
-            } else if i > b {
-                let n = path.len() - 1;
-                lip.lerp(binding[n], (i - b) as f32 / (n - b) as f32)
-            } else {
-                let dist = path[i].distance(path[a]).min(path[i].distance(path[b]));
-                let t = (dist / 0.024).min(1.);
-                lip.lerp(*base, t * t * (3. - 2. * t))
-            };
-        }
-        let mut ends = [vec![last[0]], vec![last[path.len() - 1]]];
-        let mut wrap_v = 0.0;
-        for (inset, height, lift) in rows {
-            let row = layer(inset, height, lift);
-            ends[0].push(row[0]);
-            ends[1].push(row[path.len() - 1]);
-            self.cushion.band_at(&last, &row, wrap_v, |a, b| {
-                (b - a).cross(Vec3::Y) + Vec3::Y * 0.001
-            });
-            let straight = path.len() / 2;
-            wrap_v += last[straight].distance(row[straight]);
-            last = row;
-        }
-        let cap_y = bed + SEAM_Y;
-        let returns = [top.seam_return(0), top.seam_return(1)];
         let n = path.len() - 1;
-        let cuts = [
-            top.joint(0, path[0], last[0]),
-            top.joint(1, path[n], last[n]),
-        ];
-        last.extend(
-            [cuts[1], end, returns[1][6], returns[0][6], start, cuts[0]].map(|p| p.with_y(cap_y)),
-        );
-        let cloth_uv =
-            |p: Vec3| Vec2::new((p - path[0]).dot(axis), (p - last[0]).dot(outward) + wrap_v);
-        self.cushion.cap(&last, cloth_uv);
-        for (arc, seat) in returns.iter().zip([start, end]) {
-            let facing: Vec<_> = arc.iter().chain([&seat]).map(|p| p.with_y(cap_y)).collect();
-            self.cushion.cap(&facing, cloth_uv);
-        }
-        // Close each jaw on its actual bevel. A flat triangle down to the
-        // contact line would hang inside the lace when seen through a pocket.
-        for (edge, backing, facing) in [
-            (ends[0].as_slice(), cuts[0], -axis),
-            (ends[1].as_slice(), cuts[1], axis),
-        ] {
-            let cut: Vec<_> = edge.iter().map(|v| backing.with_y(v.y)).collect();
-            self.cushion.band(edge, &cut, |_, _| facing);
-        }
-
-        // The cloth and inner bevel share an edge. The small highlight at this
-        // joint comes from the cut in the timber, not a painted stripe or a gap.
-        let rail_point =
-            |origin: Vec3, distance, height| origin + outward * distance + Vec3::Y * height;
-        let width = top.wood_run;
-        let inner: Vec<_> = returns[0]
-            .into_iter()
-            .chain(returns[1].into_iter().rev())
-            .collect();
-        let wood_uv = |p: Vec3| {
-            Vec2::new(
-                (p - start).dot(axis),
-                (p - start).dot(outward) + bed + RAIL_CROWN - p.y,
-            )
-        };
-        let bevel = [
-            (0.0, SEAM_Y - 0.001),
-            (0.0, SEAM_Y),
-            (0.0016, RAIL_CROWN),
-            (0.003, RAIL_CROWN),
-        ];
-        for &[a, b] in inner.array_windows() {
-            let normal = Vec3::Y.cross((b - a).normalize());
-            for &[(d0, h0), (d1, h1)] in bevel.array_windows() {
-                let pts = [
-                    rail_point(a, d0, h0),
-                    rail_point(b, d0, h0),
-                    rail_point(b, d1, h1),
-                    rail_point(a, d1, h1),
-                ];
-                self.wood.quad(
-                    pts,
-                    pts.map(wood_uv),
-                    normal * (h0 - h1) + Vec3::Y * (d1 - d0),
-                );
+        for (i, base) in foot.iter_mut().enumerate() {
+            let taper = if i < a || i > b {
+                let lip = path[i.clamp(a, b)] - Vec3::Y * 0.008;
+                let (end, t) = if i < a {
+                    (0, (a - i) as f32 / a as f32)
+                } else {
+                    (n, (i - b) as f32 / (n - b) as f32)
+                };
+                *base = lip.lerp(nose[0][end], t);
+                turn[i] = *base;
+                t
+            } else {
+                // Taper each section in its own normal plane. Pulling them all
+                // to the lip would pinch the cloth into a fan at the slate cut.
+                let hem = path[i] - Vec3::Y * 0.008;
+                let t = foot_taper(&path, rail.shelf_indices, i);
+                *base = hem.lerp(*base, t);
+                turn[i] = hem.lerp(turn[i], t);
+                t
+            };
+            for row in &mut nose[..2] {
+                row[i] = path[i].with_y(row[i].y).lerp(row[i], taper);
             }
         }
-        let mut deck: Vec<_> = inner
+        let rows: Vec<_> = nose
             .iter()
-            .map(|&p| rail_point(p, 0.003, RAIL_CROWN))
+            .rev()
+            .chain([&turn, &foot])
+            .map(Vec::as_slice)
             .collect();
-        deck.extend([end, start].map(|p| rail_point(p, width - 0.009, RAIL_CROWN)));
-        self.wood.cap(&deck, wood_uv);
+        self.cushion
+            .wrap(&rows, |a, b| (b - a).cross(Vec3::Y) + Vec3::Y * 0.001);
+        // Use the very same polyline, in opposite directions, to close the
+        // level cloth and timber decks around both routed ends.
+        let cap_y = bed + rail_height(ball_radius);
+        let mut timber: Vec<_> = top
+            .seam_return(0)
+            .into_iter()
+            .chain(top.seam_return(1).into_iter().rev())
+            .map(|p| p.with_y(cap_y))
+            .collect();
+        let mut cloth = rows[0].to_vec();
+        let cuts = [
+            top.joint(0, path[0], cloth[0]),
+            top.joint(1, path[n], cloth[n]),
+        ];
+        cloth.push(cuts[1].with_y(cap_y));
+        cloth.extend(timber.iter().rev().copied());
+        cloth.push(cuts[0].with_y(cap_y));
+        // Continue the wrap's metre coordinates across the straight deck.
+        let straight = path.len() / 2;
+        let u: f32 = rows[rows.len() / 2][..=straight]
+            .windows(2)
+            .map(|w| w[0].distance(w[1]))
+            .sum();
+        self.cushion.cap(&cloth, |p| {
+            let offset = p - cloth[straight];
+            Vec2::new(u + offset.dot(axis), -offset.dot(outward))
+        });
+        // Close each jaw on its actual bevel. A flat triangle down to the
+        // contact line would hang inside the lace when seen through a pocket.
+        for (i, backing, facing) in [(0, cuts[0], -axis), (n, cuts[1], axis)] {
+            let edge = nose.each_ref().map(|row| row[i]);
+            let cut = edge.map(|v| backing.with_y(v.y));
+            self.cushion.band(&edge, &cut, |_, _| facing);
+        }
+
+        // The outside moulding hangs from the deck and meets the cabinet
+        // at the same height even when the playing surface moves up.
+        let rail_point = |origin: Vec3, distance: f32, drop: f32| {
+            (origin + outward * distance).with_y(cap_y - drop)
+        };
+        let width = top.wood_run;
+        timber.extend([end, start].map(|p| rail_point(p, width - 0.009, 0.)));
+        self.wood.cap(&timber, |p| {
+            Vec2::new((p - start).dot(axis), (p - start).dot(outward))
+        });
         let profile = [
-            (width - 0.009, RAIL_CROWN),
-            (width - 0.0045, RAIL_CROWN - 0.0004),
-            (width - 0.0020, 0.0508),
-            (width - 0.0006, 0.0490),
-            (width, 0.0468),
-            (width, 0.003),
-            (width - 0.0008, 0.000),
-            (width - 0.0023, -0.0025),
-            (width - 0.005, -0.004),
+            (width - 0.009, 0.0_f32),
+            (width - 0.0045, 0.0004),
+            (width - 0.0020, 0.0012),
+            (width - 0.0006, 0.0030),
+            (width, 0.0052),
+            (width, 0.049),
+            (width - 0.0008, 0.052),
+            (width - 0.0023, 0.0545),
+            (width - 0.005, 0.056),
         ];
         let length = start.distance(end);
         let mut v0 = width - 0.009;
         for pair in profile.windows(2) {
-            let [(d0, h0), (d1, h1)] = [pair[0], pair[1]];
-            let v1 = v0 + (d1 - d0).hypot(h1 - h0);
+            let [(d0, drop0), (d1, drop1)] = [pair[0], pair[1]];
+            let v1 = v0 + (d1 - d0).hypot(drop1 - drop0);
             let points = [
-                rail_point(start, d0, h0),
-                rail_point(end, d0, h0),
-                rail_point(end, d1, h1),
-                rail_point(start, d1, h1),
+                rail_point(start, d0, drop0),
+                rail_point(end, d0, drop0),
+                rail_point(end, d1, drop1),
+                rail_point(start, d1, drop1),
             ];
             let uv = [
                 Vec2::new(0., v0),
@@ -615,21 +603,21 @@ impl Surface {
                 Vec2::new(0., v1),
             ];
             self.wood
-                .quad(points, uv, outward * (h0 - h1) + Vec3::Y * (d1 - d0));
+                .quad(points, uv, outward * (drop1 - drop0) + Vec3::Y * (d1 - d0));
             v0 = v1;
         }
         // Subtle rose-champagne gold lower edge fillet bridging the rail to the cabinet gold trim band.
         let accent = [
-            rail_point(start, width - 0.0002, 0.0031),
-            rail_point(end, width - 0.0002, 0.0031),
-            rail_point(end, width - 0.0002, 0.0012),
-            rail_point(start, width - 0.0002, 0.0012),
+            rail_point(start, width - 0.0002, 0.0489),
+            rail_point(end, width - 0.0002, 0.0489),
+            rail_point(end, width - 0.0002, 0.0508),
+            rail_point(start, width - 0.0002, 0.0508),
         ];
         self.brass
             .quad(accent, accent.map(|p| Vec2::new(p.dot(axis), p.y)), outward);
         // Subtle flush satin-brass aiming dots centered on the wide flat Q8 mahogany rail.
         for ratio in [0.25, 0.50, 0.75] {
-            let p = rail_point(start.lerp(end, ratio), width * 0.50, RAIL_CROWN + 0.00012);
+            let p = rail_point(start.lerp(end, ratio), width * 0.50, -0.00012);
             const DOT_SIDES: usize = 12;
             let r = 0.0032;
             let ring: Vec<Vec3> = (0..DOT_SIDES)
@@ -649,27 +637,19 @@ impl Surface {
             return;
         }
         const TINT: [f32; 3] = [0.003, 0.018, 0.005];
-        const MAX_INWARD: f32 = 0.036;
-        const MAX_UNDER: f32 = 0.011;
+        const MAX_INWARD: f32 = 0.023;
         let y = bed + 0.00018;
         let path: Vec<_> = rail.face.iter().map(|&p| point(p, y)).collect();
-        let right: Vec<_> = (0..path.len())
-            .map(|i| {
-                let a = path[i.saturating_sub(1)];
-                let b = path[(i + 1).min(path.len() - 1)];
-                let tangent = (path[i] - a).normalize_or_zero() + (b - path[i]).normalize_or_zero();
-                Vec3::Y.cross(tangent.normalize())
-            })
-            .collect();
         let inner_range = 1..(path.len() - 1);
         let count = inner_range.len();
-        let mut rows: [Vec<(Vec3, [f32; 4])>; 4] = Default::default();
+        let mut rows: [Vec<(Vec3, [f32; 4])>; 5] = Default::default();
         for (idx, k) in inner_range.enumerate() {
             let p = path[k];
-            let outward_dir = right[k];
+            let outward_dir = rail_normal(&path, k);
             let inward_dir = -outward_dir;
             let reach_in = max_reach_in_bed(p, inward_dir, MAX_INWARD, 0.002, bed_outline);
-            let reach_out = max_reach_in_bed(p, outward_dir, MAX_UNDER, 0.001, bed_outline);
+            let foot = FOOT_RUN * foot_taper(&path, rail.shelf_indices, k);
+            let reach_out = max_reach_in_bed(p, outward_dir, foot, 0.001, bed_outline);
             let edge_dist = idx.min(count - 1 - idx);
             let fade = if reach_in == 0. || !inside_bed(p, bed_outline) {
                 0.
@@ -682,9 +662,10 @@ impl Surface {
                 }
             };
             let samples = [
-                (p + outward_dir * reach_out, 0.48 * fade),
-                (p + inward_dir * (reach_in * 0.06), 0.36 * fade),
-                (p + inward_dir * (reach_in * 0.42), 0.12 * fade),
+                (p + outward_dir * reach_out, 0.82 * fade),
+                (p + outward_dir * (reach_out * 0.70), 0.55 * fade),
+                (p, 0.27 * fade),
+                (p + inward_dir * (reach_in * 0.40), 0.09 * fade),
                 (p + inward_dir * reach_in, 0.0),
             ];
             for (row, (pos, alpha)) in rows.iter_mut().zip(samples) {
@@ -710,6 +691,8 @@ impl Surface {
     ) {
         let path = PocketPath::new(table, pocket);
         let (bed, ball_radius) = (table.height_m, table.ball_radius_m);
+        let rail_top = rail_height(ball_radius);
+        let hide_top = rail_top - HIDE_RECESS;
         let [a, b] = pocket.capture.map(|p| point(p, bed));
         let center = (a + b) * 0.5;
         let radius = a.distance(b) * 0.5;
@@ -728,52 +711,66 @@ impl Surface {
         let prev_normal =
             Vec3::Y.cross((a - point(previous.face[previous.face.len() - 2], bed)).normalize());
         let next_normal = Vec3::Y.cross((point(next.face[1], bed) - b).normalize());
-        let prev_lift = prev_top.shoulder_lift(a + prev_normal * SHOULDER_RUN);
-        let next_lift = next_top.shoulder_lift(b + next_normal * SHOULDER_RUN);
-        let [jaw_inner, _, jaw_nose, _, jaw_shoulder, jaw_roll, jaw_top] = nose_rows(ball_radius);
-        let rolled_arc =
-            |offset: f32, height: f32, (jaw_offset, jaw_height, lift): (f32, f32, f32)| {
-                directions
-                    .iter()
-                    .map(|&dir| {
-                        let side = dir.dot(tangent);
-                        let blend = side.abs().powi(12);
-                        let rise = if side > 0.0 { prev_lift } else { next_lift };
-                        let correction = if side > 0. {
-                            prev_normal - tangent
-                        } else {
-                            next_normal + tangent
-                        };
-                        center
-                            + dir * (radius + offset + (jaw_offset - offset) * blend)
-                            + correction * (jaw_offset * blend)
-                            + Vec3::Y * (height + (jaw_height + lift * rise - height) * blend)
-                    })
-                    .collect::<Vec<Vec3>>()
-            };
+        let rolled_arc = |offset: f32, drop: f32, (jaw_offset, jaw_height): (f32, f32)| {
+            let height = hide_top - drop;
+            directions
+                .iter()
+                .map(|&dir| {
+                    let side = dir.dot(tangent);
+                    let blend = side.abs().powi(12);
+                    let correction = if side > 0. {
+                        prev_normal - tangent
+                    } else {
+                        next_normal + tangent
+                    };
+                    center
+                        + dir * (radius + offset + (jaw_offset - offset) * blend)
+                        + correction * (jaw_offset * blend)
+                        + Vec3::Y * (height + (jaw_height - height) * blend)
+                })
+                .collect::<Vec<Vec3>>()
+        };
         let toward_well = |a: Vec3, b: Vec3| (center - (a + b) * 0.5).with_y(0.);
         // Only a shallow turned hide covers the iron. The cotton hangs
         // directly from this binding so the full depth can be seen from above.
-        let back = rolled_arc(0.0018, 0.024, jaw_inner);
-        let inner = rolled_arc(0.0005, 0.027, jaw_inner);
-        let lower = rolled_arc(0., 0.034, jaw_nose);
-        let shoulder = rolled_arc(0.0014, 0.0425, jaw_shoulder);
-        let roll = rolled_arc(0.0045, 0.0482, jaw_roll);
-        let top = rolled_arc(0.010, HIDE_CROWN, jaw_top);
-        self.lining
-            .wrap(&[&back, &inner, &lower, &shoulder, &roll, &top], |a, b| {
-                toward_well(a, b) + Vec3::Y * radius * 0.48
-            });
+        let [
+            binding,
+            under,
+            nose,
+            face,
+            shoulder,
+            bevel,
+            roll,
+            lip,
+            crown,
+        ] = nose_rows(ball_radius);
+        let back = rolled_arc(0.0018, 0.0273, binding);
+        let top = rolled_arc(0.010, 0., crown);
+        self.lining.wrap(
+            &[
+                &back,
+                &rolled_arc(0.0005, 0.0243, binding),
+                &rolled_arc(0.0001, 0.0203, under),
+                &rolled_arc(0., 0.0173, nose),
+                &rolled_arc(0.0014, 0.0088, face),
+                &rolled_arc(0.0026, 0.0058, shoulder),
+                &rolled_arc(0.0045, 0.0031, bevel),
+                &rolled_arc(0.0063, 0.0013, roll),
+                &rolled_arc(0.0082, 0.0003, lip),
+                &top,
+            ],
+            |a, b| toward_well(a, b) + Vec3::Y * radius * 0.48,
+        );
         let rail_edge = |rail: &RailTop, i: usize| {
-            rail.seam[i] + rail.outward * rail.wood_run + Vec3::Y * HIDE_CROWN
+            rail.seam[i] + rail.outward * rail.wood_run + Vec3::Y * hide_top
         };
         let start = rail_edge(&next_top, 0);
         let end = rail_edge(&prev_top, 1);
         let (prev_axis, next_axis) = (prev_top.axis, next_top.axis);
-        let previous_seat = prev_top.joint(1, a, top[0]) + Vec3::Y * SEAM_Y;
-        let next_seat = next_top.joint(0, b, top[ARC_STEPS]) + Vec3::Y * SEAM_Y;
-        let prev_return = prev_top.seam_return(1)[0] + Vec3::Y * SEAM_Y;
-        let next_return = next_top.seam_return(0)[0] + Vec3::Y * SEAM_Y;
+        let previous_seat = prev_top.joint(1, a, top[0]) + Vec3::Y * rail_top;
+        let next_seat = next_top.joint(0, b, top[ARC_STEPS]) + Vec3::Y * rail_top;
+        let prev_return = prev_top.seam_return(1)[0] + Vec3::Y * rail_top;
+        let next_return = next_top.seam_return(0)[0] + Vec3::Y * rail_top;
         let mut rim = top.clone();
         rim.extend([next_seat, next_return]);
         let outer_start = rim.len();
@@ -804,7 +801,7 @@ impl Surface {
         let outer = &mut rim[outer_start..outer_end];
         let shoulder: Vec<_> = outer
             .iter()
-            .map(|&p| p.with_y(bed + HIDE_CROWN - 0.005))
+            .map(|&p| p.with_y(bed + hide_top - 0.005))
             .collect();
         for i in 0..outer.len() {
             let toward_start = (shoulder[i] - shoulder[i.saturating_sub(1)]).normalize_or_zero();
@@ -824,8 +821,11 @@ impl Surface {
             ([top[0], previous_seat, prev_return, end], -prev_axis),
             ([top[ARC_STEPS], next_seat, next_return, start], next_axis),
         ] {
-            self.hide
-                .band(&join, &join.map(|p| p.with_y(bed + 0.008)), |_, _| facing);
+            self.hide.band(
+                &join,
+                &join.map(|p| p.with_y(bed + rail_top - 0.044)),
+                |_, _| facing,
+            );
         }
         self.hide.leather_cap(&rim);
         // Saddle stitching follows the turned edge, with each thread sitting on the hide.
@@ -837,7 +837,7 @@ impl Surface {
             }
             let normal = tangent * angle.cos() + outward * angle.sin();
             let along = -tangent * angle.sin() + outward * angle.cos();
-            let p = center + normal * (radius + 0.014) + Vec3::Y * (HIDE_CROWN + 0.00054);
+            let p = center + normal * (radius + 0.014) + Vec3::Y * (hide_top + 0.00054);
             let stitch = along * 0.00197 + normal * 0.00026;
             let lip = p - Vec3::Y * 0.00052;
             self.thread.cord(lip - stitch, p, 0.00035);
@@ -872,8 +872,20 @@ pub fn build_surface(
         let prev = (i + geo.rails.len() - 1) % geo.rails.len();
         s.pocket(pocket, &geo.rails[prev], &geo.rails[i], table);
     }
+    let height = rail_height(table.ball_radius_m);
+    let crown = table.height_m + height;
     s.lining
-        .shade_well(table.height_m + HIDE_CROWN, table.height_m + 0.012);
+        .shade_well(crown - HIDE_RECESS, crown - LINING_DROP);
+    // Only the narrow roll catches full light. The underside picks up light
+    // from the cloth until the gap closes at the foot of the cushion.
+    s.cushion.shade_by_height(|y| {
+        let h = y - table.height_m;
+        let roll = ((h - table.ball_radius_m) / (height - table.ball_radius_m)).clamp(0., 1.);
+        let underside = ((table.ball_radius_m + 0.001 - h) / 0.004).clamp(0., 1.);
+        let clearance = (h / FOOT_RUN).clamp(0., 1.);
+        let shade = 0.18 + 0.42 * underside * clearance;
+        shade.lerp(1., roll)
+    });
     for (path, net, distant) in s.nets {
         let far = meshes.add(distant.finish());
         commands.spawn((
@@ -1025,6 +1037,42 @@ mod tests {
             .map(|p| Vec3::from(*p).abs())
             .fold(Vec3::ZERO, Vec3::max);
         assert!((max - Vec3::new(1.410, 0.850, 0.770)).abs().max_element() < 0.0001);
+        let base = positions.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+        assert!((base - 0.794).abs() < 0.0001, "gap above the cabinet");
+    }
+
+    #[test]
+    fn upper_roll_stays_above_the_tangent_for_different_ball_sizes() {
+        for radius in [0.02625, 0.028575, 0.03075, 0.038] {
+            let rows = nose_rows(radius);
+            let crown = rows.last().unwrap().1;
+            assert!((0.66..0.67).contains(&(crown / (2. * radius))));
+            // No fold between the tangent and the start of the flat deck.
+            assert!(rows[..rows.len() - 1].windows(2).all(|w| w[0].1 < w[1].1));
+        }
+    }
+
+    #[test]
+    fn q8_exposes_the_top_third_of_a_ball_above_the_cushion() {
+        let table: TableSpec =
+            ron::from_str(include_str!("../../../assets/tables/chinese-nine-foot.ron")).unwrap();
+        let radius = table.ball_radius_m;
+        for rail in table.geometry().rails {
+            let mut surface = Surface::default();
+            surface.rail(&rail, table.height_m, radius);
+            let mesh = surface.cushion.finish();
+            let vertices = mesh
+                .attribute(Mesh::ATTRIBUTE_POSITION)
+                .unwrap()
+                .as_float3()
+                .unwrap();
+            let top = vertices
+                .iter()
+                .map(|p| p[1])
+                .fold(f32::NEG_INFINITY, f32::max);
+            let exposed = table.height_m + 2. * radius - top;
+            assert!((exposed - 0.01915).abs() < 1e-5, "{} at {exposed}", rail.id);
+        }
     }
 
     #[test]
@@ -1071,7 +1119,7 @@ mod tests {
                 assert!(cloth.iter().any(|v| v.distance(contact) < 1e-5));
             }
             for (i, back) in rail.backing.into_iter().enumerate() {
-                let p = point(back, table.height_m + SEAM_Y);
+                let p = point(back, table.height_m + rail_height(table.ball_radius_m));
                 let inward = if i == 0 { axis } else { -axis };
                 let cut = p + outward * (min - p.dot(outward)) + inward * HIDE_LAP;
                 for joint in [cut + inward * 0.020, cut + outward * 0.020] {
@@ -1084,6 +1132,92 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn q8_nose_has_a_narrow_contact_band_at_ball_height() {
+        let table: TableSpec =
+            ron::from_str(include_str!("../../../assets/tables/chinese-nine-foot.ron")).unwrap();
+        let radius = table.ball_radius_m;
+        let rows = nose_rows(radius);
+        assert!(rows.contains(&(0., radius)));
+        assert!(rows.iter().all(|&(inset, _)| inset >= 0.));
+
+        // Measure the part of the cloth within 0.3 mm of the collision plane.
+        // Interpolate between rows so adding more samples cannot hide a flat face.
+        const DEPTH: f32 = 0.0003;
+        let mut edges = rows
+            .array_windows()
+            .filter(|&&[(a, _), (b, _)]| (a <= DEPTH) != (b <= DEPTH))
+            .map(|&[(a, y), (b, z)]| y + (z - y) * (DEPTH - a) / (b - a));
+        let lower = edges.next().unwrap();
+        let upper = edges.next().unwrap();
+        assert!(lower < radius && radius < upper && edges.next().is_none());
+        assert!(
+            upper - lower < 0.006,
+            "contact band from {lower} to {upper}"
+        );
+    }
+
+    #[test]
+    fn q8_cloth_is_level_to_the_roundover_and_recessed_at_the_slate() {
+        let table: TableSpec =
+            ron::from_str(include_str!("../../../assets/tables/chinese-nine-foot.ron")).unwrap();
+        let bed = table.height_m;
+        for rail in table.geometry().rails {
+            let mut surface = Surface::default();
+            surface.rail(&rail, bed, table.ball_radius_m);
+            let mesh = surface.cushion.finish();
+            let points = mesh
+                .attribute(Mesh::ATTRIBUTE_POSITION)
+                .unwrap()
+                .as_float3()
+                .unwrap();
+            let normals = mesh
+                .attribute(Mesh::ATTRIBUTE_NORMAL)
+                .unwrap()
+                .as_float3()
+                .unwrap();
+            let path: Vec<_> = rail.face.iter().map(|&p| point(p, bed)).collect();
+            for (i, &origin) in path.iter().enumerate() {
+                // Include both curved jaws. The shoulder must be level in
+                // geometry and in shading after the normals are smoothed.
+                let shoulder = origin
+                    + rail_normal(&path, i) * 0.008
+                    + Vec3::Y * rail_height(table.ball_radius_m);
+                assert!(
+                    points
+                        .iter()
+                        .zip(normals)
+                        .any(|(&p, n)| Vec3::from(p).distance(shoulder) < 1e-5 && n[1] > 0.99999),
+                    "sloping cloth on {} at {i}",
+                    rail.id
+                );
+            }
+            // Intersect the long faces with the bed, excluding the pocket returns.
+            let top = RailTop::new(&rail, bed);
+            let middle = top.seam[0].midpoint(top.seam[1]);
+            let mut contacts = 0;
+            for face in points.as_chunks::<3>().0 {
+                let [a, b, c] = face.map(Vec3::from);
+                for (p, q) in [(a, b), (b, c), (c, a)] {
+                    if p.y <= bed
+                        && q.y > bed
+                        && (p - middle).dot(top.axis) * (q - middle).dot(top.axis) < 0.
+                    {
+                        let hit = p.lerp(q, (bed - p.y) / (q.y - p.y));
+                        let inset = (hit - path[path.len() / 2]).dot(top.outward);
+                        assert!(
+                            (0.016..0.018).contains(&inset),
+                            "{} foot at {inset}",
+                            rail.id
+                        );
+                        contacts += 1;
+                    }
+                }
+            }
+            assert!(contacts > 0, "floating cushion on {}", rail.id);
         }
     }
 

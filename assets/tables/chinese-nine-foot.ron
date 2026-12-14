@@ -3,7 +3,7 @@
     id: "chinese-nine-foot",
     length_m: 2.540,
     width_m: 1.270,
-    height_m: 0.798,
+    height_m: 0.812,
     ball_radius_m: 0.028575,
     ball_mass_kg: 0.165,
     corner_mouth_m: 0.084,

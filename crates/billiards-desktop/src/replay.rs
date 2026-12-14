@@ -397,6 +397,7 @@ impl FreeCamera {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::surface::rail_height;
     use billiards_domain::Point;
 
     fn table() -> TableSpec {
@@ -430,12 +431,13 @@ mod tests {
     fn wide_preset_leaves_room_for_the_hud_above_and_below_all_six_pockets() {
         let table = table();
         let camera = FreeCamera::table(&table);
+        let crown = table.height_m + rail_height(table.ball_radius_m);
         let view = camera.pose().compute_affine().inverse();
         for aspect in [4. / 3., 16. / 10., 16. / 9., 21. / 9.] {
             let scale = (camera.fov(aspect) * 0.5).tan();
             for x in [-1.41, 0., 1.41] {
                 for z in [-0.77, 0.77] {
-                    let p = view.transform_point3(Vec3::new(x, table.height_m + 0.052, z));
+                    let p = view.transform_point3(Vec3::new(x, crown, z));
                     let screen = p.xy() / Vec2::new(aspect, 1.) / (-p.z * scale);
                     assert!(
                         screen.x.abs() < 0.93 && screen.y.abs() < 0.81,
@@ -463,7 +465,9 @@ mod tests {
                         "{point} at {aspect}: {screen}"
                     );
                 };
-                check(path.center + path.outward * 0.08 + Vec3::Y * 0.052);
+                check(
+                    path.center + path.outward * 0.08 + Vec3::Y * rail_height(table.ball_radius_m),
+                );
                 for i in 0..=32 {
                     let s = path.rail_length() * i as f32 / 32.;
                     for wire in path.wires(s) {

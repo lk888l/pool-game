@@ -192,12 +192,13 @@ fn surroundings(p: vec3<f32>, centre: vec3<f32>, ray: ReflectionRay, lod: f32,
     }
     let edge = p + r*rail;
     let h = edge.y-scene.bed.z;
-    if h<.052 && rail<4. {
+    let crown = scene.counts.z;
+    if h<crown && rail<4. {
         let dxz = scene.bed.xy-abs(edge.xz);
         let pocket = min(length(dxz),length(vec2<f32>(edge.x,dxz.y)));
         let opening = 1. - smoothstep(.046,.085,pocket);
-        let leather = vec3<f32>(283.,205.,144.)*smoothstep(-.028,.061,h);
-        let cloth = bed_light * mix(.17,.80,smoothstep(.012,.055,h));
+        let leather = vec3<f32>(283.,205.,144.)*smoothstep(-.028,crown+.009,h);
+        let cloth = bed_light * mix(.17,.80,smoothstep(.012,crown+.003,h));
         return vec4<f32>(mix(cloth,leather,opening),rail);
     }
     let room = scene.counts.y*textureSampleLevel(room_specular,room_sampler,room_direction(p,r),lod).rgb;

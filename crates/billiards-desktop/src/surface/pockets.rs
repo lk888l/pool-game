@@ -5,7 +5,7 @@ use bevy::{mesh::VertexAttributeValues, prelude::*};
 use billiards_domain::Pocket;
 use billiards_sim::pocket::PocketPath;
 
-use super::{Surface, point};
+use super::{LINING_DROP, Surface, point, rail_height};
 use crate::{mesh::Tubes, scene::BallVisual};
 
 const KNOTS: usize = 36;
@@ -122,14 +122,18 @@ impl Surface {
         self.collar.tube(&edge, 0.00175);
         // Fold the leather around the wooden backing so the free camera
         // cannot see through the rear face of the skirt inside the net.
+        let crown = bed + rail_height(r);
         let inside: Vec<_> = fold
             .iter()
             .map(|&p| {
                 let radial = (p - height - path.center).with_y(0.).normalize();
-                (p - radial * 0.007).with_y(bed + 0.037)
+                (p - radial * 0.007).with_y(crown - 0.015)
             })
             .collect();
-        let turn: Vec<_> = inside.iter().map(|p| p.with_y(bed + 0.012)).collect();
+        let turn: Vec<_> = inside
+            .iter()
+            .map(|p| p.with_y(crown - LINING_DROP))
+            .collect();
         self.lining.wrap(&[bottom, &turn, &inside], |a, b| {
             (path.center - (a + b) * 0.5).with_y(0.)
         });

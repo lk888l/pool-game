@@ -17,12 +17,18 @@ pub struct SurfaceMesh {
 impl SurfaceMesh {
     /// Bake the drop-off in light from the mouth down into a stationary cavity.
     pub fn shade_well(&mut self, top: f32, bottom: f32) {
+        self.shade_by_height(|y| {
+            let depth = ((top - y) / (top - bottom)).clamp(0.0, 1.0);
+            (1.0 - depth * depth * (3.0 - 2.0 * depth)).max(0.028)
+        });
+    }
+
+    pub fn shade_by_height(&mut self, attenuation: impl Fn(f32) -> f32) {
         self.colors = Some(
             self.positions
                 .iter()
                 .map(|p| {
-                    let depth = ((top - p[1]) / (top - bottom)).clamp(0.0, 1.0);
-                    let light = (1.0 - depth * depth * (3.0 - 2.0 * depth)).max(0.028);
+                    let light = attenuation(p[1]);
                     [light, light, light, 1.0]
                 })
                 .collect(),

@@ -167,8 +167,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let room = room_light(n) + CLOTH*170.*(1.-n.y);
     let grazing = pow(1.-nv,3.) * (0.90+0.10*along);
     // Fibre tips return a broader, less saturated lobe at grazing angles.
-    // Modulate it by the same visibility as the diffuse light.
-    let fuzz = vec3<f32>(0.019,0.021,0.018)*grazing;
+    // The cushion's baked occlusion already affects the dye via base_color.
+    // Apply it to the fibre tips too, including at grazing views down a rail.
+    var fuzz = vec3<f32>(0.019,0.021,0.018)*grazing;
+    @if(VERTEX_COLORS)
+    fuzz *= in.color.rgb;
     let indirect = (ambient * room + bounce*vec3<f32>(39.,76.,39.)) * (reflectance+sheen*grazing);
     let direct = scene.lamp.rgb * (lambert*(reflectance+fuzz) + velvet*sheen);
     var out: FragmentOutput;

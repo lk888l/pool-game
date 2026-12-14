@@ -5,7 +5,7 @@ use std::f32::consts::{PI, TAU};
 use bevy::prelude::*;
 use billiards_sim::pocket::PocketPath;
 
-use super::Surface;
+use super::{Surface, rail_height};
 use crate::mesh::SurfaceMesh;
 
 struct Section {
@@ -49,24 +49,25 @@ impl Surface {
             }
             s += width;
         }
-        let row = |offset: f32, height: f32, dip: f32, wave: f32| -> Vec<Vec3> {
+        let crown = bed + rail_height(path.ball_radius);
+        let row = |offset: f32, drop: f32, dip: f32, wave: f32| -> Vec<Vec3> {
             sections
                 .iter()
-                .map(|q| (q.p + q.out * offset).with_y(bed + height - q.dip * dip - q.wave * wave))
+                .map(|q| (q.p + q.out * offset).with_y(crown - drop - q.dip * dip - q.wave * wave))
                 .collect()
         };
         let rim: Vec<_> = sections.iter().map(|q| q.p).collect();
-        let roll = row(0.0031, 0.041, 0.10, 0.);
-        let full = row(0.0038, 0.033, 0.15, 0.);
-        let fold = row(0.0028, 0.027, 0.25, 0.);
-        let groove = row(0.0004, 0.025, 0.25, 0.);
-        let tuck = row(0.0003, 0.021, 0.25, 0.);
-        let waist = row(0.0012, 0.0195, 0.34, 0.);
-        let upper = row(0.0003, 0.010, 0.50, 0.);
-        let lower = row(0.0070, -0.032, 0.90, 0.);
-        let hem = row(0.0105, -0.042, 1., 0.75);
-        let turn = row(0.0101, -0.044, 1., 1.);
-        let bottom = row(0.0068, -0.045, 1., 1.);
+        let roll = row(0.0031, 0.011, 0.10, 0.);
+        let full = row(0.0038, 0.019, 0.15, 0.);
+        let fold = row(0.0028, 0.025, 0.25, 0.);
+        let groove = row(0.0004, 0.027, 0.25, 0.);
+        let tuck = row(0.0003, 0.031, 0.25, 0.);
+        let waist = row(0.0012, 0.0325, 0.34, 0.);
+        let upper = row(0.0003, 0.042, 0.50, 0.);
+        let lower = row(0.0070, 0.084, 0.90, 0.);
+        let hem = row(0.0105, 0.094, 1., 0.75);
+        let turn = row(0.0101, 0.096, 1., 1.);
+        let bottom = row(0.0068, 0.097, 1., 1.);
         self.hide.wrap(
             &[
                 &rim, &roll, &full, &fold, &groove, &tuck, &waist, &upper, &lower, &hem, &turn,

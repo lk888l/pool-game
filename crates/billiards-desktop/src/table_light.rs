@@ -102,6 +102,7 @@ pub fn upload(
     let [r, g, b] = CANOPY.radiance;
     rows[0] = [r, g, b, CANOPY.height];
     rows[4][1] = ENVIRONMENT_SCALE;
+    rows[4][2] = crate::surface::rail_height(radius);
     rows[1] = [half.x, half.y, table.height_m, radius];
     let (pose, visibility) = cue.into_inner();
     if *visibility != Visibility::Hidden {

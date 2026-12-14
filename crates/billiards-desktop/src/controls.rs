@@ -1135,7 +1135,14 @@ mod tests {
             .player
             .as_ref()
             .unwrap();
-        assert!(view.camera.pose().translation.y < 0.798 && !view.paused);
+        let bed = player
+            .app
+            .world()
+            .resource::<Session>()
+            .setup()
+            .table
+            .height_m;
+        assert!(view.camera.pose().translation.y < bed && !view.paused);
         player.key(KeyCode::KeyR);
         assert!(player.app.world().resource::<Replay>().active().is_none());
         assert_eq!(player.controls().yaw, std::f32::consts::FRAC_PI_2);

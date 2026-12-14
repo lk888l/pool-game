@@ -14,7 +14,7 @@ struct TableLight {
     bed: vec4<f32>,        // half length, half width, cloth height, radius
     tip: vec4<f32>,        // apex, tip radius (zero when hidden)
     axis: vec4<f32>,       // toward the butt, length
-    counts: vec4<f32>,     // sections, environment intensity, padding, visible balls
+    counts: vec4<f32>,     // sections, environment intensity, rail height above cloth, visible balls
     strip: array<vec4<f32>, 7>, // x,z and half widths
     corner: vec4<f32>,     // absolute centre x,z, back radius, facing depth
     middle: vec4<f32>,

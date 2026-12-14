@@ -17,7 +17,7 @@ fn free_play_starts_with_a_complete_set() {
     let setup = catalog.setup(0).unwrap();
     assert_eq!(setup.practice.id, "free");
     let t = &setup.table;
-    assert_eq!((t.length_m, t.width_m, t.height_m), (2.540, 1.270, 0.798));
+    assert_eq!((t.length_m, t.width_m, t.height_m), (2.540, 1.270, 0.812));
     assert_eq!((t.ball_radius_m * 2.0, t.ball_mass_kg), (0.05715, 0.165));
     assert_eq!((t.corner_mouth_m, t.side_mouth_m), (0.084, 0.087));
     assert_eq!(setup.cloth.rail_restitution, 0.81);

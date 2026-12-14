@@ -6,7 +6,7 @@ Run from the workspace root:
 
 Coordinates follow Bevy / glTF 2.0 Y-up metres:
 - +X along the long cushions (playing bed X in [-1.270, +1.270])
-- +Y up from the floor (playing cloth bed at Y = 0.798, rail underside at Y = 0.785)
+- +Y up from the floor (playing cloth bed at Y = 0.812, rail crown at Y = 0.850)
 - +Z across the short cushions (playing bed Z in [-0.635, +0.635])
 
 Design reference: https://www.joy147.com/newsinfo/106285.html (Q8 乔氏金腿)
