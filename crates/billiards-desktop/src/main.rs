@@ -114,6 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 studio::finish_gallery,
                 studio::fixture_visibility,
                 hud::refresh,
+                hud::update_racks,
                 hud::timeline,
                 hud::update_tip,
                 panel::refresh,

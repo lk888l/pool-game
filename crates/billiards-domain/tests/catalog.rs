@@ -21,7 +21,7 @@ fn free_play_starts_with_a_complete_set() {
     assert_eq!((t.ball_radius_m * 2.0, t.ball_mass_kg), (0.05715, 0.165));
     assert_eq!((t.corner_mouth_m, t.side_mouth_m), (0.084, 0.087));
     assert_eq!(setup.cloth.rail_restitution, 0.81);
-    assert_eq!(setup.cloth.rail_restitution_drop, 0.22);
+    assert_eq!(setup.cloth.rail_restitution_drop, 0.15);
     assert_eq!(setup.cloth.rail_friction, 0.30);
     assert_eq!(setup.cloth.rail_roll_loss_scale, 1.0);
     assert_eq!(setup.cloth.ball_friction, BallFriction::Alciatore);
@@ -227,13 +227,13 @@ fn ordered_practices_resolve_their_own_equipment_and_allow_single_cue() {
     fixture.replace("t2", "2.540", "2.600");
     fixture.replace("c2", "chinese-cloth", "second-cloth");
     fixture.replace("c2", "rail_restitution: 0.81", "rail_restitution: 0.75");
-    fixture.replace("c2", "rail_restitution_drop: 0.22,", "");
+    fixture.replace("c2", "rail_restitution_drop: 0.15,", "");
     fixture.replace("c2", "rail_friction: 0.30,", "");
     fixture.replace("c2", "rail_roll_loss_scale: 1.0,", "");
     fixture.replace("c2", "ball_friction: Alciatore,", "");
     fixture.replace("c2", "ball_friction_scale: 0.92,", "");
-    fixture.replace("c2", "ball_restitution_drop: 0.035,", "");
-    fixture.replace("c2", "spin_decel_rad_s2: 7.5,", "");
+    fixture.replace("c2", "ball_restitution_drop: 0.020,", "");
+    fixture.replace("c2", "spin_decel_rad_s2: 10.9,", "");
     fixture.replace("c2", "impact_range_mps: (0.8, 4.5),", "");
     fixture.replace("p2", "chinese-nine-foot", "second-table");
     fixture.replace("p2", "chinese-cloth", "second-cloth");
@@ -295,11 +295,11 @@ fn rejects_ambiguous_or_missing_content_with_context() {
         ("p", "x: 1.0", "x: 0.0", "aim"),
         ("t", "0.084", "0.05", "pocket mouths"),
         ("c", "0.81", "1.2", "restitution"),
-        ("c", "0.22", "0.82", "rail restitution drop"),
+        ("c", "0.15", "0.82", "rail restitution drop"),
         ("c", "0.30", "-0.1", "rail friction"),
-        ("c", "0.035", "0.99", "ball restitution drop"),
+        ("c", "0.020", "0.99", "ball restitution drop"),
         ("c", "0.92", "-0.1", "ball friction scale"),
-        ("c", "7.5", "0.0", "spin deceleration"),
+        ("c", "10.9", "0.0", "spin deceleration"),
         ("c", "(0.8, 4.5)", "(4.5, 0.8)", "impact speed range"),
         ("c", "(0.8, 4.5)", "(0.8, 0.8)", "impact speed range"),
         ("c", "0.20", "NaN", "finite"),

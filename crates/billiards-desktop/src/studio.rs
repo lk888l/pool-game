@@ -334,7 +334,7 @@ pub fn fixture_visibility(
 ) {
     // Overhead observation can put the lens above the hanging lamp or ceiling.
     // The lights are siblings, so the same illumination is retained in all views.
-    let overhead = controls.overview && replay.player.is_none();
+    let overhead = controls.overhead() && replay.player.is_none();
     let fixture_vis = if overhead || camera.translation.y > CANOPY.height - 0.10 {
         Visibility::Hidden
     } else {

@@ -1,4 +1,4 @@
-//! Three complete cues, in metres, with +Y pointing at the chalked face.
+//! Complete cues, in metres, with +Y pointing at the chalked face.
 //! Each crown is placed tangent to the selected point without moving the aim line.
 use crate::{settings::CueKind, surface::Palette};
 use bevy::{
@@ -111,6 +111,12 @@ pub fn spawn(
         perceptual_roughness: 0.25,
         clearcoat: 0.55,
         clearcoat_perceptual_roughness: 0.13,
+        ..default()
+    });
+    let copper = materials.add(StandardMaterial {
+        base_color: Color::srgb_u8(225, 117, 60),
+        metallic: 0.86,
+        perceptual_roughness: 0.29,
         ..default()
     });
     let ash = materials.add(StandardMaterial {
@@ -239,6 +245,25 @@ pub fn spawn(
                 section(1.326, 0.0147, &palette.brass);
                 section(1.425, 0.0153, &palette.walnut);
                 section(1.445, 0.0148, &palette.wrap);
+            }
+            CueKind::Break => {
+                // Stiff, broad carbon shaft with a short reinforced ferrule
+                // and twin copper rings visible from the address position.
+                section(0.016, tip, &palette.ivory);
+                section(0.019, tip, &copper);
+                section(0.023, tip, &ebony);
+                section(0.0245, tip, &copper);
+                section(0.34, 0.00715, &palette.graphite);
+                section(0.73, 0.0108, &palette.graphite);
+                section(0.734, 0.01085, &copper);
+                section(0.751, 0.011, &ebony);
+                section(0.755, 0.01105, &copper);
+                section(1.00, 0.0131, &palette.graphite);
+                section(1.008, 0.0132, &copper);
+                section(1.365, 0.0149, &palette.wrap);
+                section(1.371, 0.015, &copper);
+                section(1.451, 0.0153, &ebony);
+                section(1.466, 0.0148, &palette.wrap);
             }
         }
         commands.entity(cue).insert(CueSections { tip, pieces });

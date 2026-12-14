@@ -114,13 +114,14 @@ impl Clip {
             return hand.gap(lead - time);
         }
         // The fixed-power T shortcut has no hand movement to record.
-        let pull = (self.shot.speed_mps * 0.05).clamp(0.035, 0.21);
-        let u = (time / lead) as f32;
-        if u < 0.65 {
-            let t = u / 0.65;
-            0.009 + (pull - 0.009) * t * t * (3. - 2. * t)
+        const TURN: f32 = 0.65;
+        let pull = (self.shot.speed_mps * 0.044).clamp(0.035, self.cue.backswing_m());
+        let u = (time / lead).clamp(0., 1.) as f32;
+        if u < TURN {
+            let t = u / TURN;
+            0.009 + pull * t * t * (3. - 2. * t)
         } else {
-            pull * (1. - ((u - 0.65) / 0.35).powi(2))
+            (0.009 + pull) * (1. - ((u - TURN) / (1. - TURN)).powi(2))
         }
     }
 
@@ -132,6 +133,13 @@ impl Clip {
         self.tracks
             .get(id)?
             .at(((time - self.strike_time()) * HZ).clamp(0., self.ticks as f64))
+    }
+
+    pub fn centers(&self, time: f64) -> impl Iterator<Item = (&str, Vec3)> {
+        let tick = ((time - self.strike_time()) * HZ).clamp(0., self.ticks as f64);
+        self.tracks
+            .iter()
+            .filter_map(move |(id, track)| Some((id.as_str(), track.at(tick)?.position)))
     }
 }
 
@@ -195,6 +203,16 @@ fn record(
 }
 
 impl Replay {
+    /// A free-play rack changes the active subset of the same numbered set.
+    /// All recorded ball IDs and the table are still valid for playback.
+    pub fn on_rerack(&mut self, generation: u64) {
+        *self = Self {
+            clip: self.clip.take(),
+            generation: Some(generation),
+            ..default()
+        };
+    }
+
     pub fn sync(&mut self, generation: u64) {
         if self.generation != Some(generation) {
             *self = Self {
@@ -309,7 +327,7 @@ impl Player {
     }
 }
 
-/// The replay camera has no parent and never writes the live aim or zoom.
+/// Independent camera for replay and for holding V during live play.
 pub struct FreeCamera {
     eye: Vec3,
     yaw: f32,
@@ -328,7 +346,7 @@ impl FreeCamera {
         }
     }
 
-    fn table(table: &TableSpec) -> Self {
+    pub fn table(table: &TableSpec) -> Self {
         // Aim just short of centre to leave the near pair of pockets clear
         // of the timeline. Keep the entire rail in view at 16:9 and 16:10.
         let target =
@@ -368,7 +386,7 @@ impl FreeCamera {
         )
     }
 
-    fn fly(&mut self, keys: &ButtonInput<KeyCode>, motion: Vec2, wheel: f32, dt: f32) {
+    pub fn fly(&mut self, keys: &ButtonInput<KeyCode>, motion: Vec2, wheel: f32, dt: f32) {
         use KeyCode::*;
         let precision = keys.any_pressed([ControlLeft, ControlRight]);
         let look = if precision { 0.00055 } else { 0.0020 };
@@ -475,6 +493,34 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_shot_backswing_is_continuous_and_ends_at_contact() {
+        for (cue, speed) in [
+            (CueKind::Chinese, 2.),
+            (CueKind::Chinese, 4.5),
+            (CueKind::Break, 11.),
+        ] {
+            let clip = Clip {
+                shot: ShotCommand::centered(Point::new(1., 0.), speed),
+                cue,
+                anchor: Vec3::ZERO,
+                pots: Vec::new(),
+                tracks: BTreeMap::new(),
+                hand: None,
+                ticks: 1,
+            };
+            let hit = clip.strike_time();
+            let turn = 0.65 * hit;
+            let peak = clip.cue_gap(turn);
+            assert_eq!(clip.cue_gap(0.), 0.009);
+            assert!((peak - (0.009 + 0.044 * speed)).abs() < 1e-6);
+            for at in [turn - 0.00001, turn + 0.00001] {
+                assert!((clip.cue_gap(at) - peak).abs() < 1e-6);
+            }
+            assert_eq!(clip.cue_gap(hit), 0.);
         }
     }
 

@@ -16,16 +16,18 @@ pub enum CueKind {
     Chinese,
     Snooker,
     American,
+    Break,
 }
 
 impl CueKind {
-    pub const ALL: [Self; 3] = [Self::Chinese, Self::Snooker, Self::American];
+    pub const ALL: [Self; 4] = [Self::Chinese, Self::Snooker, Self::American, Self::Break];
 
     pub fn next(self) -> Self {
         match self {
             Self::Chinese => Self::Snooker,
             Self::Snooker => Self::American,
-            Self::American => Self::Chinese,
+            Self::American => Self::Break,
+            Self::Break => Self::Chinese,
         }
     }
 
@@ -34,9 +36,11 @@ impl CueKind {
             (Self::Chinese, true) => "中式小头",
             (Self::Snooker, true) => "斯诺克小头",
             (Self::American, true) => "美式大头",
+            (Self::Break, true) => "开球杆",
             (Self::Chinese, false) => "Chinese",
             (Self::Snooker, false) => "Snooker",
             (Self::American, false) => "American",
+            (Self::Break, false) => "Break",
         }
     }
 
@@ -45,7 +49,20 @@ impl CueKind {
             Self::Chinese => 10.5,
             Self::Snooker => 9.5,
             Self::American => 12.5,
+            Self::Break => 13.0,
         }
+    }
+
+    pub fn backswing_m(self) -> f32 {
+        if self == Self::Break { 0.55 } else { 0.45 }
+    }
+
+    pub fn speed_limit(self, cloth_limit: f32) -> f32 {
+        cloth_limit.min(if self == Self::Break { 12.0 } else { 6.5 })
+    }
+
+    pub fn hard_test_mps(self) -> f32 {
+        if self == Self::Break { 11.0 } else { 4.5 }
     }
 
     /// The rounded chalked face is a spherical cap. The edge subtends just
@@ -137,11 +154,21 @@ pub struct Draft {
     pub dragging: Option<usize>,
 }
 
+/// B borrows the break cue for one shot without changing the player's profile.
+/// Keep it through the follow-through and first replay snapshot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum QuickBreak {
+    Off,
+    Armed,
+    InPlay,
+}
+
 #[derive(Resource)]
 pub struct Settings {
     path: PathBuf,
     saved: Preferences,
     pub draft: Option<Draft>,
+    pub quick_break: QuickBreak,
     pub consumed: bool,
     pub save_failed: bool,
     invalid_file: bool,
@@ -162,6 +189,7 @@ impl Settings {
             path,
             saved: result.unwrap_or_default(),
             draft: None,
+            quick_break: QuickBreak::Off,
             consumed: false,
             save_failed: invalid_file,
             invalid_file,
@@ -169,7 +197,21 @@ impl Settings {
     }
 
     pub fn cue(&self) -> CueKind {
-        self.draft.as_ref().map_or(self.saved.cue, |d| d.cue)
+        if let Some(d) = &self.draft {
+            d.cue
+        } else if self.quick_break != QuickBreak::Off {
+            CueKind::Break
+        } else {
+            self.saved.cue
+        }
+    }
+
+    pub fn toggle_break(&mut self) {
+        self.quick_break = if self.cue() == CueKind::Break {
+            QuickBreak::Off
+        } else {
+            QuickBreak::Armed
+        };
     }
 
     pub fn aim(&self) -> Aim {
@@ -177,13 +219,18 @@ impl Settings {
     }
 
     pub fn cycle_cue(&mut self) {
+        self.quick_break = QuickBreak::Off;
         self.saved.cue = self.saved.cue.next();
         self.save();
     }
 
     pub fn apply_to(&self, session: &mut Session) {
         if let Some(cloth) = self.saved.cloths.get(&session.setup().cloth.id) {
-            session.set_cloth(cloth.clone());
+            // This limit belongs to the catalog, not a calibration slider.
+            // Legacy profiles include the old 5 m/s limit in their snapshot.
+            let mut tuned = cloth.clone();
+            tuned.max_speed_mps = session.original_cloth().max_speed_mps;
+            session.set_cloth(tuned);
         }
     }
 
@@ -207,6 +254,7 @@ impl Settings {
             return;
         }
         self.saved.cue = draft.cue;
+        self.quick_break = QuickBreak::Off;
         self.saved.aim = draft.aim;
         if draft.cloth == session.original_cloth() {
             self.saved.cloths.remove(&draft.cloth.id);
@@ -235,6 +283,33 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_player_calibration_keeps_the_catalog_speed_limit_and_new_cue_round_trips() {
+        let catalog = billiards_domain::Catalog::load(crate::bundled_file("catalog.ron")).unwrap();
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, billiards_game::GamePlugin::new(catalog)));
+        let mut session = app.world_mut().resource_mut::<Session>();
+        let mut legacy = session.original_cloth();
+        legacy.max_speed_mps = 5.;
+        legacy.roll_friction = 0.017;
+        let path = std::env::temp_dir().join(format!("pool-break-{}.ron", std::process::id()));
+        let mut settings = Settings::load(&path);
+        settings.saved.cloths.insert(legacy.id.clone(), legacy);
+        settings.apply_to(&mut session);
+        assert_eq!(session.setup().cloth.max_speed_mps, 12.0);
+        assert_eq!(session.setup().cloth.roll_friction, 0.017);
+        for cue in [
+            CueKind::Snooker,
+            CueKind::American,
+            CueKind::Break,
+            CueKind::Chinese,
+        ] {
+            settings.cycle_cue();
+            assert_eq!(Settings::load(&path).cue(), cue);
+        }
+        fs::remove_file(path.with_extension("player.ron")).unwrap();
+    }
 
     #[test]
     fn player_file_round_trips_and_rejects_invalid_controls() {

@@ -215,6 +215,114 @@ fn sliding_center_hit_reaches_pure_rolling_at_the_analytical_time_and_speed() {
 }
 
 #[test]
+fn a_soft_center_hit_runs_the_full_sliding_and_rolling_distance() {
+    let setup = equipment();
+    let start = Point::new(-0.72, 0.);
+    for speed in [0.03_f32, 0.08, 0.25, 0.5, 0.7] {
+        let mut table = Table::start(setup.clone(), start, AWAY, EAST, speed);
+        let slide_time = 2. * speed / (7. * setup.cloth.slide_friction * 9.81);
+        let roll_speed = 5. * speed / 7.;
+        let rolling_time = roll_speed / (setup.cloth.roll_friction * 9.81);
+        let distance = 0.5 * ((speed + roll_speed) * slide_time + roll_speed * rolling_time);
+        let stop_at = (slide_time + rolling_time) * HZ as f32;
+        for _ in 0..=stop_at.ceil() as usize {
+            table.tick();
+            if !table.state().moving {
+                break;
+            }
+        }
+        let state = table.state();
+        let ball = &state.balls[&table.cue];
+        let measured = (ball.position - start).length();
+        assert!(!state.moving && (state.tick() as f32 - stop_at).abs() <= 1.01);
+        assert!(
+            (measured - distance).abs() < 0.00005,
+            "{speed} m/s: {measured} vs {distance}"
+        );
+    }
+}
+
+#[test]
+fn rolling_half_ball_cut_leaves_near_the_natural_thirty_degree_angle() {
+    let setup = equipment();
+    let r = setup.table.ball_radius_m;
+    let mut table = Table::start(setup, Point::new(-0.5, 0.), Point::new(0., r), EAST, 1.);
+    for _ in 0..220 {
+        table.tick();
+        if table
+            .state()
+            .facts
+            .iter()
+            .any(|f| matches!(f.kind, FactKind::BallContact { .. }))
+        {
+            // Allow both balls to pick up natural roll before measuring.
+            for _ in 0..48 {
+                table.tick();
+            }
+            let v = table.state().balls[&table.cue].velocity;
+            let angle = (-v.z).atan2(v.x).to_degrees();
+            assert!((26.0..=36.0).contains(&angle), "deflection {angle}");
+            return;
+        }
+    }
+    panic!("missed half-ball contact");
+}
+
+#[test]
+fn a_frozen_chain_transmits_a_pulse_even_across_a_tick_boundary() {
+    let mut setup = equipment();
+    setup.cloth.ball_restitution = 1.;
+    setup.cloth.ball_restitution_drop = 0.;
+    setup.cloth.ball_friction = BallFriction::Frictionless;
+    let diameter = setup.table.ball_radius_m * 2.;
+    let speed = 8.;
+    // Leave as little as 20 µs of the first tick for the compression wave.
+    for time in [0.0002, 0.002, 1. / HZ as f32 - 0.00002] {
+        let mut table = Table::start(setup.clone(), Point::default(), AWAY, EAST, speed);
+        let mut chain = setup.clone();
+        let cue = chain
+            .practice
+            .balls
+            .iter_mut()
+            .find(|b| b.id == table.cue)
+            .unwrap();
+        cue.position = Point::new(-diameter - speed * time, 0.);
+        let target = chain
+            .practice
+            .balls
+            .iter_mut()
+            .find(|b| b.id == table.object)
+            .unwrap();
+        target.position = Point::default();
+        let mut last = target.clone();
+        last.id = "last".into();
+        last.position = Point::new(diameter, 0.);
+        chain.practice.balls.push(last);
+        let mut control = table.app.world_mut().resource_mut::<SimControl>();
+        control.reset(chain);
+        control.strike(ShotCommand::centered(EAST, speed));
+        table.impact_tick(Velocity::linear(Vec3::X * speed), Vec3::ZERO);
+        let mut hits = table.state().facts.clone();
+        table.tick();
+        hits.extend_from_slice(&table.state().facts);
+        let balls = &table.state().balls;
+        let momentum = balls.values().map(|b| b.velocity.x).sum::<f32>();
+        let kinetic = balls
+            .values()
+            .map(|b| b.velocity.dot(b.velocity))
+            .sum::<f32>();
+        assert!((momentum - speed).abs() < 0.03, "momentum {momentum}");
+        assert!(
+            (kinetic / (speed * speed) - 1.).abs() < 0.005,
+            "kinetic {kinetic}"
+        );
+        assert!(balls["last"].velocity.x > 0.92 * speed);
+        assert_eq!(hits.len(), 2, "one fact per compression, got {hits:?}");
+        assert!(balls.values().all(|b| b.velocity.z.abs() < 1e-6));
+    }
+}
+
+#[test]
 fn head_on_collision_transfers_normal_velocity_to_equal_mass_target() {
     let mut table = Table::start(
         equipment(),
@@ -284,15 +392,21 @@ fn frictionless_cut_impact_sends_target_along_contact_normal() {
 fn fast_thin_cut_is_insensitive_to_where_contact_falls_in_a_substep() {
     let mut setup = equipment();
     setup.cloth.ball_friction = BallFriction::Frictionless;
+    for speed in [5.0, setup.cloth.max_speed_mps] {
+        check_thin_cuts(&setup, speed);
+    }
+}
+
+fn check_thin_cuts(setup: &Setup, speed: f32) {
     let diameter = 2.0 * setup.table.ball_radius_m;
     let mut worst = 0.0_f32;
     for offset in [0.5_f32, 0.9, 0.975] {
         let normal = Point::new((1.0 - offset * offset).sqrt(), offset);
         for phase in 1..=7 {
-            let gap = phase as f32 * 0.00036;
+            let gap = phase as f32 * 0.00036 * (speed / 5.);
             let start = normal * -diameter - EAST * gap;
-            let mut table = Table::start(setup.clone(), start, Point::default(), EAST, 5.0);
-            table.impact_tick(Velocity::linear(Vec3::X * 5.0), Vec3::ZERO);
+            let mut table = Table::start(setup.clone(), start, Point::default(), EAST, speed);
+            table.impact_tick(Velocity::linear(Vec3::X * speed), Vec3::ZERO);
             let v = table.state().balls[&table.object].velocity;
             assert!(v.length() > 0.9);
             let error = (v.z.atan2(v.x) - offset.asin()).to_degrees().abs();
@@ -530,7 +644,7 @@ fn straight_cushion_returns_less_normal_speed_on_a_hard_hit() {
     let ordinary = rebound(1.8);
     let hard = rebound(setup.cloth.max_speed_mps);
     assert!(
-        (ordinary - 0.775).abs() <= 0.012 && (hard - 0.59).abs() <= 0.012,
+        (ordinary - 0.787).abs() <= 0.012 && (hard - 0.66).abs() <= 0.012,
         "normal rebound ratios: ordinary {ordinary}, hard {hard}"
     );
 }
@@ -592,8 +706,8 @@ fn ball_impact_tuning_controls_speed_throw_and_energy() {
             let transfer = target.velocity.x / speed;
             let expected = match speed {
                 0.6 => 0.98,
-                2.65 => 0.97125,
-                _ => 0.9625,
+                2.65 => 0.975,
+                _ => 0.970,
             };
             assert!((transfer - expected).abs() < 0.001, "{speed}: {transfer}");
             let throw = -target.velocity.z / target.velocity.x;
@@ -965,6 +1079,12 @@ fn oblique_cushion_running_and_reverse_spin_change_the_rebound_direction() {
 #[test]
 fn every_corner_and_side_pocket_captures_once_at_full_power() {
     let setup = equipment();
+    for speed in [5.0, setup.cloth.max_speed_mps] {
+        check_pockets(&setup, speed);
+    }
+}
+
+fn check_pockets(setup: &Setup, speed: f32) {
     for pocket in setup.table.geometry().pockets {
         let center = (pocket.mouth[0] + pocket.mouth[1]) * 0.5;
         let start = center - pocket.outward * 0.20;
@@ -973,7 +1093,7 @@ fn every_corner_and_side_pocket_captures_once_at_full_power() {
             start,
             Point::default(),
             pocket.outward,
-            setup.cloth.max_speed_mps,
+            speed,
         );
         let mut hits = 0;
         let mut settled = 0;
@@ -985,7 +1105,14 @@ fn every_corner_and_side_pocket_captures_once_at_full_power() {
             if let Some(ball) = table.state().returns.first() {
                 deepest = deepest.max(-ball.pose.position.y);
                 assert!(ball.pose.rotation.is_normalized());
-                assert!(ball.previous.position.distance(ball.pose.position) < 0.024);
+                // At entry the ball can still be travelling at launch speed.
+                // Once it has hit the lining the original return bound applies.
+                let limit = if ball.pose.position.y > 0.012 {
+                    speed / HZ as f32 + 0.0001
+                } else {
+                    0.024
+                };
+                assert!(ball.previous.position.distance(ball.pose.position) < limit);
                 if ball.parked() {
                     parked_at.get_or_insert(step);
                 }

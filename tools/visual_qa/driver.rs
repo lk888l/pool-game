@@ -27,6 +27,8 @@ impl Plugin for VisualReview {
                 (
                     input,
                     free_play,
+                    #[cfg(feature = "review-racks")]
+                    rack_review,
                     #[cfg(feature = "review-spin")]
                     spin_review,
                     #[cfg(feature = "review-replay")]
@@ -155,7 +157,10 @@ struct Review {
 
 impl Review {
     fn is_break(&self) -> bool {
-        matches!(self.mode.as_str(), "break" | "opening" | "repeat")
+        matches!(
+            self.mode.as_str(),
+            "break" | "opening" | "repeat" | "power" | "follow"
+        )
     }
 }
 
@@ -293,9 +298,14 @@ fn free_play(
         4 => buttons.release(MouseButton::Left),
         5 => keys.press(KeyCode::KeyM),
         6 => {
+            #[cfg(feature = "review-racks")]
+            keys.press(KeyCode::KeyM);
             motion.delta = Vec2::new(80., -120.);
             frame(&mut commands, &review, "free-move".into());
         }
+        #[cfg(feature = "review-racks")]
+        7 => assert!(controls.placement.is_some()),
+        #[cfg(not(feature = "review-racks"))]
         7 => keys.press(KeyCode::KeyM),
         8 => {
             assert!(!controls.overview && (cue - Point::new(-0.46, 0.12)).length() < 0.0001);
@@ -382,6 +392,111 @@ fn free_play(
 }
 
 // Drive actual input in the isolated review window, including the E-to-S handoff.
+// Click real UI rectangles, check the live bodies, then use a full hand stroke.
+#[cfg(feature = "review-racks")]
+fn rack_review(
+    mut review: ResMut<Review>,
+    mut window: Single<&mut Window, With<PrimaryWindow>>,
+    menu: Query<(&crate::hud::RackButton, &UiGlobalTransform)>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut buttons: ResMut<ButtonInput<MouseButton>>,
+    mut motion: ResMut<AccumulatedMouseMotion>,
+    controls: Res<controls::Controls>,
+    settings: Res<crate::settings::Settings>,
+    session: Res<Session>,
+    sim: Res<SimState>,
+    mut commands: Commands,
+    mut exit: MessageWriter<AppExit>,
+) {
+    use crate::settings::CueKind;
+    use KeyCode::*;
+    use billiards_game::Rack;
+    if review.mode != "racks" || !review.full_size || review.elapsed < 8. {
+        return;
+    }
+    let i = review.snapshots;
+    let mut capture = |name: &str| frame(&mut commands, &review, format!("racks-{name}"));
+    if !(19..=23).contains(&i) {
+        keys.reset_all();
+    }
+    buttons.reset_all();
+    match i {
+        0 => {
+            commands.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(20),
+            ));
+            keys.press(KeyO);
+        }
+        1..=12 => {
+            let (rack, count, name) = [
+                (Rack::Nine, 10, "nine"),
+                (Rack::Six, 7, "six"),
+                (Rack::Four, 5, "four"),
+                (Rack::ChineseEight, 16, "eight"),
+            ][(i - 1) / 3];
+            match (i - 1) % 3 {
+                0 => {
+                    let (_, rect) = menu.iter().find(|(b, _)| b.0 == rack).unwrap();
+                    window.set_cursor_position(Some(rect.translation));
+                    buttons.press(MouseButton::Left);
+                }
+                1 => {
+                    assert_eq!(session.current_rack(), Some(rack));
+                    assert!(controls.overview && controls.placement.is_none());
+                }
+                _ => {
+                    assert_eq!(sim.balls.len(), count);
+                    assert!(sim.returns.is_empty() && !sim.moving);
+                    capture(name);
+                }
+            }
+        }
+        13 => keys.press(KeyO),
+        14 => keys.press(F2),
+        15 => capture("settings"),
+        16 => keys.press(Escape),
+        17 => {
+            keys.press(KeyB);
+            capture("cue");
+        }
+        18 => {
+            assert_eq!(settings.cue(), CueKind::Break);
+            keys.press(KeyS);
+            motion.delta.y = 350.;
+        }
+        19 => {
+            assert_eq!(controls.withdrawal(), Some(0.55));
+            capture("draw");
+        }
+        20..=23 => motion.delta.y = -80.,
+        24 => {
+            assert_eq!(controls.last_shot.unwrap().speed_mps, 12.);
+            keys.press(KeyV);
+        }
+        25..=46 => {
+            keys.press(KeyV);
+            keys.press(KeyD);
+            motion.delta.x = -4.;
+            assert!(controls.observer.is_some() && session.phase() == SessionPhase::InMotion);
+            if i == 46 {
+                capture("observe");
+            }
+        }
+        47 => motion.delta = Vec2::splat(150.),
+        _ => {
+            assert!(controls.observer.is_none() && controls.yaw == 0.);
+            if session.phase() == SessionPhase::Ready
+                && review.output.join("racks-observe.rgba").exists()
+            {
+                assert_eq!(settings.cue(), CueKind::Chinese);
+                exit.write(AppExit::Success);
+            }
+            return;
+        }
+    }
+    review.snapshots += 1;
+}
+
 #[cfg(feature = "review-spin")]
 fn spin_review(
     mut review: ResMut<Review>,
@@ -771,7 +886,7 @@ fn input(
         }
         return;
     }
-    if review.elapsed < 8. || matches!(review.mode.as_str(), "free" | "spin" | "replay") {
+    if review.elapsed < 8. || matches!(review.mode.as_str(), "free" | "racks" | "spin" | "replay") {
         return;
     }
     if review.mode == "switch" {
@@ -845,7 +960,11 @@ fn input(
                 assert_eq!(session.phase(), SessionPhase::InMotion);
                 assert!((shot.tip.side + 0.3).abs() < 1e-5);
                 assert!((shot.tip.height + 0.3).abs() < 1e-5);
-                assert!((3.5..3.7).contains(&shot.speed_mps));
+                // 15 cm draw, 19.5 cm in 40 ms. The 4.875 m/s forward
+                // speed gains 1/27 at this draw before the off-centre loss.
+                let centered = 4.875 * (1. + 1. / 27.);
+                let expected = centered * shot.tip.speed_factor(session.setup().table.ball_mass_kg);
+                assert!((shot.speed_mps - expected).abs() < 0.001, "{shot:?}");
             }
             _ => {}
         }
@@ -915,6 +1034,8 @@ fn input(
     }
     if review.is_break() {
         controls.overview = true;
+        let follow = review.mode == "follow";
+        let power = follow || review.mode == "power";
         match review.stage {
             Stage::Load => {
                 keys.reset_all();
@@ -925,33 +1046,57 @@ fn input(
                     if review.mode == "repeat" {
                         session.reset();
                     }
+                    if follow {
+                        // Same 11 m/s reference, one change to the player's
+                        // gesture: 128 counts up sets the tip at +0.40 R.
+                        controls.overview = false;
+                        keys.press(KeyCode::KeyE);
+                        motion.delta.y = -128.;
+                    }
                 }
                 assert_eq!(session.setup().practice.balls.len(), 16);
                 review.stage = Stage::Aim;
                 review.timer = 0.;
             }
+            Stage::Aim if follow && keys.pressed(KeyCode::KeyE) => {
+                controls.overview = false;
+                keys.release(KeyCode::KeyE);
+            }
             Stage::Aim if review.timer > 1.5 => {
+                if power {
+                    keys.press(KeyCode::KeyB);
+                }
                 keys.press(KeyCode::ShiftLeft);
                 keys.press(KeyCode::KeyT);
                 review.stage = Stage::Observe;
                 review.timer = 0.;
             }
             Stage::Observe => {
+                keys.release(KeyCode::KeyB);
                 keys.release(KeyCode::ShiftLeft);
                 keys.release(KeyCode::KeyT);
-                if review.mode == "break"
-                    && review.snapshots < 30
-                    && review.timer >= review.snapshots as f32 * 0.08
+                let (count, interval) = if power { (125, 0.04) } else { (30, 0.08) };
+                if (power || review.mode == "break")
+                    && review.snapshots < count
+                    && review.timer >= review.snapshots as f32 * interval
                 {
-                    frame(
-                        &mut commands,
-                        &review,
-                        format!("break-{:02}", review.snapshots),
-                    );
+                    let name = if power {
+                        format!("{}-{:03}", review.mode, review.snapshots)
+                    } else {
+                        format!("break-{:02}", review.snapshots)
+                    };
+                    frame(&mut commands, &review, name);
                     review.snapshots += 1;
                 }
                 if let Some(report) = session.last_report() {
-                    assert_eq!(report.command.speed_mps, 4.5);
+                    assert_eq!(report.command.speed_mps, if power { 11. } else { 4.5 });
+                    #[cfg(feature = "review-spin")]
+                    if power {
+                        let tip = report.command.tip;
+                        assert_eq!(tip.side, 0.);
+                        let height = if follow { 0.4 } else { 0. };
+                        assert!((tip.height - height).abs() < 1e-6);
+                    }
                     let hits = report
                         .facts
                         .iter()

@@ -182,7 +182,8 @@ impl ClothSpec {
 }
 
 impl PracticeSpec {
-    fn validate(&mut self, table: &TableSpec) -> Result<(), String> {
+    /// Check every ball against the rails and other balls, and normalize the aim.
+    pub fn validate(&mut self, table: &TableSpec) -> Result<(), String> {
         if self.id.trim().is_empty() || self.name.trim().is_empty() {
             return Err("empty practice ID or name".into());
         }

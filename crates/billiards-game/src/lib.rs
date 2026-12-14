@@ -1,5 +1,8 @@
 //! A fixed-step billiards session shared by interactive and headless applications.
 
+mod rack;
+pub use rack::Rack;
+
 use std::sync::Arc;
 
 use bevy::prelude::*;
@@ -53,6 +56,7 @@ pub struct Session {
     catalog: Arc<Catalog>,
     index: usize,
     setup: Setup,
+    rack: Option<Rack>,
     phase: SessionPhase,
     last_report: Option<ShotReport>,
     /// Changes when a new layout is requested, including a reset of the same layout.
@@ -64,8 +68,10 @@ pub struct Session {
 
 impl Session {
     fn new(catalog: Arc<Catalog>) -> Self {
+        let setup = catalog.setup(0).expect("validated catalog has a practice");
         Self {
-            setup: catalog.setup(0).expect("validated catalog has a practice"),
+            rack: Rack::opening(&setup.practice),
+            setup,
             catalog,
             index: 0,
             phase: SessionPhase::Ready,
@@ -87,6 +93,27 @@ impl Session {
 
     pub fn setup(&self) -> &Setup {
         &self.setup
+    }
+
+    /// The selected ball set survives manual edits and shuffles. Custom drills
+    /// without a full set keep their own identities and have no rack menu.
+    pub fn current_rack(&self) -> Option<Rack> {
+        self.rack
+    }
+
+    /// Rebuild the actual set of bodies, including the cue and any potted
+    /// balls. Omitted numbers are out of play, never marked as pocketed.
+    pub fn rerack(&mut self, rack: Rack) -> bool {
+        if self.rack.is_none() || self.phase != SessionPhase::Ready || self.reset_pending {
+            return false;
+        }
+        let Some(practice) = rack.arrange(&self.setup.practice, &self.setup.table) else {
+            return false;
+        };
+        self.setup.practice = practice;
+        self.rack = Some(rack);
+        self.reset();
+        true
     }
 
     /// The catalog remains the source of defaults even after interactive tuning.
@@ -195,6 +222,7 @@ impl Session {
             return false;
         };
         self.index = index;
+        self.rack = Rack::opening(&setup.practice);
         self.setup = setup;
         self.reset();
         true

@@ -10,7 +10,7 @@ use billiards_domain::{
     BallRole, BallSpec, Catalog, CueTipOffset, FactKind, Point, Setup, ShotCommand,
 };
 use billiards_game::{
-    GamePlugin, RuleSet, Ruling, Session, SessionPhase, ShotReport, TrainingRules,
+    GamePlugin, Rack, RuleSet, Ruling, Session, SessionPhase, ShotReport, TrainingRules,
 };
 use billiards_sim::SimState;
 
@@ -662,5 +662,276 @@ fn full_tv_rack_breaks_and_settles_without_losing_a_ball() {
         assert_eq!(ball.velocity, Point::default());
         assert_eq!(ball.angular_velocity, [0.; 3]);
         assert!(ball.position.x.abs() < 1.35 && ball.position.z.abs() < 0.72);
+    }
+}
+
+#[test]
+fn reracking_after_a_break_repeats_the_same_motion_including_banks() {
+    let mut app = host(catalog(), TrainingRules, 1);
+    let run = |app: &mut App| {
+        shoot(app, 11.);
+        let mut frames = Vec::new();
+        for _ in 0..6000 {
+            app.world_mut().run_schedule(FixedUpdate);
+            let sim = app.world().resource::<SimState>();
+            let frame = sim
+                .balls
+                .values()
+                .map(|b| {
+                    (
+                        b.position,
+                        b.velocity,
+                        b.angular_velocity,
+                        b.rotation,
+                        b.pocketed,
+                    )
+                })
+                .collect::<Vec<_>>();
+            frames.push(frame);
+            if !sim.moving {
+                return frames;
+            }
+        }
+        panic!("break did not settle");
+    };
+    let initial = run(&mut app);
+    assert!(
+        app.world_mut()
+            .resource_mut::<Session>()
+            .rerack(Rack::ChineseEight)
+    );
+    app.update();
+    let repeated = run(&mut app);
+    for (tick, (a, b)) in initial.iter().zip(&repeated).enumerate() {
+        for (i, (one, two)) in a.iter().zip(b).enumerate() {
+            assert_eq!(
+                one,
+                two,
+                "different motion on tick {}, ball index {i}",
+                tick + 1
+            );
+        }
+    }
+    assert_eq!(initial.len(), repeated.len());
+}
+
+#[test]
+fn breaking_a_tight_rack_transfers_energy_across_the_table() {
+    use std::collections::BTreeSet;
+    let mut app = host(catalog(), TrainingRules, 1);
+    let radius = app
+        .world()
+        .resource::<Session>()
+        .setup()
+        .table
+        .ball_radius_m;
+    // Kinetic energy divided by m/2, including all three spin axes.
+    let energy = |sim: &SimState| {
+        sim.balls
+            .values()
+            .map(|b| {
+                b.velocity.dot(b.velocity)
+                    + 0.4 * radius.powi(2) * Vec3::from_array(b.angular_velocity).length_squared()
+            })
+            .sum::<f32>()
+    };
+    for (speed, angle) in [
+        (4.5, 0_f32),
+        (8.5, 0.),
+        (11., 0.),
+        (12., 0.),
+        (11., -0.5),
+        (11., 0.5),
+    ] {
+        let mut session = app.world_mut().resource_mut::<Session>();
+        assert!(session.rerack(Rack::ChineseEight));
+        let direction = Point::new(1., angle.to_radians().tan());
+        assert!(session.shoot(ShotCommand::centered(direction, speed)));
+        let mut crossed = BTreeSet::new();
+        let mut previous_energy = 0.;
+        let mut first = None;
+        let mut retained = 0.;
+        let mut path = 0.;
+        for tick in 1..=6000 {
+            app.world_mut().run_schedule(FixedUpdate);
+            let sim = app.world().resource::<SimState>();
+            let now = energy(sim);
+            assert!(now <= speed * speed * 1.001, "energy gain at {tick}");
+            if sim
+                .facts
+                .iter()
+                .any(|f| matches!(f.kind, FactKind::BallContact { .. }))
+            {
+                first.get_or_insert((tick, previous_energy));
+            }
+            if let Some((impact, before)) = first
+                && tick == impact + 2
+            {
+                retained = now / before;
+                // No rail is reachable yet. The impulse must reach both
+                // rear corners without a bias from ball numbering.
+                if angle == 0. {
+                    let (a, b) = (sim.balls["7"].velocity, sim.balls["9"].velocity);
+                    assert!(a.x > 0.3 * speed && a.z < -0.1 * speed);
+                    assert!((a.x - b.x).abs() < 0.001 && (a.z + b.z).abs() < 0.001);
+                }
+            }
+            previous_energy = now;
+            for (id, ball) in &sim.balls {
+                if id != "cue" {
+                    path += (ball.position - ball.previous_position).length();
+                    if ball.position.x < 0. {
+                        crossed.insert(id.clone());
+                    }
+                }
+            }
+            if !sim.moving {
+                break;
+            }
+        }
+        let sim = app.world().resource::<SimState>();
+        let spread = sim
+            .balls
+            .iter()
+            .filter(|(id, b)| {
+                id.as_str() != "cue"
+                    && (b.pocketed || (b.position - Point::new(0.734, 0.)).length() > 0.25)
+            })
+            .count();
+        println!(
+            "{speed} m/s {angle}°: {:.1}% energy, {path:.2} m object travel, {} crossed centre, {spread}/15 outside rack",
+            retained * 100.,
+            crossed.len()
+        );
+        assert!(!sim.moving && (0.60..0.95).contains(&retained));
+        if speed >= 8.5 {
+            assert!(crossed.len() >= 4 && spread >= 10 && path > 20.);
+        } else {
+            assert!(!crossed.is_empty() && path > 9.);
+        }
+    }
+}
+
+#[test]
+fn opening_presets_replace_the_whole_set_and_only_shuffle_active_balls() {
+    let mut app = host(catalog(), TrainingRules, 4);
+    let original = app.world().resource::<Session>().setup().clone();
+    let mut tuned = original.cloth.clone();
+    tuned.roll_friction = 0.012;
+    assert!(
+        app.world_mut()
+            .resource_mut::<Session>()
+            .set_cloth(tuned.clone())
+    );
+    for (rack, widths) in [
+        (Rack::Nine, &[1, 2, 3, 2, 1][..]),
+        (Rack::Six, &[1, 2, 3]),
+        (Rack::Four, &[1, 2, 1]),
+        (Rack::ChineseEight, &[1, 2, 3, 4, 5]),
+    ] {
+        let mut session = app.world_mut().resource_mut::<Session>();
+        assert!(session.rerack(rack));
+        assert!(!session.rerack(rack));
+        assert!(session.reset_pending());
+        assert_eq!(session.current_rack(), Some(rack));
+        assert_eq!(session.setup().cloth, tuned);
+        assert_eq!(session.setup().practice.aim, Point::new(1., 0.));
+        app.update();
+        let sim = app.world().resource::<SimState>();
+        let count = widths.iter().sum::<usize>();
+        assert_eq!(sim.balls.len(), count + 1);
+        assert!(sim.returns.is_empty());
+        assert_eq!(
+            sim.balls["cue"].position,
+            original.practice.cue_ball().position
+        );
+        let foot = original.table.length_m / 4.;
+        assert_eq!(sim.balls["1"].position, Point::new(foot, 0.));
+        let mut rows = vec![0; widths.len()];
+        let diameter = original.table.ball_radius_m * 2.;
+        for n in 1..=count {
+            let id = n.to_string();
+            let at = sim.balls[&id].position;
+            assert!(sim.can_place(&id, at));
+            let i = ((at.x - foot) / (diameter * 0.866)).round() as usize;
+            rows[i] += 1;
+            if n != 1 {
+                assert!(sim.balls.values().any(|b| {
+                    b.position.x < at.x && (at - b.position).length() < diameter + 0.0002
+                }));
+            }
+        }
+        assert_eq!(rows, widths);
+        let center = match rack {
+            Rack::ChineseEight => "8",
+            Rack::Nine => "9",
+            Rack::Six => "6",
+            Rack::Four => "4",
+        };
+        assert_eq!(sim.balls[center].position.z, 0.);
+        assert!((sim.balls[center].position.x - foot - diameter * 3_f32.sqrt()).abs() < 0.0004);
+        if rack == Rack::ChineseEight {
+            for ball in &original.practice.balls {
+                assert_eq!(sim.balls[&ball.id].position, ball.position);
+            }
+        }
+        assert!(shuffle(&mut app));
+        app.update();
+        assert_eq!(app.world().resource::<SimState>().balls.len(), count + 1);
+        assert!(app.world_mut().resource_mut::<Session>().rerack(rack));
+        app.update();
+        assert_eq!(
+            app.world().resource::<SimState>().balls["1"].position,
+            Point::new(foot, 0.)
+        );
+    }
+    let mut drill = host(three_ball_catalog(), TrainingRules, 4);
+    let mut session = drill.world_mut().resource_mut::<Session>();
+    assert_eq!(session.current_rack(), None);
+    assert!(!session.rerack(Rack::Nine));
+}
+
+#[test]
+fn full_power_breaks_hit_every_rack_and_settle_before_the_next_rerack() {
+    let mut app = host(catalog(), TrainingRules, 8);
+    for rack in Rack::ALL {
+        assert!(app.world_mut().resource_mut::<Session>().rerack(rack));
+        app.update();
+        let count = app.world().resource::<SimState>().balls.len();
+        let speed = app
+            .world()
+            .resource::<Session>()
+            .setup()
+            .cloth
+            .max_speed_mps;
+        let shot = shoot(&mut app, speed);
+        assert!(!app.world_mut().resource_mut::<Session>().rerack(Rack::Four));
+        app.update();
+        assert!(app.world().resource::<SimState>().balls["cue"].velocity.x > speed - 0.2);
+        let report = finish_shot(&mut app);
+        assert_eq!(report.command, shot);
+        let contacts = report
+            .facts
+            .iter()
+            .filter(|f| matches!(f.kind, FactKind::BallContact { .. }))
+            .count();
+        let sim = app.world().resource::<SimState>();
+        let spread = sim
+            .balls
+            .values()
+            .filter(|b| b.pocketed || (b.position - Point::new(0.735, 0.)).length() > 0.25)
+            .count();
+        println!(
+            "{rack:?}: {contacts} contacts, {spread}/{count} outside the rack area, {} potted",
+            sim.returns.len()
+        );
+        assert!(contacts >= count - 1 && spread >= count / 2);
+        assert_eq!(sim.balls.len(), count);
+        assert!(sim.balls.values().all(|b| {
+            b.velocity == Point::default()
+                && b.angular_velocity == [0.; 3]
+                && b.position.x.abs() < 1.35
+                && b.position.z.abs() < 0.72
+        }));
     }
 }

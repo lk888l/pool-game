@@ -27,10 +27,13 @@ MODES = ("views", "bench", "shots", "motion")
 CLIPS = {
     "motion": (("pan", 16, 100), ("roll", 20, 100)),
     "break": (("break", 30, 80),),
+    "power": (("power", 125, 40),),
+    "follow": (("follow", 125, 40),),
     "spin-demo": (("tip", 125, 40),),
     "replay": tuple((name, 138, 40) for name in ("replay-side", "replay-corner")),
 }
 FREE_VIEWS = ("opening", "half", "zoom", "move", "pocket", "drag", "return", "shuffle")
+RACK_VIEWS = ("nine", "six", "four", "eight", "cue", "draw", "observe", "settings")
 SPIN_VIEWS = ("center", "high-right", "locked", "low-left", "limit", "backswing", "strike", "settings", "help")
 VIEW_NAMES = (
     "aim", "overview", "pocket", "corner", "side",
@@ -122,12 +125,14 @@ def prepare(source, work, binary="billiards-visual-review", *, vsync=False):
     with (desktop / "Cargo.toml").open("a", encoding="utf-8") as manifest:
         manifest.write(f'\n[[bin]]\nname="{binary}"\npath="src/review.rs"\n')
         # The comparative view and timing passes also build pre-spin versions.
-        manifest.write('\n[features]\nreview-spin=[]\nreview-replay=[]\n')
+        manifest.write('\n[features]\nreview-spin=[]\nreview-replay=[]\nreview-racks=[]\n')
         features = []
         if 'fn adjusting_tip(' in (desktop / "src/controls.rs").read_text(encoding="utf-8"):
             features.append("review-spin")
         if (desktop / "src/replay.rs").is_file():
             features.append("review-replay")
+        if (desktop / "src/hud/racks.rs").is_file():
+            features.append("review-racks")
         manifest.write(f'default={json.dumps(features)}\n')
     add_review_layouts(work / "assets")
 
@@ -166,10 +171,11 @@ def export_frames(output, mode, keep_native=False):
             for raw in sequence:
                 raw.unlink()
         return
-    if mode in ("calibrate", "free", "spin"):
+    if mode in ("calibrate", "free", "spin", "racks"):
         names = {
             "calibrate": ("bank-default", "bank-softer"),
             "free": [f"free-{s}" for s in FREE_VIEWS],
+            "racks": [f"racks-{s}" for s in RACK_VIEWS],
             "spin": [f"spin-{s}" for s in SPIN_VIEWS],
         }[mode]
         for key in names:
@@ -205,11 +211,11 @@ def clear_outputs(output, mode):
         names = [take + suffix for take, _, _ in CLIPS[mode] for suffix in ("-*.rgba", "-*.png", ".webp")]
     elif mode == "calibrate":
         names = ["bank-*.rgba", "bank-*.png"]
-    elif mode in ("free", "spin", "switch"):
+    elif mode in ("free", "spin", "switch", "racks"):
         names = [f"{mode}-*.rgba", f"{mode}-*.png"]
     else:
         raise ValueError(mode)
-    if mode in ("opening", "repeat", "break"):
+    if mode in ("opening", "repeat", "break", "power", "follow"):
         names.append(mode + ".bin")
     for pattern in names:
         for path in output.glob(pattern):
@@ -261,10 +267,10 @@ def summarize(output, log, full_table, *, vsync=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("label", choices=["before", "after", "review", "control", "feel", "free", "spin", "studio-before", "studio-after", "studio-test", "pockets", "pockets-test"])
+    parser.add_argument("label", choices=["before", "after", "review", "control", "feel", "physics", "free", "spin", "racks", "studio-before", "studio-after", "studio-test", "pockets", "pockets-test"])
     parser.add_argument(
         "--modes", nargs="+", default=MODES,
-        choices=(*MODES, "bench16", "break", "opening", "repeat", "calibrate", "free", "spin", "spin-demo", "switch", "replay"),
+        choices=(*MODES, "bench16", "break", "power", "follow", "opening", "repeat", "calibrate", "free", "racks", "spin", "spin-demo", "switch", "replay"),
     )
     parser.add_argument("--keep-native", action="store_true", help="save unscaled, lossless PNG motion sequences")
     parser.add_argument("--quick-views", action="store_true", help="shorten pauses between stills during material development")
@@ -297,6 +303,11 @@ def main():
             shutil.copytree(src / "assets", work / "assets", dirs_exist_ok=True)
     for mode in args.modes:
         run_pass(exe, output, mode, args.adapter, args.keep_native, args.quick_views, vsync=args.vsync)
+    if args.label == "physics" and {"opening", "repeat", "break"}.issubset(args.modes):
+        reference = (output / "opening.bin").read_bytes()
+        for name in ("repeat", "break"):
+            if (output / f"{name}.bin").read_bytes() != reference:
+                raise RuntimeError(f"Opening trajectory changed in {name}")
 
 
 def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=False, monitor=None, *, vsync=False):
@@ -318,7 +329,7 @@ def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=Fal
     if quick_views and mode == "views":
         env["BILLIARDS_QA_QUICK"] = "1"
     log_path = output / (mode + ".log")
-    native_layout = mode in ("free", "spin", "spin-demo", "switch", "opening", "repeat")
+    native_layout = mode in ("free", "racks", "spin", "spin-demo", "switch", "opening", "repeat", "power", "follow")
     catalog = "catalog.ron" if native_layout else "qa-catalog.ron"
     with log_path.open("w", encoding="utf-8") as log, subprocess.Popen(
         [str(exe), str(work / "assets" / catalog)], cwd=work,
@@ -342,7 +353,7 @@ def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=Fal
         summarize(output, text, mode == "bench16", vsync=vsync)
     elif mode not in ("opening", "repeat"):
         export_frames(output, mode, keep_native)
-    if mode in ("break", "opening", "repeat"):
+    if mode in ("break", "opening", "repeat", "power", "follow"):
         data = (output / (mode + ".bin")).read_bytes()
         if not data or len(data) % (16 * 45):
             raise RuntimeError(f"Incomplete trajectory for {mode}")

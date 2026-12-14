@@ -117,6 +117,7 @@ pub fn update_tip(
 ) {
     let visible = controls.engaged
         && replay.player.is_none()
+        && controls.observer.is_none()
         && !controls.overview
         && controls.placement.is_none()
         && settings.draft.is_none()

@@ -262,7 +262,7 @@ pub fn spawn(commands: &mut Commands, lang: &Language, font: impl Fn(f32, FontWe
                 position_type: PositionType::Absolute,
                 right: px(20),
                 top: px(20),
-                width: px(436),
+                width: px(474),
                 padding: UiRect::all(px(20)),
                 row_gap: px(10),
                 flex_direction: FlexDirection::Column,

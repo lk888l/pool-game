@@ -19,7 +19,6 @@ use crate::{
 #[derive(Component)]
 pub struct BallVisual {
     id: String,
-    start: Vec3,
     initial: Quat,
     pub(crate) number: usize,
 }
@@ -315,7 +314,6 @@ pub fn spawn_balls(
             ChildOf(parent),
             BallVisual {
                 id: ball.id.clone(),
-                start,
                 initial,
                 number,
             },
@@ -345,7 +343,24 @@ pub fn update_balls(
     };
     for (visual, mut transform, mut visible) in &mut balls {
         let pose = if session.reset_pending() {
-            Some((visual.start, visual.initial))
+            // A re-rack can change both the positions and the active set
+            // before the first physics tick. Keep all meshes for replay.
+            session
+                .setup()
+                .practice
+                .balls
+                .iter()
+                .find(|b| b.id == visual.id)
+                .map(|b| {
+                    (
+                        Vec3::new(
+                            b.position.x,
+                            table.height_m + table.ball_radius_m,
+                            b.position.z,
+                        ),
+                        visual.initial,
+                    )
+                })
         } else if let Some((clip, player)) = replay.active() {
             clip.pose(&visual.id, player.time).map(|pose| {
                 (
@@ -405,9 +420,9 @@ fn view_projection(table: &TableSpec, lens: Lens) -> Projection {
     } else {
         // Fit the timber, not just the playing bed. AutoMin adds space on the
         // non-limiting axis when the viewport changes, without stretching it.
-        // The two-line HUD cards above need more clearance than the hint below.
-        const TOP: f32 = 0.085;
-        const BOTTOM: f32 = 0.055;
+        // Leave room for both the two-line status cards and the rack buttons.
+        const TOP: f32 = 0.078;
+        const BOTTOM: f32 = 0.071;
         let frame = surface::outer_rail_size(table) / Vec2::new(0.90, 1.0 - TOP - BOTTOM);
         Projection::custom(OrthographicProjection {
             viewport_origin: Vec2::new(0.5, (1.0 - TOP + BOTTOM) * 0.5),
@@ -438,9 +453,9 @@ fn camera_view(table: &TableSpec, anchor: Vec3, controls: &Controls) -> (Transfo
     let direction = controls.direction();
     let (rise, run) = controls.elevation.sin_cos();
     let eye = anchor + (Vec3::Y * rise - direction * run) * distance;
-    // Position the ball in screen space. Leave more room for the near
-    // cloth when pulling back and keep the ball steady when magnifying.
-    let below_center = (controls.elevation * 2.3).min(0.47) * controls.zoom.min(1.0);
+    // Keep the full break stroke in the default frame without moving the
+    // camera during the backswing or when switching between cues.
+    let below_center = (controls.elevation * 0.85).min(0.47) * controls.zoom.min(1.0);
     let offset = (below_center * tan_half_fov).atan();
     let (s, c) = (controls.elevation - offset).sin_cos();
     let forward = direction * c - Vec3::Y * s;
@@ -472,9 +487,13 @@ fn follow_through(elapsed: f32, speed: f32) -> Option<f32> {
     if elapsed >= 0.48 {
         return None;
     }
-    let release = (elapsed / 0.11).clamp(0., 1.);
+    // The stick keeps about 0.45 times the ball speed after a centre
+    // strike (cue/ball mass ratio ~3.4). Brake it to rest over the follow
+    // through, shortening the braking time a little for faster strokes.
+    let braking_time = 0.12 / (1. + 0.035 * speed);
+    let release = (elapsed / braking_time).clamp(0., 1.);
     let pull = ((elapsed - 0.18) / 0.30).clamp(0., 1.);
-    let reach = (speed * 0.038).min(0.105);
+    let reach = 0.5 * (0.45 * speed) * braking_time;
     Some(reach * release * (2. - release) - 0.62 * pull * pull * (3. - 2. * pull))
 }
 
@@ -568,11 +587,15 @@ pub fn update_view(
         state.anchor = ball;
     }
     let (mut camera, mut projection, viewport) = camera.into_inner();
-    let (pose, lens) = if let Some((_, player)) = replay.active() {
+    let free_camera = replay
+        .active()
+        .map(|(_, player)| &player.camera)
+        .or(controls.observer.as_ref());
+    let (pose, lens) = if let Some(view) = free_camera {
         (
-            player.camera.pose(),
+            view.pose(),
             Lens::Cue {
-                fov: player.camera.fov(
+                fov: view.fov(
                     viewport
                         .logical_viewport_size()
                         .map_or(16. / 9., |s| s.x / s.y.max(1.)),
@@ -613,10 +636,9 @@ pub fn update_view(
             Some(-clip.cue_gap(player.time))
         } else {
             follow_through(elapsed, shot.speed_mps).map(|s| {
-                let centers = setup.practice.balls.iter().filter_map(|b| {
-                    let p = clip.pose(&b.id, player.time)?.position;
-                    Some((b.id == cue_ball.id, p + Vec3::Y * table.height_m - anchor))
-                });
+                let centers = clip
+                    .centers(player.time)
+                    .map(|(id, p)| (id == cue_ball.id, p + Vec3::Y * table.height_m - anchor));
                 line.limit(s, centers)
             })
         }
@@ -632,7 +654,7 @@ pub fn update_view(
         ready.then(|| -0.009 - controls.withdrawal().unwrap_or(0.0))
     };
     *visible = if advance.is_some()
-        && (replay.player.is_some() || (!controls.overview && controls.placement.is_none()))
+        && (replay.player.is_some() || (!controls.overhead() && controls.placement.is_none()))
     {
         Visibility::Visible
     } else {
@@ -684,6 +706,8 @@ mod view_tests {
         assert_eq!(follow_through(0., 4.5), Some(0.));
         let hard = follow_through(0.12, 4.5).unwrap();
         assert!(hard > follow_through(0.12, 1.0).unwrap());
+        let power_break = follow_through(0.12, 12.).unwrap();
+        assert!(power_break > 1.8 * hard && power_break < 0.25);
         assert!(follow_through(0.40, 4.5).unwrap() < 0.);
         assert!(follow_through(0.50, 4.5).is_none());
         let mut sim = SimState::default();
@@ -778,6 +802,12 @@ mod view_tests {
         let ball_diameter_in_frame_heights = (edge.x - center.x).abs() * viewport.x / viewport.y;
         assert!((0.11..0.13).contains(&ball_diameter_in_frame_heights));
         assert!((-0.55..-0.1).contains(&center.y));
+        for kind in CueKind::ALL {
+            let line = CueLine::new(Vec3::X, table.ball_radius_m, CueTipOffset::CENTER, kind);
+            let pulled = line.apex(-0.009 - kind.backswing_m());
+            let tip = clip.project_point3(ball + pulled);
+            assert!((-0.93..center.y).contains(&tip.y), "{kind:?} {tip:?}");
+        }
         for z in [-table.width_m / 2.0, table.width_m / 2.0] {
             let far = clip.project_point3(Vec3::new(table.length_m / 2.0, ball.y, z));
             assert!(far.x.abs() < 1.0 && (center.y..1.0).contains(&far.y));

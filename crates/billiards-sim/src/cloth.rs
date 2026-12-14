@@ -6,14 +6,15 @@ const G: f32 = 9.81;
 
 /// Apply cloth traction at the contact point of a homogeneous sphere (I = 2mR²/5).
 /// Only the elapsed part of a tick spent sliding receives sliding friction.
-/// Returns whether the ball is still sliding at the end of the tick.
+/// Store the final velocities and return the time averages for the swept
+/// motion, plus whether the ball is still sliding at the end of the tick.
 pub(crate) fn advance(
     velocity: &mut Velocity,
     radius: f32,
     cloth: &ClothSpec,
     dt: f32,
     after_rail: bool,
-) -> bool {
+) -> (Velocity, bool) {
     // Torsional friction acts about the table normal during sliding, rolling and
     // spinning in place. Vertical spin does not contribute to contact-point slip.
     let spin = velocity.angular.y;
@@ -21,6 +22,10 @@ pub(crate) fn advance(
         .max(0.0)
         .copysign(spin);
     velocity.angular.y = remaining_spin;
+    let spin_time = dt.min(spin.abs() / cloth.spin_decel_rad_s2);
+    let spin_mean = (spin + remaining_spin) * (0.5 * spin_time / dt);
+    let mut mean = Velocity::zero();
+    mean.angular.y = spin_mean;
     let contact_arm = Vec3::NEG_Y * radius;
     let slip = velocity.linear + velocity.angular.cross(contact_arm);
     let slip_speed = slip.length();
@@ -34,27 +39,35 @@ pub(crate) fn advance(
             1.0
         };
         let slide_accel = cloth.slide_friction * G * scale;
-        if slide_accel == 0.0 {
-            return true;
-        }
         let time_to_roll = (2.0 / 7.0) * slip_speed / slide_accel;
         let sliding_time = dt.min(time_to_roll);
         let delta_v = -slip * (slide_accel * sliding_time / slip_speed);
+        let delta_w = contact_arm.cross(delta_v) * (2.5 / radius.powi(2));
+        let fraction = sliding_time / dt;
+        mean.linear = (velocity.linear + 0.5 * delta_v) * fraction;
+        mean.angular += (velocity.angular.with_y(0.) + 0.5 * delta_w) * fraction;
         velocity.linear += delta_v;
-        velocity.angular += contact_arm.cross(delta_v) * (2.5 / radius.powi(2));
+        velocity.angular += delta_w;
         if time_to_roll > dt {
-            return true;
+            return (mean, true);
         }
         rolling_time -= sliding_time;
     }
 
     let speed = velocity.linear.length();
     if speed > 0.0 {
-        let remaining_speed = (speed - cloth.roll_friction * G * rolling_time).max(0.0);
+        let drag = cloth.roll_friction * G;
+        let remaining_speed = (speed - drag * rolling_time).max(0.0);
+        // Only integrate up to the instant of rest. The last fraction of a
+        // tick matters for very slow shots on the edge of a pocket.
+        let moving_time = rolling_time.min(speed / drag);
+        let roll = velocity.linear * (0.5 * (1. + remaining_speed / speed) * moving_time / dt);
+        mean.linear += roll;
+        mean.angular += Vec3::Y.cross(roll) / radius;
         velocity.linear *= remaining_speed / speed;
     }
     velocity.angular = Vec3::Y.cross(velocity.linear) / radius + Vec3::Y * remaining_spin;
-    false
+    (mean, false)
 }
 
 #[cfg(test)]

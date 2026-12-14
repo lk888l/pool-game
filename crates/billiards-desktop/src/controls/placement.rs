@@ -1,14 +1,14 @@
 //! Ball previews are local to the player. Only a valid drop changes the simulation.
 use bevy::{ecs::system::SystemParam, prelude::*, ui::RelativeCursorPosition};
 use billiards_domain::{BallId, Point};
-use billiards_game::Session;
+use billiards_game::{Rack, Session};
 use billiards_sim::SimState;
 
 use super::{Controls, Pointer};
-use crate::hud::PocketBall;
+use crate::hud::{PocketBall, RackButton};
 
 enum Gesture {
-    // Use relative input so the cue ball can travel beyond the original field of view.
+    // Hold M. Relative input in cue view can travel past the field of view.
     Cue {
         target: Point,
     },
@@ -27,14 +27,42 @@ pub struct Placement {
     gesture: Gesture,
 }
 
+impl Placement {
+    pub fn moving_cue(&self) -> bool {
+        matches!(self.gesture, Gesture::Cue { .. })
+    }
+}
+
 #[derive(SystemParam)]
 pub struct TableInput<'w, 's> {
     pub(super) sim: ResMut<'w, SimState>,
     camera: Query<'w, 's, (&'static Camera, &'static GlobalTransform), With<Camera3d>>,
     tray: Query<'w, 's, (&'static PocketBall, &'static RelativeCursorPosition)>,
+    racks: Query<'w, 's, (&'static RackButton, &'static RelativeCursorPosition)>,
 }
 
 impl TableInput<'_, '_> {
+    pub(super) fn requested_rack(&self, input: &Pointer) -> Option<Rack> {
+        use KeyCode::*;
+        let keys = &input.keys;
+        if keys.any_just_pressed([Digit8, Numpad8]) {
+            Some(Rack::ChineseEight)
+        } else if keys.any_just_pressed([Digit9, Numpad9]) {
+            Some(Rack::Nine)
+        } else if keys.any_just_pressed([Digit6, Numpad6]) {
+            Some(Rack::Six)
+        } else if keys.any_just_pressed([Digit4, Numpad4]) {
+            Some(Rack::Four)
+        } else if input.buttons.just_pressed(MouseButton::Left) {
+            self.racks
+                .iter()
+                .find(|(_, cursor)| cursor.cursor_over())
+                .map(|(button, _)| button.0)
+        } else {
+            None
+        }
+    }
+
     fn table_point(&self, cursor: Vec2) -> Option<Point> {
         let (camera, transform) = self.camera.single().ok()?;
         // In the orthographic overhead view every ray is parallel to -Y.
@@ -89,34 +117,48 @@ impl TableInput<'_, '_> {
             return;
         }
         let setup = session.setup();
-        let move_cue = input.keys.just_pressed(KeyCode::KeyM);
         let click = input.buttons.just_pressed(MouseButton::Left);
-        let Some(mut placement) = current else {
-            if move_cue {
-                let id = &setup.practice.cue_ball().id;
-                let Some(ball) = self.sim.balls.get(id).filter(|b| !b.pocketed) else {
-                    return;
-                };
-                controls.placement = Some(Placement {
-                    id: id.clone(),
-                    preview: Some(ball.position),
-                    blocked: None,
-                    gesture: if controls.overview {
-                        Gesture::Selected
-                    } else {
-                        Gesture::Cue {
-                            target: ball.position,
-                        }
-                    },
-                });
-            } else if let Some(start) = cursor {
+        let start_cue = input.keys.just_pressed(KeyCode::KeyM)
+            && !current.as_ref().is_some_and(Placement::moving_cue);
+        let mut placement = if start_cue {
+            let id = &setup.practice.cue_ball().id;
+            let Some(ball) = self.sim.balls.get(id).filter(|b| !b.pocketed) else {
+                return;
+            };
+            Placement {
+                id: id.clone(),
+                preview: Some(ball.position),
+                blocked: None,
+                gesture: Gesture::Cue {
+                    target: ball.position,
+                },
+            }
+        } else if let Some(placement) = current {
+            placement
+        } else {
+            if controls.overview
+                && click
+                && !input.keys.pressed(KeyCode::KeyM)
+                && let Some(start) = cursor
+            {
                 controls.placement = self.pick(start, setup.table.ball_radius_m);
             }
             return;
         };
 
+        // Commit the last visible preview exactly once. Motion arriving in
+        // the release frame belongs to neither placement nor normal aiming.
+        if placement.moving_cue() && !input.keys.pressed(KeyCode::KeyM) {
+            if let Some(at) = placement.preview
+                && self.sim.balls[&placement.id].position != at
+            {
+                session.place_ball(&mut self.sim, &placement.id, at);
+            }
+            return;
+        }
         let mut finish = false;
         let candidate = match &mut placement.gesture {
+            Gesture::Cue { .. } if controls.overview => cursor.and_then(|p| self.table_point(p)),
             Gesture::Cue { target } => {
                 let dir = controls.direction();
                 let delta = input.motion.delta;
@@ -132,7 +174,6 @@ impl TableInput<'_, '_> {
                 let z = table.width_m * 0.5 - table.ball_radius_m;
                 target.x = target.x.clamp(-x, x);
                 target.z = target.z.clamp(-z, z);
-                finish = move_cue || click;
                 Some(*target)
             }
             Gesture::Pressed {
@@ -155,7 +196,7 @@ impl TableInput<'_, '_> {
                 at
             }
             Gesture::Selected => {
-                finish = click || move_cue;
+                finish = click;
                 cursor.and_then(|p| self.table_point(p))
             }
         };
