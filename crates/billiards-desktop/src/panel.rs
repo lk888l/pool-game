@@ -606,7 +606,7 @@ pub fn refresh(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::controls::{Controls, read_input};
+    use crate::controls::{Controls, ControlsPlugin};
     use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
     use billiards_domain::Catalog;
     use billiards_game::GamePlugin;
@@ -653,13 +653,12 @@ mod tests {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, GamePlugin::new(catalog)))
             .add_plugins(crate::replay::ReplayPlugin)
-            .init_resource::<Controls>()
+            .add_plugins(ControlsPlugin)
             .init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<ButtonInput<MouseButton>>()
             .init_resource::<AccumulatedMouseMotion>()
             .init_resource::<AccumulatedMouseScroll>()
-            .insert_resource(Settings::load(&path))
-            .add_systems(Update, (input, read_input).chain());
+            .insert_resource(Settings::load(&path));
         app.world_mut().spawn((
             Window {
                 focused: true,

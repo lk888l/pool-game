@@ -29,6 +29,8 @@ impl Plugin for VisualReview {
                     free_play,
                     #[cfg(feature = "review-racks")]
                     rack_review,
+                    #[cfg(feature = "review-stroke")]
+                    stroke_review,
                     #[cfg(feature = "review-spin")]
                     spin_review,
                     #[cfg(feature = "review-replay")]
@@ -648,6 +650,93 @@ fn spin_review(
     review.snapshots += 1;
 }
 
+// Render a manual stroke in cue view. Pose checks read the previous frame,
+// before sending this frame's events to the normal desktop controls.
+#[cfg(feature = "review-stroke")]
+fn stroke_review(
+    mut review: ResMut<Review>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut motion: ResMut<AccumulatedMouseMotion>,
+    mut events: MessageWriter<bevy::window::WindowEvent>,
+    controls: Res<controls::Controls>,
+    sim: Res<SimState>,
+    replay: Res<crate::replay::Replay>,
+    cue: Single<(&Transform, &Visibility), With<scene::Cue>>,
+    mut held: Local<Option<Transform>>,
+    mut commands: Commands,
+    mut exit: MessageWriter<AppExit>,
+) {
+    use KeyCode::KeyS;
+    if review.mode != "stroke" || !review.full_size || review.elapsed < 8. {
+        return;
+    }
+    let i = review.snapshots;
+    let (pose, visible) = cue.into_inner();
+    match i {
+        0 => {
+            keys.reset_all();
+            commands.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(20),
+            ));
+        }
+        10..=24 => {
+            keys.press(KeyS);
+            motion.delta.y = 8.;
+        }
+        25 => assert!((controls.cue_gap() - 0.189).abs() < 1e-6),
+        28..=31 => {
+            // Four reports per frame, with increasing speed up to contact.
+            for count in [
+                [3., 3., 3., 3.],
+                [5., 6., 6., 7.],
+                [8., 9., 9., 10.],
+                [10., 11., 13., 14.],
+            ][i - 28]
+            {
+                let delta = Vec2::NEG_Y * count;
+                motion.delta += delta;
+                events.write(bevy::window::WindowEvent::MouseMotion(
+                    bevy::input::mouse::MouseMotion { delta },
+                ));
+            }
+        }
+        32 => {
+            let shot = controls.last_shot.unwrap();
+            assert!((4..=5).contains(&sim.tick()) && sim.balls["cue"].position.x > -0.64);
+            assert!(controls.holding_cue() && shot.speed_mps > 3.6);
+            println!(
+                "QA stroke: {:.4} m/s, {} steps on the strike frame",
+                shot.speed_mps,
+                sim.tick()
+            );
+        }
+        37..=186 => {
+            assert_eq!(*visible, Visibility::Visible);
+            assert_eq!(*pose, *held.get_or_insert(*pose));
+            if i == 186 {
+                keys.release(KeyS);
+            } else {
+                motion.delta = Vec2::new(10., -40.);
+            }
+        }
+        187 => {
+            assert_eq!(*visible, Visibility::Hidden);
+            let at = replay.clip.as_ref().unwrap().cue_release().unwrap();
+            assert!((3.1..3.12).contains(&at));
+            println!("QA stroke: held pose was stable, release at {at:.4} s");
+        }
+        205.. => {
+            if review.output.join("stroke-204.rgba").exists() {
+                exit.write(AppExit::Success);
+            }
+            return;
+        }
+        _ => {}
+    }
+    frame(&mut commands, &review, format!("stroke-{i:03}"));
+    review.snapshots += 1;
+}
+
 // Enter the player with R during a real shot. Capture the normal replay
 // controls, including both camera presets and the transition back to live play.
 #[cfg(feature = "review-replay")]
@@ -886,7 +975,12 @@ fn input(
         }
         return;
     }
-    if review.elapsed < 8. || matches!(review.mode.as_str(), "free" | "racks" | "spin" | "replay") {
+    if review.elapsed < 8.
+        || matches!(
+            review.mode.as_str(),
+            "free" | "racks" | "spin" | "stroke" | "replay"
+        )
+    {
         return;
     }
     if review.mode == "switch" {

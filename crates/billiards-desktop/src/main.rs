@@ -92,18 +92,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .add_plugins((
             GamePlugin::new(catalog),
             replay::ReplayPlugin,
+            controls::ControlsPlugin,
             shaders::BilliardsMaterialsPlugin,
             hud::warmup::WarmupPlugin,
         ))
-        .init_resource::<controls::Controls>()
         .add_systems(Startup, (studio::spawn, scene::equipment, hud::spawn))
         .add_systems(
             Update,
             (
                 toggle_fullscreen,
-                (panel::input, controls::read_input)
-                    .chain()
-                    .run_if(hud::warmup::ready),
                 scene::update_table,
                 scene::spawn_balls,
                 scene::update_balls,

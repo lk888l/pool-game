@@ -369,6 +369,7 @@ fn phase_label(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'s
     match phase {
         SessionPhase::AwaitReset => lang.text("已落袋", "Pocketed"),
         SessionPhase::InMotion => lang.text("球在运动", "Balls in motion"),
+        SessionPhase::Ready if controls.holding_cue() => lang.text("停杆", "Holding cue"),
         SessionPhase::Ready if controls.placement.as_ref().is_some_and(|p| p.moving_cue()) => {
             lang.text("移动母球", "Moving cue ball")
         }
@@ -481,7 +482,7 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
                 "O 俯视  ·  拖动桌上球或已落袋的球  ·  点选摆法或按 8 / 9 / 6 / 4 重摆\n",
                 "按住 V 自由观察  ·  鼠标转向  ·  WASD 移动  ·  Q / E 升降  ·  松开返回\n",
                 "按住 E 移动鼠标调打点  ·  Shift 微调  ·  右键回中  ·  松开 E 确认\n",
-                "按住 S，向后拉杆，再向前推杆击球。提前松开可取消\n",
+                "按住 S 后拉再前推，触球前松开取消，触球后按住停杆、松开隐藏\n",
                 "仅剩原地侧旋时，按空格跳过余转。下一杆打点自动回中\n",
                 "B 单次开球，打完自动换回  ·  C 换杆  ·  F2 设置\n",
                 "T 试杆 2 m/s  ·  Shift + T 大力试杆，普通杆 4.5 m/s，开球杆 11 m/s\n",
@@ -493,7 +494,7 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
                 "O  Overview. Drag balls from table or tray. Click a rack or press 8 / 9 / 6 / 4.\n",
                 "Hold V to look around. Mouse to turn, WASD to move, Q / E for height. Release to return.\n",
                 "Hold E and move to set spin. Shift for precision, RMB to center. Release E to confirm.\n",
-                "Hold S, pull back, then push forward to strike. Release S early to cancel.\n",
+                "Hold S, pull back and push. Release before contact to cancel or after to hide the cue.\n",
                 "Space skips spin in place. Each new shot starts at center.\n",
                 "B  Break cue for one shot     C  Cycle cue     F2  Settings     Shift / RMB  Fine aim\n",
                 "T  Test shot 2 m/s     Shift+T  Hard shot 4.5 m/s or 11 m/s with the break cue\n",
@@ -533,8 +534,8 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
     }
     if controls.withdrawal().is_some() {
         return lang.text(
-            "前推击球，推得越快力度越大     提前松开 S 取消",
-            "Push forward to strike. A faster push hits harder. Release S early to cancel.",
+            "前推越快力度越大     提前松开 S 取消     击球后按住 S 停杆",
+            "Push faster to hit harder. Release S early to cancel. Hold S after contact to keep the cue in place.",
         );
     }
     lang.text(
@@ -777,6 +778,18 @@ pub fn refresh(
                     "开球杆仅用于这一杆     按住 S 后拉再快速前推     Shift + T  大力试杆     B  换回常用杆",
                     "Break cue for one shot     Hold S, pull back and push quickly     Shift + T  Hard shot     B  Cancel",
                 ).to_owned(),
+            Label::Hint if controls.engaged && !controls.help && controls.holding_cue() => {
+                if session.phase() == SessionPhase::Ready {
+                    lang.text("松开 S，瞄准下一杆", "Release S to aim the next shot")
+                } else if sim.only_spinning() {
+                    lang.text("松开 S  隐藏球杆     空格  跳过余转", "Release S to hide the cue     Space  Skip remaining spin")
+                } else {
+                    lang.text(
+                        "松开 S  隐藏球杆     按住 V  自由观察     O  俯视     R  停球后回放",
+                        "Release S to hide the cue     Hold V  Free camera     O  Overview     R  Replay when settled",
+                    )
+                }.to_owned()
+            }
             Label::Hint if controls.engaged && !controls.help && sim.only_spinning() => lang
                 .text(
                     "空格  跳过余转     O  俯视     R  停球后回放",

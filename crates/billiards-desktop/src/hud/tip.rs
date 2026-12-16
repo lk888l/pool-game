@@ -119,6 +119,7 @@ pub fn update_tip(
         && replay.player.is_none()
         && controls.observer.is_none()
         && !controls.overview
+        && !controls.holding_cue()
         && controls.placement.is_none()
         && settings.draft.is_none()
         && session.phase() == SessionPhase::Ready;

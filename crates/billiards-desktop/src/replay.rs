@@ -10,7 +10,12 @@ use billiards_sim::{
     pocket::{BallPose, PocketPath},
 };
 
-use crate::settings::{CueKind, Settings};
+use crate::{
+    controls::ADDRESS_GAP_M,
+    settings::{CueKind, Settings},
+};
+
+pub const TEST_CUE_SECONDS: f64 = 0.4;
 
 pub struct ReplayPlugin;
 
@@ -61,6 +66,8 @@ pub struct Pot {
 pub struct StrokeTrace {
     samples: VecDeque<(f64, f32)>,
     elapsed: f64,
+    /// Seconds after contact, independent of the replay player's clock.
+    released_at: Option<f64>,
 }
 
 impl StrokeTrace {
@@ -68,7 +75,7 @@ impl StrokeTrace {
 
     pub fn sample(&mut self, dt: f32, gap: f32) {
         if self.samples.is_empty() {
-            self.samples.push_back((0., 0.009));
+            self.samples.push_back((0., ADDRESS_GAP_M));
         }
         self.elapsed += dt as f64;
         while self.samples.len() >= 2 && self.samples[1].0 <= self.elapsed - Self::KEEP {
@@ -119,27 +126,27 @@ impl Clip {
         let u = (time / lead).clamp(0., 1.) as f32;
         if u < TURN {
             let t = u / TURN;
-            0.009 + pull * t * t * (3. - 2. * t)
+            ADDRESS_GAP_M + pull * t * t * (3. - 2. * t)
         } else {
-            (0.009 + pull) * (1. - ((u - TURN) / (1. - TURN)).powi(2))
+            (ADDRESS_GAP_M + pull) * (1. - ((u - TURN) / (1. - TURN)).powi(2))
         }
     }
 
+    pub fn cue_release(&self) -> Option<f64> {
+        self.hand
+            .as_ref()
+            .map_or(Some(TEST_CUE_SECONDS), |hand| hand.released_at)
+    }
+
     pub fn duration(&self) -> f64 {
-        self.strike_time() + self.ticks as f64 / HZ + 0.30
+        let end = (self.ticks as f64 / HZ).max(self.cue_release().unwrap_or(0.));
+        self.strike_time() + end + 0.30
     }
 
     pub fn pose(&self, id: &str, time: f64) -> Option<BallPose> {
         self.tracks
             .get(id)?
             .at(((time - self.strike_time()) * HZ).clamp(0., self.ticks as f64))
-    }
-
-    pub fn centers(&self, time: f64) -> impl Iterator<Item = (&str, Vec3)> {
-        let tick = ((time - self.strike_time()) * HZ).clamp(0., self.ticks as f64);
-        self.tracks
-            .iter()
-            .filter_map(move |(id, track)| Some((id.as_str(), track.at(tick)?.position)))
     }
 }
 
@@ -203,6 +210,17 @@ fn record(
 }
 
 impl Replay {
+    pub fn release_hand(&mut self, elapsed: f64) {
+        // S can be released before the first fixed step has started recording.
+        let hand = self
+            .hand
+            .as_mut()
+            .or_else(|| self.clip.as_mut()?.hand.as_mut());
+        if let Some(hand) = hand {
+            hand.released_at = Some(elapsed);
+        }
+    }
+
     /// A free-play rack changes the active subset of the same numbered set.
     /// All recorded ball IDs and the table are still valid for playback.
     pub fn on_rerack(&mut self, generation: u64) {
