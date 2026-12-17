@@ -2,6 +2,7 @@ mod ball_set;
 mod controls;
 mod cue;
 mod hud;
+mod hybrid_tonemapping;
 mod mesh;
 mod occlusion;
 mod panel;
@@ -94,6 +95,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             replay::ReplayPlugin,
             controls::ControlsPlugin,
             shaders::BilliardsMaterialsPlugin,
+            hybrid_tonemapping::HybridTonemappingPlugin,
             hud::warmup::WarmupPlugin,
         ))
         .add_systems(Startup, (studio::spawn, scene::equipment, hud::spawn))

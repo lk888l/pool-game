@@ -1,0 +1,1024 @@
+{
+  "passed": true,
+  "method": {
+    "order": [
+      "studio-before",
+      "studio-after"
+    ],
+    "size": [
+      1920,
+      1080
+    ],
+    "boxes": "x0 y0 x1 y1, top left origin, exclusive right and bottom",
+    "protected": "RGB median delta <= 1 per channel, P95(max |dRGB|) <= 2",
+    "mask": "RGB >= 254 on protected, <= 1 on GT7",
+    "luma": "Encoded sRGB Y' = .2126 R' + .7152 G' + .0722 B'. Mean over baseline 96..160 inclusive, relative change within 5%, at least one changed pixel in box.",
+    "clipping_box": [
+      160,
+      82,
+      1780,
+      1000
+    ],
+    "clipping": "Black mask only. All vs any RGB channel at 255. Reported as percent and percentage point changes, for review.",
+    "mask_histograms": "sRGB code to pixel count in clipping_box. Expect five levels for zero to four covered MSAA samples, within one code of 0, 137, 188, 225 and 255."
+  },
+  "checks": [
+    {
+      "view": "overview",
+      "surface": "bed",
+      "box": [
+        690,
+        260,
+        1218,
+        460
+      ],
+      "rgb": [
+        [
+          23.0,
+          149.0,
+          32.0
+        ],
+        [
+          23.0,
+          149.0,
+          32.0
+        ]
+      ],
+      "median_delta": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p95": 0,
+      "pixels": 105600,
+      "changed_pixels": 0,
+      "max_delta": 0,
+      "passed": true,
+      "min_mask": 255
+    },
+    {
+      "view": "overview",
+      "surface": "cushion top",
+      "box": [
+        620,
+        138,
+        820,
+        158
+      ],
+      "rgb": [
+        [
+          17.0,
+          142.0,
+          27.0
+        ],
+        [
+          17.0,
+          142.0,
+          27.0
+        ]
+      ],
+      "median_delta": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p95": 0,
+      "pixels": 4000,
+      "changed_pixels": 0,
+      "max_delta": 0,
+      "passed": true,
+      "min_mask": 255
+    },
+    {
+      "view": "overview",
+      "surface": "dark timber",
+      "box": [
+        131,
+        212,
+        153,
+        328
+      ],
+      "rgb": [
+        [
+          76.0,
+          47.0,
+          47.0
+        ],
+        [
+          76.0,
+          47.0,
+          47.0
+        ]
+      ],
+      "median_delta": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p95": 0,
+      "pixels": 2552,
+      "changed_pixels": 0,
+      "max_delta": 0,
+      "passed": true,
+      "min_mask": 255
+    },
+    {
+      "view": "overview",
+      "surface": "lacquer reflection",
+      "box": [
+        620,
+        112,
+        820,
+        126
+      ],
+      "rgb": [
+        [
+          127.0,
+          105.0,
+          103.0
+        ],
+        [
+          127.0,
+          105.0,
+          103.0
+        ]
+      ],
+      "median_delta": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p95": 0,
+      "pixels": 2800,
+      "changed_pixels": 0,
+      "max_delta": 0,
+      "passed": true,
+      "min_mask": 255
+    },
+    {
+      "view": "nap-with",
+      "surface": "bed",
+      "box": [
+        360,
+        810,
+        950,
+        965
+      ],
+      "rgb": [
+        [
+          27.0,
+          141.0,
+          35.0
+        ],
+        [
+          27.0,
+          141.0,
+          35.0
+        ]
+      ],
+      "median_delta": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p95": 0,
+      "pixels": 91450,
+      "changed_pixels": 0,
+      "max_delta": 0,
+      "passed": true,
+      "min_mask": 255
+    },
+    {
+      "view": "nap-against",
+      "surface": "bed",
+      "box": [
+        360,
+        810,
+        950,
+        965
+      ],
+      "rgb": [
+        [
+          33.0,
+          152.0,
+          39.0
+        ],
+        [
+          33.0,
+          152.0,
+          39.0
+        ]
+      ],
+      "median_delta": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p95": 0,
+      "pixels": 91450,
+      "changed_pixels": 0,
+      "max_delta": 0,
+      "passed": true,
+      "min_mask": 255
+    },
+    {
+      "view": "resin-cue",
+      "surface": "GT7",
+      "box": [
+        820,
+        336,
+        1100,
+        748
+      ],
+      "pixels": 14904,
+      "mean_y": [
+        149.9068,
+        152.1811
+      ],
+      "delta_pct": 1.5172,
+      "changed_in_box": 115360,
+      "passed": true,
+      "max_mask": 0
+    },
+    {
+      "view": "inlay",
+      "surface": "GT7",
+      "box": [
+        768,
+        370,
+        1776,
+        495
+      ],
+      "pixels": 38418,
+      "mean_y": [
+        125.7248,
+        120.1052
+      ],
+      "delta_pct": -4.4697,
+      "changed_in_box": 125694,
+      "passed": true,
+      "max_mask": 0
+    },
+    {
+      "view": "lip",
+      "surface": "dark timber",
+      "box": [
+        1370,
+        488,
+        1520,
+        556
+      ],
+      "rgb": [
+        [
+          86.0,
+          40.0,
+          40.0
+        ],
+        [
+          86.0,
+          40.0,
+          40.0
+        ]
+      ],
+      "median_delta": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p95": 0,
+      "pixels": 10200,
+      "changed_pixels": 0,
+      "max_delta": 0,
+      "passed": true,
+      "min_mask": 255
+    },
+    {
+      "view": "lip",
+      "surface": "cushion top",
+      "box": [
+        1320,
+        653,
+        1460,
+        716
+      ],
+      "rgb": [
+        [
+          22.0,
+          144.0,
+          30.0
+        ],
+        [
+          22.0,
+          144.0,
+          30.0
+        ]
+      ],
+      "median_delta": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p95": 0,
+      "pixels": 8820,
+      "changed_pixels": 0,
+      "max_delta": 0,
+      "passed": true,
+      "min_mask": 255
+    },
+    {
+      "view": "lip",
+      "surface": "GT7",
+      "box": [
+        955,
+        362,
+        1120,
+        432
+      ],
+      "max_mask": 0,
+      "passed": true
+    },
+    {
+      "view": "club",
+      "surface": "GT7",
+      "box": [
+        16,
+        86,
+        1760,
+        520
+      ],
+      "pixels": 18469,
+      "mean_y": [
+        120.968,
+        122.1666
+      ],
+      "delta_pct": 0.9909,
+      "changed_in_box": 730764,
+      "passed": true,
+      "max_mask": 0
+    },
+    {
+      "view": "side-vertical",
+      "surface": "cushion top",
+      "box": [
+        210,
+        500,
+        705,
+        590
+      ],
+      "rgb": [
+        [
+          19.0,
+          144.0,
+          28.0
+        ],
+        [
+          19.0,
+          144.0,
+          28.0
+        ]
+      ],
+      "median_delta": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p95": 0,
+      "pixels": 44550,
+      "changed_pixels": 0,
+      "max_delta": 0,
+      "passed": true,
+      "min_mask": 255
+    },
+    {
+      "view": "side-vertical",
+      "surface": "dark timber",
+      "box": [
+        265,
+        315,
+        733,
+        365
+      ],
+      "rgb": [
+        [
+          101.0,
+          58.0,
+          56.0
+        ],
+        [
+          101.0,
+          58.0,
+          56.0
+        ]
+      ],
+      "median_delta": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p95": 0,
+      "pixels": 23400,
+      "changed_pixels": 0,
+      "max_delta": 0,
+      "passed": true,
+      "min_mask": 255
+    },
+    {
+      "view": "side-vertical",
+      "surface": "lacquer reflection",
+      "box": [
+        265,
+        426,
+        733,
+        466
+      ],
+      "rgb": [
+        [
+          108.0,
+          80.0,
+          78.0
+        ],
+        [
+          108.0,
+          80.0,
+          78.0
+        ]
+      ],
+      "median_delta": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p95": 0,
+      "pixels": 18720,
+      "changed_pixels": 0,
+      "max_delta": 0,
+      "passed": true,
+      "min_mask": 255
+    },
+    {
+      "view": "side-vertical",
+      "surface": "GT7",
+      "box": [
+        946,
+        440,
+        974,
+        488
+      ],
+      "max_mask": 0,
+      "passed": true
+    },
+    {
+      "view": "free-opening",
+      "surface": "bed",
+      "box": [
+        250,
+        720,
+        730,
+        805
+      ],
+      "rgb": [
+        [
+          34.0,
+          142.0,
+          40.0
+        ],
+        [
+          34.0,
+          142.0,
+          40.0
+        ]
+      ],
+      "median_delta": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p95": 0,
+      "pixels": 40800,
+      "changed_pixels": 0,
+      "max_delta": 0,
+      "passed": true,
+      "min_mask": 255
+    },
+    {
+      "view": "free-opening",
+      "surface": "cushion face",
+      "box": [
+        506,
+        319,
+        800,
+        336
+      ],
+      "rgb": [
+        [
+          0.0,
+          61.0,
+          0.0
+        ],
+        [
+          0.0,
+          61.0,
+          0.0
+        ]
+      ],
+      "median_delta": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "p95": 0,
+      "pixels": 4998,
+      "changed_pixels": 0,
+      "max_delta": 0,
+      "passed": true,
+      "min_mask": 255
+    },
+    {
+      "view": "free-opening",
+      "surface": "GT7",
+      "box": [
+        950,
+        795,
+        968,
+        985
+      ],
+      "max_mask": 0,
+      "passed": true
+    }
+  ],
+  "clipping": {
+    "aim": {
+      "pixels": 405491,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "overview": {
+      "pixels": 36034,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "pocket": {
+      "pixels": 458908,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "corner": {
+      "pixels": 685537,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "side": {
+      "pixels": 1412249,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "nap-with": {
+      "pixels": 596888,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "nap-against": {
+      "pixels": 564408,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "resin-ball": {
+      "pixels": 301819,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "resin-cue": {
+      "pixels": 226493,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "snooker": {
+      "pixels": 405740,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "snooker-detail": {
+      "pixels": 140733,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "american": {
+      "pixels": 406096,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "spread": {
+      "pixels": 467826,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "rack": {
+      "pixels": 418195,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "rack-detail": {
+      "pixels": 312459,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "inlay": {
+      "pixels": 573230,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "lip": {
+      "pixels": 534837,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "club": {
+      "pixels": 1387545,
+      "white_pct": [
+        7.2e-05,
+        0.0
+      ],
+      "white_delta_pp": -7.2e-05,
+      "any_channel_pct": [
+        0.11005,
+        0.0
+      ],
+      "any_channel_delta_pp": -0.11005
+    },
+    "shaft": {
+      "pixels": 382911,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "ferrule": {
+      "pixels": 658450,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.233275
+      ],
+      "any_channel_delta_pp": 0.233275
+    },
+    "reflections": {
+      "pixels": 763584,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "side-vertical": {
+      "pixels": 420648,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "corner-vertical": {
+      "pixels": 784217,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "side-bed": {
+      "pixels": 617085,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "corner-bed": {
+      "pixels": 636843,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "side-return": {
+      "pixels": 1087573,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "corner-return": {
+      "pixels": 1218638,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "corner-flap": {
+      "pixels": 1299508,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "side-flap": {
+      "pixels": 1257175,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "corner-end": {
+      "pixels": 1316769,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "free-opening": {
+      "pixels": 417118,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "free-half": {
+      "pixels": 649553,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    },
+    "free-zoom": {
+      "pixels": 213511,
+      "white_pct": [
+        0.0,
+        0.0
+      ],
+      "white_delta_pp": 0.0,
+      "any_channel_pct": [
+        0.0,
+        0.0
+      ],
+      "any_channel_delta_pp": 0.0
+    }
+  },
+  "mask_histograms": {
+    "overview": {
+      "0": 36034,
+      "137": 223,
+      "187": 352,
+      "224": 1835,
+      "255": 1448716
+    },
+    "resin-cue": {
+      "0": 226493,
+      "137": 504,
+      "187": 578,
+      "224": 456,
+      "255": 1259129
+    },
+    "inlay": {
+      "0": 573230,
+      "137": 697,
+      "187": 1002,
+      "224": 687,
+      "255": 911544
+    },
+    "shaft": {
+      "0": 382911,
+      "137": 1224,
+      "187": 997,
+      "224": 1286,
+      "255": 1100742
+    },
+    "corner-vertical": {
+      "0": 784217,
+      "137": 227,
+      "187": 1254,
+      "224": 295,
+      "255": 701167
+    }
+  },
+  "coverage_passed": {
+    "overview": true,
+    "resin-cue": true,
+    "inlay": true,
+    "shaft": true,
+    "corner-vertical": true
+  }
+}

@@ -21,6 +21,7 @@ impl Plugin for WarmupPlugin {
 pub struct Warmup {
     cover: Entity,
     pipelines_ready: bool,
+    timed_out: bool,
     frames: u8,
 }
 
@@ -28,10 +29,18 @@ pub fn ready(state: Option<Res<Warmup>>) -> bool {
     state.is_none()
 }
 
-fn observe_pipelines(mut main: ResMut<MainWorld>, cache: Res<PipelineCache>) {
+fn observe_pipelines(
+    mut main: ResMut<MainWorld>,
+    cache: Res<PipelineCache>,
+    hybrid: Option<ResMut<crate::hybrid_tonemapping::HybridStatus>>,
+) {
+    let elapsed = main.resource::<Time<Real>>().elapsed_secs();
     if let Some(mut state) = main.get_resource_mut::<Warmup>() {
-        state.pipelines_ready =
-            cache.pipelines().next().is_some() && cache.waiting_pipelines().next().is_none();
+        // Decide on fallback before Last can remove the cover.
+        state.timed_out = elapsed >= 30.;
+        state.pipelines_ready = hybrid.is_none_or(|mut status| status.ready(state.timed_out))
+            && cache.pipelines().next().is_some()
+            && cache.waiting_pipelines().next().is_none();
     }
 }
 
@@ -56,7 +65,7 @@ fn finish(
             .is_some_and(|map| server.is_loaded(map.image.id()));
     state.frames = if loaded { state.frames + 1 } else { 0 };
     if state.frames < 4 {
-        if time.elapsed_secs() < 30. {
+        if !state.timed_out {
             return;
         }
         warn!("Initial scene is taking longer than expected. Removing the loading screen.");
@@ -126,6 +135,7 @@ pub(super) fn spawn(
     commands.insert_resource(Warmup {
         cover,
         pipelines_ready: false,
+        timed_out: false,
         frames: 0,
     });
 }

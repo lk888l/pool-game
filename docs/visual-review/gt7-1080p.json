@@ -1,0 +1,358 @@
+{
+  "bench-before": {
+    "runs": [
+      {
+        "width": 1920,
+        "height": 1080,
+        "adapter": "NVIDIA GeForce RTX 3050 Laptop GPU",
+        "samples": 3303,
+        "p50_ms": 8.5517,
+        "p95_ms": 12.5513,
+        "p99_ms": 13.4336,
+        "average_fps": 110.05551152687215,
+        "method": "AutoNoVsync hidden window, update-to-update wall time, 8s warmup plus 30s pan/stroke/rolling. No screenshot readbacks during measurement.",
+        "run": 1,
+        "cpu_pct": 21.3,
+        "gpu_pct": 56.0,
+        "board_mib": 2064,
+        "game_mib": 847.7,
+        "gpu_c": 87
+      },
+      {
+        "width": 1920,
+        "height": 1080,
+        "adapter": "NVIDIA GeForce RTX 3050 Laptop GPU",
+        "samples": 3049,
+        "p50_ms": 9.3154,
+        "p95_ms": 13.2415,
+        "p99_ms": 14.2514,
+        "average_fps": 101.59358653582778,
+        "method": "AutoNoVsync hidden window, update-to-update wall time, 8s warmup plus 30s pan/stroke/rolling. No screenshot readbacks during measurement.",
+        "run": 2,
+        "cpu_pct": 24.5,
+        "gpu_pct": 51,
+        "board_mib": 2074,
+        "game_mib": 847.7,
+        "gpu_c": 87
+      },
+      {
+        "width": 1920,
+        "height": 1080,
+        "adapter": "NVIDIA GeForce RTX 3050 Laptop GPU",
+        "samples": 3288,
+        "p50_ms": 8.5689,
+        "p95_ms": 11.9802,
+        "p99_ms": 12.8204,
+        "average_fps": 109.58234226664176,
+        "method": "AutoNoVsync hidden window, update-to-update wall time, 8s warmup plus 30s pan/stroke/rolling. No screenshot readbacks during measurement.",
+        "run": 3,
+        "cpu_pct": 17.2,
+        "gpu_pct": 58,
+        "board_mib": 2074,
+        "game_mib": 847.6,
+        "gpu_c": 87
+      }
+    ],
+    "median": {
+      "average_fps": 109.582,
+      "p50_ms": 8.569,
+      "p95_ms": 12.551,
+      "p99_ms": 13.434,
+      "game_mib": 847.7
+    }
+  },
+  "bench-after": {
+    "runs": [
+      {
+        "width": 1920,
+        "height": 1080,
+        "adapter": "NVIDIA GeForce RTX 3050 Laptop GPU",
+        "samples": 3120,
+        "p50_ms": 9.0683,
+        "p95_ms": 12.6284,
+        "p99_ms": 15.1686,
+        "average_fps": 103.97432665926142,
+        "method": "AutoNoVsync hidden window, update-to-update wall time, 8s warmup plus 30s pan/stroke/rolling. No screenshot readbacks during measurement.",
+        "run": 1,
+        "cpu_pct": 20.8,
+        "gpu_pct": 57,
+        "board_mib": 2067,
+        "game_mib": 847.7,
+        "gpu_c": 87
+      },
+      {
+        "width": 1920,
+        "height": 1080,
+        "adapter": "NVIDIA GeForce RTX 3050 Laptop GPU",
+        "samples": 3161,
+        "p50_ms": 9.0535,
+        "p95_ms": 12.2973,
+        "p99_ms": 13.7885,
+        "average_fps": 105.32061838589617,
+        "method": "AutoNoVsync hidden window, update-to-update wall time, 8s warmup plus 30s pan/stroke/rolling. No screenshot readbacks during measurement.",
+        "run": 2,
+        "cpu_pct": 17.1,
+        "gpu_pct": 59,
+        "board_mib": 2074,
+        "game_mib": 847.7,
+        "gpu_c": 87
+      },
+      {
+        "width": 1920,
+        "height": 1080,
+        "adapter": "NVIDIA GeForce RTX 3050 Laptop GPU",
+        "samples": 3206,
+        "p50_ms": 8.9188,
+        "p95_ms": 12.6139,
+        "p99_ms": 13.8108,
+        "average_fps": 106.83306837888207,
+        "method": "AutoNoVsync hidden window, update-to-update wall time, 8s warmup plus 30s pan/stroke/rolling. No screenshot readbacks during measurement.",
+        "run": 3,
+        "cpu_pct": 14.9,
+        "gpu_pct": 59,
+        "board_mib": 2074,
+        "game_mib": 847.6,
+        "gpu_c": 87
+      }
+    ],
+    "median": {
+      "average_fps": 105.321,
+      "p50_ms": 9.053,
+      "p95_ms": 12.614,
+      "p99_ms": 13.811,
+      "game_mib": 847.7
+    }
+  },
+  "bench16-before": {
+    "runs": [
+      {
+        "width": 1920,
+        "height": 1080,
+        "adapter": "NVIDIA GeForce RTX 3050 Laptop GPU",
+        "samples": 2771,
+        "p50_ms": 9.8162,
+        "p95_ms": 13.4018,
+        "p99_ms": 13.957,
+        "average_fps": 92.33903574920264,
+        "method": "AutoNoVsync hidden window, update-to-update wall time, 8s warmup plus 30s 16 balls, four 7.5s periods. No screenshot readbacks during measurement.",
+        "periods": {
+          "break": {
+            "average_fps": 107.30257612291354,
+            "p95_ms": 10.6048
+          },
+          "spread": {
+            "average_fps": 109.01457223641388,
+            "p95_ms": 9.9587
+          },
+          "overhead-break": {
+            "average_fps": 76.04132795480118,
+            "p95_ms": 13.7285
+          },
+          "overhead-spread": {
+            "average_fps": 76.99152909359373,
+            "p95_ms": 13.6331
+          }
+        },
+        "run": 1,
+        "cpu_pct": 11.3,
+        "gpu_pct": 69,
+        "board_mib": 2067,
+        "game_mib": 847.6,
+        "gpu_c": 87
+      },
+      {
+        "width": 1920,
+        "height": 1080,
+        "adapter": "NVIDIA GeForce RTX 3050 Laptop GPU",
+        "samples": 2738,
+        "p50_ms": 10.0557,
+        "p95_ms": 13.97,
+        "p99_ms": 14.6728,
+        "average_fps": 91.24193249946507,
+        "method": "AutoNoVsync hidden window, update-to-update wall time, 8s warmup plus 30s 16 balls, four 7.5s periods. No screenshot readbacks during measurement.",
+        "periods": {
+          "break": {
+            "average_fps": 108.22657809911782,
+            "p95_ms": 10.9754
+          },
+          "spread": {
+            "average_fps": 108.36857600278782,
+            "p95_ms": 10.2889
+          },
+          "overhead-break": {
+            "average_fps": 74.77200635777979,
+            "p95_ms": 14.0687
+          },
+          "overhead-spread": {
+            "average_fps": 73.59635256476692,
+            "p95_ms": 14.5483
+          }
+        },
+        "run": 2,
+        "cpu_pct": 12.35,
+        "gpu_pct": 64.5,
+        "board_mib": 2074,
+        "game_mib": 847.7,
+        "gpu_c": 87
+      },
+      {
+        "width": 1920,
+        "height": 1080,
+        "adapter": "NVIDIA GeForce RTX 3050 Laptop GPU",
+        "samples": 2706,
+        "p50_ms": 10.2062,
+        "p95_ms": 13.7854,
+        "p99_ms": 14.6327,
+        "average_fps": 90.15136784461627,
+        "method": "AutoNoVsync hidden window, update-to-update wall time, 8s warmup plus 30s 16 balls, four 7.5s periods. No screenshot readbacks during measurement.",
+        "periods": {
+          "break": {
+            "average_fps": 106.45371730785024,
+            "p95_ms": 10.5478
+          },
+          "spread": {
+            "average_fps": 104.4952552623159,
+            "p95_ms": 10.7822
+          },
+          "overhead-break": {
+            "average_fps": 75.49329164076252,
+            "p95_ms": 13.7765
+          },
+          "overhead-spread": {
+            "average_fps": 74.16297298667627,
+            "p95_ms": 14.4935
+          }
+        },
+        "run": 3,
+        "cpu_pct": 12.9,
+        "gpu_pct": 65,
+        "board_mib": 2074,
+        "game_mib": 847.7,
+        "gpu_c": 87
+      }
+    ],
+    "median": {
+      "average_fps": 91.242,
+      "p50_ms": 10.056,
+      "p95_ms": 13.785,
+      "p99_ms": 14.633,
+      "game_mib": 847.7
+    }
+  },
+  "bench16-after": {
+    "runs": [
+      {
+        "width": 1920,
+        "height": 1080,
+        "adapter": "NVIDIA GeForce RTX 3050 Laptop GPU",
+        "samples": 2680,
+        "p50_ms": 10.2172,
+        "p95_ms": 14.1375,
+        "p99_ms": 15.2612,
+        "average_fps": 89.29051436480474,
+        "method": "AutoNoVsync hidden window, update-to-update wall time, 8s warmup plus 30s 16 balls, four 7.5s periods. No screenshot readbacks during measurement.",
+        "periods": {
+          "break": {
+            "average_fps": 108.105348462128,
+            "p95_ms": 10.1851
+          },
+          "spread": {
+            "average_fps": 100.80737237916662,
+            "p95_ms": 11.4264
+          },
+          "overhead-break": {
+            "average_fps": 74.95063508881476,
+            "p95_ms": 14.1759
+          },
+          "overhead-spread": {
+            "average_fps": 73.319817069456,
+            "p95_ms": 14.9521
+          }
+        },
+        "run": 1,
+        "cpu_pct": 12.6,
+        "gpu_pct": 64.0,
+        "board_mib": 2067,
+        "game_mib": 847.6,
+        "gpu_c": 87
+      },
+      {
+        "width": 1920,
+        "height": 1080,
+        "adapter": "NVIDIA GeForce RTX 3050 Laptop GPU",
+        "samples": 2655,
+        "p50_ms": 10.5268,
+        "p95_ms": 14.0478,
+        "p99_ms": 14.88,
+        "average_fps": 88.45187863994484,
+        "method": "AutoNoVsync hidden window, update-to-update wall time, 8s warmup plus 30s 16 balls, four 7.5s periods. No screenshot readbacks during measurement.",
+        "periods": {
+          "break": {
+            "average_fps": 105.4957294276435,
+            "p95_ms": 10.7937
+          },
+          "spread": {
+            "average_fps": 101.15974172183013,
+            "p95_ms": 12.0355
+          },
+          "overhead-break": {
+            "average_fps": 73.44536653110109,
+            "p95_ms": 14.3875
+          },
+          "overhead-spread": {
+            "average_fps": 73.73263253793388,
+            "p95_ms": 14.3673
+          }
+        },
+        "run": 2,
+        "cpu_pct": 14.35,
+        "gpu_pct": 63.0,
+        "board_mib": 2074,
+        "game_mib": 847.7,
+        "gpu_c": 87
+      },
+      {
+        "width": 1920,
+        "height": 1080,
+        "adapter": "NVIDIA GeForce RTX 3050 Laptop GPU",
+        "samples": 2672,
+        "p50_ms": 10.0547,
+        "p95_ms": 14.4166,
+        "p99_ms": 15.4046,
+        "average_fps": 89.04925605295414,
+        "method": "AutoNoVsync hidden window, update-to-update wall time, 8s warmup plus 30s 16 balls, four 7.5s periods. No screenshot readbacks during measurement.",
+        "periods": {
+          "break": {
+            "average_fps": 107.34242139198611,
+            "p95_ms": 10.7269
+          },
+          "spread": {
+            "average_fps": 104.03583687794321,
+            "p95_ms": 11.192
+          },
+          "overhead-break": {
+            "average_fps": 72.68052732776486,
+            "p95_ms": 14.824
+          },
+          "overhead-spread": {
+            "average_fps": 72.12181019131309,
+            "p95_ms": 14.8741
+          }
+        },
+        "run": 3,
+        "cpu_pct": 12.2,
+        "gpu_pct": 64,
+        "board_mib": 2074,
+        "game_mib": 847.7,
+        "gpu_c": 87
+      }
+    ],
+    "median": {
+      "average_fps": 89.049,
+      "p50_ms": 10.217,
+      "p95_ms": 14.137,
+      "p99_ms": 15.261,
+      "game_mib": 847.7
+    }
+  }
+}

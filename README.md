@@ -14,6 +14,8 @@ cargo run --release
 
 也可以向程序传入内容清单的路径，例如 `cargo run --release -- assets/catalog.ron`。省略参数时，程序依次在当前目录、可执行文件所在目录和源码开发目录查找 `assets/catalog.ron`。分发时将 `target/release/billiards-desktop.exe` 和 `assets` 放在一起，复制资源时排除个人设置 `*.player.ron`。按 `F11` 可以在窗口和当前显示器的原生全屏之间切换。
 
+默认启用保色版 GT7。台呢、库布和木质库边沿用 TonyMcMapface，球、球杆、金属和球房使用 GT7 色调映射。启动前在 PowerShell 中设置 `$env:BILLIARDS_TONEMAP = 'tony'` 可恢复原版并跳过新增渲染步骤，设置 `$env:BILLIARDS_TONEMAP = 'gt7'` 可重新启用。详见[实机画面对照、性能与启动说明](docs/visual-review/gt7.md)。
+
 | 操作 | 输入 |
 | --- | --- |
 | 瞄准，调整视角高度 | 左右、前后移动鼠标 |

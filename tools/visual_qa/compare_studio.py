@@ -16,12 +16,14 @@ from statistics import median
 from run import TEMP, run_pass
 
 
-def compare_trajectories(folder):
+def compare_trajectories(folder, *, require_opening=False):
     """Flag differences in full-rack shots before comparing moving scenes."""
     checks = {}
     for name in ("opening", "repeat", "break"):
-        paths = [TEMP / f"studio-{v}" / f"{name}.bin" for v in ("before", "after")]
+        paths = [folder.parent / f"studio-{v}" / f"{name}.bin" for v in ("before", "after")]
         if not all(path.is_file() for path in paths):
+            if require_opening and name == "opening":
+                raise FileNotFoundError("Capture --modes opening for both builds before benchmarking")
             continue
         before, after = (path.read_bytes() for path in paths)
         stride = 16 * (11 * 4 + 1)
@@ -43,6 +45,8 @@ def compare_trajectories(folder):
             checks[name]["first_different_tick"] = first // stride + 1
         print(name, checks[name], flush=True)
     (folder / "trajectories.json").write_text(json.dumps(checks, indent=2), encoding="utf-8")
+    if require_opening and not all(c["matching"] for c in checks.values()):
+        raise RuntimeError("GT7 comparison changed the trajectory")
 
 
 @contextmanager
@@ -166,13 +170,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adapter", default="RTX 3050")
     parser.add_argument("--pairs", default=3, type=int)
+    parser.add_argument("--gt7", action="store_true", help="use GT7 review builds and verify activation")
     parser.add_argument("--modes", choices=["bench", "bench16"], nargs="+", default=["bench", "bench16"])
     args = parser.parse_args()
-    folder = TEMP / "studio-bench"
+    root = TEMP / "gt7" if args.gt7 else TEMP
+    folder = root / "studio-bench"
     folder.mkdir(exist_ok=True, parents=True)
-    compare_trajectories(folder)
+    compare_trajectories(folder, require_opening=args.gt7)
     executables = {
-        version: TEMP / f"studio-{version}-workspace" / "review.exe" for version in ("before", "after")
+        version: root / f"studio-{version}-workspace" / "review.exe" for version in ("before", "after")
     }
     for exe in executables.values():
         if not exe.exists():
@@ -193,6 +199,7 @@ def main():
                         mode,
                         args.adapter,
                         monitor=lambda p, series=samples: observe(p, sample_board, series),
+                        mapping=("gt7" if version == "after" else "before") if args.gt7 else None,
                     )
                     (out / "device.json").write_text(json.dumps(samples, indent=2))
                     filename = "perf-16.json" if mode == "bench16" else "perf.json"
@@ -213,7 +220,22 @@ def main():
                         key: round(median(r[key] for r in group["runs"]), 3)
                         for key in ("average_fps", "p50_ms", "p95_ms", "p99_ms")
                     }
+                    if args.gt7 and all(r["game_mib"] is not None for r in group["runs"]):
+                        group["median"]["game_mib"] = median(r["game_mib"] for r in group["runs"])
                     (folder / "summary.json").write_text(json.dumps(results, indent=2))
+    if args.gt7:
+        passed = True
+        for mode in args.modes:
+            old, new = (results[f"{mode}-{version}"]["median"] for version in ("before", "after"))
+            fps_loss = (1 - new["average_fps"] / old["average_fps"]) * 100
+            p95_cost = (new["p95_ms"] / old["p95_ms"] - 1) * 100
+            if "game_mib" not in new or "game_mib" not in old:
+                raise RuntimeError("WDDM process memory unavailable, cannot verify GT7 VRAM budget")
+            memory = new["game_mib"] - old["game_mib"]
+            print(f"{mode}: FPS loss {fps_loss:+.2f}%, P95 cost {p95_cost:+.2f}%, VRAM {memory:+.1f} MiB")
+            passed &= fps_loss <= 5 and p95_cost <= 5 and memory <= 20
+        if not passed:
+            raise SystemExit("GT7 performance budget exceeded. See " + str(folder / "summary.json"))
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ use billiards_domain::{Pocket, Point, RailProfile, TableSpec};
 use billiards_sim::pocket::PocketPath;
 
 use crate::{
+    hybrid_tonemapping::PreserveOriginalTonemapping,
     mesh::{SurfaceMesh, Tubes},
     shaders::{BaizeExtension, BaizeMaterial, ResinBallMaterial, polished_resin},
     studio::{ROOM_DIFFUSE as BALL_ROOM_DIFFUSE, ROOM_SPECULAR as BALL_ROOM_SPECULAR},
@@ -912,6 +913,7 @@ pub fn build_surface(
     // The forward shader evaluates chalk, contact and direct shadows together.
     commands.spawn((
         Name::new("Playing cloth"),
+        PreserveOriginalTonemapping,
         ChildOf(parent),
         Mesh3d(meshes.add(s.cloth.finish())),
         MeshMaterial3d(palette.cloth.clone()),
@@ -919,12 +921,21 @@ pub fn build_surface(
     ));
     commands.spawn((
         Name::new("Cushion noses"),
+        PreserveOriginalTonemapping,
         ChildOf(parent),
         Mesh3d(meshes.add(s.cushion.finish())),
         MeshMaterial3d(palette.cushion.clone()),
     ));
+    // Other objects also use walnut. Protect only the milled rail geometry.
+    commands.spawn((
+        Name::new("Milled timber rails"),
+        PreserveOriginalTonemapping,
+        ChildOf(parent),
+        Mesh3d(meshes.add(s.wood.finish())),
+        MeshMaterial3d(palette.walnut.clone()),
+        NotShadowCaster,
+    ));
     for (geometry, material, name) in [
-        (s.wood, &palette.walnut, "Milled timber rails"),
         (s.hide, &palette.hide, "Turned pocket hides"),
         (s.stitches, &palette.cord, "Linen binding on pocket flaps"),
         (s.stamp, &palette.hide, "Maker stamped into leather"),

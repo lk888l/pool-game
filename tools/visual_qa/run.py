@@ -217,7 +217,7 @@ def clear_outputs(output, mode):
         names = [take + suffix for take, _, _ in CLIPS[mode] for suffix in ("-*.rgba", "-*.png", ".webp")]
     elif mode == "calibrate":
         names = ["bank-*.rgba", "bank-*.png"]
-    elif mode in ("free", "spin", "switch", "racks"):
+    elif mode in ("free", "spin", "switch", "racks", "resize"):
         names = [f"{mode}-*.rgba", f"{mode}-*.png"]
     else:
         raise ValueError(mode)
@@ -276,17 +276,26 @@ def main():
     parser.add_argument("label", choices=["before", "after", "review", "control", "feel", "physics", "free", "spin", "racks", "stroke", "studio-before", "studio-after", "studio-test", "pockets", "pockets-test"])
     parser.add_argument(
         "--modes", nargs="+", default=MODES,
-        choices=(*MODES, "bench16", "break", "power", "follow", "opening", "repeat", "calibrate", "free", "racks", "spin", "spin-demo", "stroke", "switch", "replay"),
+        choices=(*MODES, "bench16", "break", "power", "follow", "opening", "repeat", "calibrate", "free", "racks", "spin", "spin-demo", "stroke", "switch", "replay", "resize"),
     )
     parser.add_argument("--keep-native", action="store_true", help="save unscaled, lossless PNG motion sequences")
     parser.add_argument("--quick-views", action="store_true", help="shorten pauses between stills during material development")
     parser.add_argument("--reuse-exe", action="store_true", help="rerun a previously prepared copy")
     parser.add_argument("--vsync", action="store_true", help="test game presentation in a separate <label>-vsync copy")
     parser.add_argument("--adapter", help="require a specific GPU name or substring")
+    parser.add_argument("--gt7", action="store_true", help="isolate GT7 captures and verify the actual mapping")
+    parser.add_argument("--mask", action="store_true", help="capture coverage from the existing GT7 review build")
     args = parser.parse_args()
+    if args.gt7 and args.label not in ("studio-before", "studio-after"):
+        parser.error("--gt7 requires studio-before or studio-after")
+    if args.mask:
+        if not args.gt7 or args.label != "studio-after" or not set(args.modes) <= {"views", "free"}:
+            parser.error("--mask requires --gt7 studio-after and --modes views and/or free")
+        args.reuse_exe = True
+    root = TEMP / "gt7" if args.gt7 else TEMP
     label = args.label + ("-vsync" if args.vsync else "")
-    work = TEMP / (label + "-workspace")
-    output = TEMP / label
+    work = root / (label + "-workspace")
+    output = root / ("studio-mask" if args.mask else label)
     work.mkdir(parents=True, exist_ok=True)
     output.mkdir(parents=True, exist_ok=True)
     suffix = ".exe" if os.name == "nt" else ""
@@ -308,7 +317,11 @@ def main():
             shutil.copy2(ROOT / "target/release" / (binary + suffix), exe)
             shutil.copytree(src / "assets", work / "assets", dirs_exist_ok=True)
     for mode in args.modes:
-        run_pass(exe, output, mode, args.adapter, args.keep_native, args.quick_views, vsync=args.vsync)
+        mapping = None
+        if args.gt7:
+            mapping = "before" if args.label == "studio-before" else ("mask" if args.mask else "gt7")
+        run_pass(exe, output, mode, args.adapter, args.keep_native, args.quick_views,
+                 vsync=args.vsync, mapping=mapping)
     if args.label == "physics" and {"opening", "repeat", "break"}.issubset(args.modes):
         reference = (output / "opening.bin").read_bytes()
         for name in ("repeat", "break"):
@@ -316,7 +329,7 @@ def main():
                 raise RuntimeError(f"Opening trajectory changed in {name}")
 
 
-def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=False, monitor=None, *, vsync=False):
+def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=False, monitor=None, *, vsync=False, mapping=None):
     work = exe.parent
     output.mkdir(parents=True, exist_ok=True)
     # C cycles save a profile. An earlier interrupted pass must not change initial settings.
@@ -330,6 +343,9 @@ def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=Fal
         BEVY_ASSET_ROOT=str(work),
         RUST_LOG="warn,bevy_render::renderer=info,billiards_visual_review=info",
     )
+    if mapping:
+        env["BILLIARDS_TONEMAP"] = {"mask": "gt7", "before": "tony"}.get(mapping, mapping)
+        env["BILLIARDS_QA_MASK"] = "1" if mapping == "mask" else "0"
     if adapter:
         env["WGPU_ADAPTER_NAME"] = adapter
     if quick_views and mode == "views":
@@ -351,13 +367,20 @@ def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=Fal
     text = log_path.read_text(encoding="utf-8", errors="replace")
     if result.returncode or re.search(r"\bERROR\b", text):
         raise RuntimeError(text[-4500:])
+    if mapping:
+        # A pre-GT7 baseline has no activation log. A new baseline must use
+        # the native bypass even if the application now defaults to GT7.
+        active = set(re.findall(r"BILLIARDS_TONEMAP active=(\w+)", text))
+        valid = active <= {"tony"} if mapping == "before" else active == {mapping}
+        if not valid or re.search(r"BILLIARDS_TONEMAP .*fallback", text):
+            raise RuntimeError("Required tone mapping did not remain active, see " + str(log_path))
     if adapter:
         chosen = re.search(r'AdapterInfo \{ name: "([^"]+)"', text)
         if not chosen or adapter.casefold() not in chosen.group(1).casefold():
             raise RuntimeError("requested GPU was unavailable, see " + str(log_path))
     if mode in ("bench", "bench16"):
         summarize(output, text, mode == "bench16", vsync=vsync)
-    elif mode not in ("opening", "repeat"):
+    elif mode not in ("opening", "repeat", "resize"):
         export_frames(output, mode, keep_native)
     if mode in ("break", "opening", "repeat", "power", "follow"):
         data = (output / (mode + ".bin")).read_bytes()

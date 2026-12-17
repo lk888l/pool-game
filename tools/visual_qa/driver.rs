@@ -837,6 +837,54 @@ fn input(
     mut exit: MessageWriter<AppExit>,
 ) {
     let dt = time.delta_secs();
+    if review.mode == "resize" {
+        use bevy::window::WindowMode;
+        keys.clear();
+        review.timer += dt;
+        if review.timer < if review.snapshots == 0 { 8. } else { 1. } {
+            return;
+        }
+        let size = window.0.resolution.physical_size();
+        match review.snapshots {
+            0 => window.0.resolution.set_physical_resolution(1280, 800),
+            1 | 3 | 6 => {
+                if review.snapshots == 1 {
+                    assert_eq!(size, UVec2::new(1280, 800));
+                } else if review.snapshots == 3 {
+                    assert!(matches!(window.0.mode, WindowMode::BorderlessFullscreen(_)));
+                } else {
+                    assert_eq!(window.0.mode, WindowMode::Windowed);
+                    assert_eq!(size, UVec2::new(1920, 1080));
+                }
+                let path = review
+                    .output
+                    .join(format!("resize-{}.png", review.snapshots));
+                commands.spawn(Screenshot::primary_window()).observe(
+                    move |shot: On<ScreenshotCaptured>| {
+                        let image = shot.image.clone().try_into_dynamic().unwrap().into_rgb8();
+                        assert_eq!(image.dimensions(), (size.x, size.y));
+                        let [r, g, b] = image.get_pixel(size.x / 3, 2 * size.y / 3).0;
+                        assert!(g > 70 && g.saturating_sub(r.max(b)) > 30, "missing cloth");
+                        image.save(&path).unwrap();
+                    },
+                );
+            }
+            2 | 4 => {
+                keys.reset(KeyCode::F11);
+                keys.press(KeyCode::F11);
+            }
+            5 => window.0.resolution.set_physical_resolution(1920, 1080),
+            _ => {
+                if review.output.join("resize-6.png").is_file() {
+                    exit.write(AppExit::Success);
+                }
+                return;
+            }
+        }
+        review.timer = 0.;
+        review.snapshots += 1;
+        return;
+    }
     review.full_size = window.0.resolution.physical_size() == UVec2::new(1920, 1080);
     if !review.full_size {
         // Never include minimized/small-window samples in the 1080p measurements.

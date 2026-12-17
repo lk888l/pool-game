@@ -24,7 +24,9 @@ figure{position:relative;margin:0;aspect-ratio:16/9;background:#080c0a;overflow:
 #frame:fullscreen figure{width:min(100vw,calc(100vh * 16 / 9));border-radius:0;outline:none}
 figure img{display:block;width:100%;height:100%;position:absolute;inset:0;pointer-events:none}
 #old{clip-path:inset(0 calc(100% - var(--cut)) 0 0)}
-input{width:100%;height:100%;position:absolute;inset:0;opacity:0;margin:0;cursor:ew-resize;touch-action:pan-y}
+#slider{width:100%;height:100%;position:absolute;inset:0;opacity:0;margin:0;cursor:ew-resize;touch-action:pan-y}
+#sequence:not([hidden]){display:flex;align-items:center;gap:10px;margin-top:12px;font-size:13px;color:var(--sage)}
+#tick{flex:1;accent-color:var(--sage)}#progress{min-width:8ch;text-align:right;font-variant-numeric:tabular-nums}
 figure:focus-within{outline:2px solid var(--sage)}
 #divider{position:absolute;top:0;height:100%;left:var(--cut);background:#f5f3e9;width:2px;transform:translateX(-1px);box-shadow:0 0 5px #0007;pointer-events:none}
 #divider::after{content:"‹  ›";color:#fff;font-size:22px;display:grid;place-content:center;width:42px;height:42px;position:absolute;left:1px;top:50%;transform:translate(-50%,-50%);background:#10251dd9;border:1px solid #fff;border-radius:50%}
@@ -50,6 +52,11 @@ footer p{margin:0;max-width:66%}.controls,.row{gap:6px}.controls button{min-widt
     <div id="divider"></div>
     <input aria-label="原版占画面的百分比" type="range" min="0" value="45" max="100" step="0.1" id="slider">
   </figure></div>
+  <div hidden id="sequence">
+    <label for="tick">逐帧对照</label>
+    <input id="tick" type="range" min="0" step="1">
+    <output for="tick" id="progress"></output>
+  </div>
   <div id="err" role="status"></div>
   <footer>
     <p id="caption"></p>
@@ -87,36 +94,75 @@ const shots = [
 ];
 const get=id=>document.getElementById(id);
 const items=get('views'),slider=get('slider');
+const hybrid=location.pathname.endsWith('/gt7.html');
 const base=location.pathname.includes('/tools/visual_qa/')?'../../target/visual-qa/':'';
+const newLabel=hybrid?'GT7 保色版':'写实版';
 // The portable review includes a movie and report. A source checkout only needs PNGs.
-get('movie').hidden=get('report').hidden=!!base;
+get('movie').hidden=get('report').hidden=!!base||hybrid;
+if(hybrid){
+ document.title=document.querySelector('h1').textContent='中式台球 · GT7 色调映射对照';
+ document.querySelector('.legend strong').textContent='左　TonyMcMapface';
+ document.querySelector('.legend b').textContent=newLabel+'　右';
+ shots.push(
+  ['side-vertical','中袋木纹','观察沿木纹分布的漆面高光和黄铜定位点。'],
+  ['corner-vertical','角袋俯视','观察库鼻、袋口和木沿的交界。'],
+  ['free-opening','杆后开球','比较瞄准时母球的反光和台呢颜色。'],
+  ['switch-10','视角切换','从杆后切换到正俯视开球，观察深红木沿和包布库鼻。',24],
+  ['pan-08','镜头横移','观察移动时木沿和台面的边缘。两次实时采集的时间可能略有偏差。',16],
+  ['roll-03','滚动近景','比较运动中球与台面的边缘。两次实时采集的时间可能略有偏差。',20],
+  ['replay-side-039','中袋慢放','逐帧检查进袋时球体与库鼻、袋口的交界。',138],
+  ['replay-corner-039','角袋慢放','对照回放中 10 号球和袋口的亮暗层次。',138]
+ );
+ const mask=document.createElement('a');
+ mask.id='mask';mask.target='_blank';mask.textContent='遮罩原图 ↗';
+ get('right').after(mask);
+}
 let index=0;
 function cut(){
  get('stage').style.setProperty('--cut',slider.value+'%');
  get('divider').hidden=+slider.value===0||+slider.value===100;
 }
+function showPair(file,title){
+ for (const [img,link,label] of [['old','left','before'],['fresh','right','after']]){
+   const url=base+'studio-'+label+'/'+file+'.png';
+   get(img).onerror=()=>get('err').textContent='缺少对照图片。请先使用验收工具抓取两套固定机位。';
+   get(img).alt=title+(label==='after'?newLabel:'原版');
+   get(link).href=get(img).src=url;
+ }
+}
 function change(i){
  index=(i+shots.length)%shots.length;
- const [file,title,caption]=shots[index];
+ const [file,title,caption,count]=shots[index];
  if (location.hash!=='#'+file) history.replaceState(null,'','#'+file);
  items.value=index;
  get('caption').textContent=caption;
  get('err').textContent='';
- [...get('nav').children].forEach((el,k)=>{
-   el.classList.toggle('current',k===index);
-   el.setAttribute('aria-pressed',String(k===index));
+ [...get('nav').children].forEach(el=>{
+   const selected=+el.dataset.view===index;
+   el.classList.toggle('current',selected);
+   el.setAttribute('aria-pressed',String(selected));
  });
- for (const [img,link,label] of [['old','left','before'],['fresh','right','after']]){
-   const url=base+'studio-'+label+'/'+file+'.png';
-   get(img).onerror=()=>get('err').textContent='缺少对照图片。请先使用验收工具抓取两套固定机位。';
-   get(img).alt=title+(label==='after'?'写实版':'原版');
-   get(link).href=get(img).src=url;
+ get('sequence').hidden=!count;
+ if(count){
+   const tick=get('tick'),start=file.split('-').pop();
+   tick.max=count-1;
+   tick.value=+start;
+   tick.oninput=()=>{
+     get('progress').value=(+tick.value+1)+' / '+count;
+     showPair(file.slice(0,-start.length)+tick.value.padStart(start.length,'0'),title);
+   };
+   tick.oninput();
+ }else showPair(file,title);
+ if(hybrid){
+   get('mask').hidden=!!count;
+   get('mask').href='studio-mask/'+file+'.png';
  }
 }
 shots.forEach(([file,title],i)=>{
  items.add(new Option(String(i+1).padStart(2,'0')+'　'+title,i));
- if(i<11){
+ if(i<11||(hybrid&&shots[i][3])){
   const b=document.createElement('button');
+  b.dataset.view=i;
   b.textContent=title;b.onclick=()=>change(i);get('nav').append(b);
  }
 });
@@ -139,7 +185,7 @@ document.addEventListener('keydown',event=>{
 slider.oninput=cut;
 function openCamera(){
  const id=shots.findIndex(([file])=>'#'+file===location.hash);
- change(id<0?1:id);
+ change(id<0?(hybrid?5:1):id);
 }
 addEventListener('hashchange',openCamera);
 cut();openCamera();
