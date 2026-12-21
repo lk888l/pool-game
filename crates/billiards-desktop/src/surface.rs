@@ -31,7 +31,7 @@ const SIDE_RAIL_RUN: f32 = 0.135;
 const CLOTH_RUN: f32 = 0.060;
 const FOOT_RUN: f32 = 0.017;
 const HIDE_LAP: f32 = 0.010;
-const ARC_STEPS: usize = 40;
+const ARC_STEPS: usize = 64;
 const BALL_POLISH_NORMAL: &str = "materials/ball-normal.ktx2";
 const BALL_POLISH_ORM: &str = "materials/ball-orm.ktx2";
 
@@ -139,7 +139,7 @@ impl Palette {
         };
         // The pressed hide is pale ivory in direct light. Use the same
         // multiplier on its roll and skirt to avoid a seam at the crown.
-        let ivory_hide = Color::linear_rgb(1.30, 1.31, 1.32);
+        let ivory_hide = Color::linear_rgb(2.10, 2.12, 2.16);
         Self {
             cushion: baize_materials.add(ExtendedMaterial {
                 base: StandardMaterial {
@@ -695,10 +695,8 @@ impl Surface {
         let rail_top = rail_height(ball_radius);
         let hide_top = rail_top - HIDE_RECESS;
         let [a, b] = pocket.capture.map(|p| point(p, bed));
-        let center = (a + b) * 0.5;
-        let radius = a.distance(b) * 0.5;
-        let tangent = (a - b).normalize();
-        let outward = point(pocket.outward, 0.);
+        let center = path.center + Vec3::Y * bed;
+        let (radius, tangent, outward) = (path.radius, path.tangent, path.outward);
         let directions: Vec<_> = (0..=ARC_STEPS)
             .map(|i| {
                 let t = PI * i as f32 / ARC_STEPS as f32;
@@ -712,13 +710,12 @@ impl Surface {
         let prev_normal =
             Vec3::Y.cross((a - point(previous.face[previous.face.len() - 2], bed)).normalize());
         let next_normal = Vec3::Y.cross((point(next.face[1], bed) - b).normalize());
-        let rolled_arc = |offset: f32, drop: f32, (jaw_offset, jaw_height): (f32, f32)| {
-            let height = hide_top - drop;
+        let rolled_arc = |offset: f32, height: f32, (jaw_offset, jaw_height): (f32, f32)| {
             directions
                 .iter()
                 .map(|&dir| {
                     let side = dir.dot(tangent);
-                    let blend = side.abs().powi(12);
+                    let blend = side.abs().powi(48);
                     let correction = if side > 0. {
                         prev_normal - tangent
                     } else {
@@ -745,19 +742,26 @@ impl Surface {
             lip,
             crown,
         ] = nose_rows(ball_radius);
-        let back = rolled_arc(0.0018, 0.0273, binding);
-        let top = rolled_arc(0.010, 0., crown);
+        let [hem, crest] = PocketPath::lining_heights(ball_radius);
+        let panel = |y, jaw| rolled_arc(path.lining_radius(y) - radius, y, jaw);
+        let back = rolled_arc(path.lining_radius(hem) - radius + 0.0007, hem, binding);
+        let turn = hide_top - crest;
+        let top = rolled_arc(0.008, hide_top, crown);
+        // Carry the actual impact surface up to a tight rolled lip. The
+        // lower edge turns underneath the lining, just above the first knots.
         self.lining.wrap(
             &[
                 &back,
-                &rolled_arc(0.0005, 0.0243, binding),
-                &rolled_arc(0.0001, 0.0203, under),
-                &rolled_arc(0., 0.0173, nose),
-                &rolled_arc(0.0014, 0.0088, face),
-                &rolled_arc(0.0026, 0.0058, shoulder),
-                &rolled_arc(0.0045, 0.0031, bevel),
-                &rolled_arc(0.0063, 0.0013, roll),
-                &rolled_arc(0.0082, 0.0003, lip),
+                &panel(hem + 0.0009, binding),
+                &panel(hem + 0.003, binding),
+                &panel(0.5 * (hem + crest), under),
+                &panel(crest - 0.004, nose),
+                &panel(crest - 0.0014, face),
+                &panel(crest, shoulder),
+                &rolled_arc(0.0002, crest + 0.33 * turn, bevel),
+                &rolled_arc(0.0012, crest + 0.70 * turn, roll),
+                &rolled_arc(0.0028, crest + 0.93 * turn, lip),
+                &rolled_arc(0.0045, hide_top, crown),
                 &top,
             ],
             |a, b| toward_well(a, b) + Vec3::Y * radius * 0.48,
@@ -875,8 +879,12 @@ pub fn build_surface(
     }
     let height = rail_height(table.ball_radius_m);
     let crown = table.height_m + height;
-    s.lining
-        .shade_well(crown - HIDE_RECESS, crown - LINING_DROP);
+    let [_, lip] = PocketPath::lining_heights(table.ball_radius_m);
+    s.lining.shade_well(
+        crown - HIDE_RECESS,
+        table.height_m + lip,
+        crown - LINING_DROP,
+    );
     // Only the narrow roll catches full light. The underside picks up light
     // from the cloth until the gap closes at the foot of the cushion.
     s.cushion.shade_by_height(|y| {
@@ -1229,6 +1237,38 @@ mod tests {
                 }
             }
             assert!(contacts > 0, "floating cushion on {}", rail.id);
+        }
+    }
+
+    #[test]
+    fn leather_follows_the_sloped_impact_surface_between_the_jaws() {
+        let table: TableSpec =
+            ron::from_str(include_str!("../../../assets/tables/chinese-nine-foot.ron")).unwrap();
+        let g = table.geometry();
+        let [hem, crest] = PocketPath::lining_heights(table.ball_radius_m);
+        for (i, pocket) in g.pockets.iter().enumerate() {
+            let mut s = Surface::default();
+            s.pocket(pocket, &g.rails[(i + 5) % 6], &g.rails[i], &table);
+            let path = PocketPath::new(&table, pocket);
+            let mesh = s.lining.finish();
+            let vertices = mesh
+                .attribute(Mesh::ATTRIBUTE_POSITION)
+                .unwrap()
+                .as_float3()
+                .unwrap();
+            for angle in [-PI / 4., 0., PI / 4.] {
+                let radial = path.outward * angle.cos() + path.tangent * angle.sin();
+                for y in [hem + 0.003, 0.5 * (hem + crest), crest] {
+                    let expected = path.center
+                        + radial * path.lining_radius(y)
+                        + Vec3::Y * (table.height_m + y);
+                    assert!(
+                        vertices
+                            .iter()
+                            .any(|&p| Vec3::from(p).distance(expected) < 1e-5)
+                    );
+                }
+            }
         }
     }
 

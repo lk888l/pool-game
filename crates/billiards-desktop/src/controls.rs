@@ -547,24 +547,24 @@ fn read_input(
     }
     controls.fine = fine && !stroking;
     let cue = settings.cue();
-    let cloth_limit = session.setup().cloth.max_speed_mps;
+    let speed_limit = settings.speed_limit(session.setup().cloth.max_speed_mps);
     let tip = controls.tip;
     let speed = if let Some(stroke) = &mut controls.stroke {
         // Bevy reports ordered deltas without per-packet timestamps. Share the
         // real frame duration between them, stopping at the first contact.
         let step = time.delta_secs() / stroke_frame.count as f32;
         let hit = if ignore_motion {
-            stroke.advance(0., time.delta_secs(), cue, cloth_limit)
+            stroke.advance(0., time.delta_secs(), cue, speed_limit)
         } else {
             stroke_frame
                 .packets
                 .iter()
-                .find_map(|dy| stroke.advance(dy * aim.stroke_scale, step, cue, cloth_limit))
+                .find_map(|dy| stroke.advance(dy * aim.stroke_scale, step, cue, speed_limit))
         };
         hit.map(|speed| speed * tip.speed_factor(session.setup().table.ball_mass_kg))
     } else if !stroking && test_stroke {
         // Repeatable reference strokes for comparing settings after a reset.
-        Some(cloth_limit.min(if shift { cue.hard_test_mps() } else { 2.0 }))
+        Some(speed_limit.min(if shift { cue.hard_test_mps() } else { 2.0 }))
     } else if !stroking {
         let angles = controls.filter.advance(delta, time.delta_secs(), aim, fine);
         controls.yaw += angles.x;
@@ -623,7 +623,7 @@ fn read_input(
 mod tests {
     use super::*;
 
-    use crate::settings::CueKind;
+    use crate::settings::{CueKind, CueSpeeds};
 
     struct Player {
         app: App,
@@ -1889,7 +1889,8 @@ mod tests {
 
     #[test]
     fn long_strokes_add_power_but_short_touches_and_table_limits_still_work() {
-        let strike = |cue: CueKind, pull: f32, hand_speed: f32, fps: f32, limit: f32| {
+        let strike = |cue: CueKind, pull: f32, hand_speed: f32, fps: f32, cloth_limit: f32| {
+            let limit = CueSpeeds::default().limit(cue, cloth_limit);
             let dt = 1. / fps;
             let mut stroke = Stroke::default();
             assert!(stroke.advance(pull, dt, cue, limit).is_none());
@@ -1918,6 +1919,27 @@ mod tests {
             assert!((hard - 10.98).abs() < 1e-5);
             assert_eq!(strike(CueKind::Break, 400., 4000., fps, 12.).1, 12.);
             assert_eq!(strike(CueKind::Break, 400., 4000., fps, 3.5).1, 3.5);
+        }
+    }
+
+    #[test]
+    fn manual_and_test_shots_use_the_active_cues_saved_speed_limit() {
+        use KeyCode::*;
+        let mut player = Player::new();
+        let path = std::env::temp_dir().join(format!("pool-cue-speeds-{}.ron", std::process::id()));
+        let profile = path.with_extension("player.ron");
+        std::fs::write(&profile, "(cue_speeds_mps: {Chinese: 8.0, Break: 1.5})").unwrap();
+        player.app.insert_resource(Settings::load(&path));
+        std::fs::remove_file(profile).unwrap();
+
+        player.frame(&[KeyS], false, Vec2::Y * 400.);
+        player.held_motion(Vec2::NEG_Y * 400.);
+        assert_eq!(player.controls().last_shot.unwrap().speed_mps, 8.);
+
+        for keys in [&[KeyB, KeyT][..], &[KeyB, KeyT, ShiftLeft]] {
+            player.reset_layout();
+            player.frame(keys, false, Vec2::ZERO);
+            assert_eq!(player.controls().last_shot.unwrap().speed_mps, 1.5);
         }
     }
 

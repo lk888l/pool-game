@@ -10,7 +10,9 @@ use billiards_domain::{ClothSpec, ShotCommand};
 use billiards_game::Session;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Component)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Component,
+)]
 pub enum CueKind {
     #[default]
     Chinese,
@@ -57,10 +59,6 @@ impl CueKind {
         if self == Self::Break { 0.55 } else { 0.45 }
     }
 
-    pub fn speed_limit(self, cloth_limit: f32) -> f32 {
-        cloth_limit.min(if self == Self::Break { 12.0 } else { 6.5 })
-    }
-
     pub fn hard_test_mps(self) -> f32 {
         if self == Self::Break { 11.0 } else { 4.5 }
     }
@@ -69,6 +67,30 @@ impl CueKind {
     /// over 30 degrees, enough for the full permitted contact circle.
     pub fn crown_radius(self) -> f32 {
         1.8 * self.tip_mm() * 0.0005
+    }
+}
+
+/// Only edited cues need entries. Keep their limits when switching to a slower cloth.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CueSpeeds(BTreeMap<CueKind, f32>);
+
+impl CueSpeeds {
+    pub fn limit(&self, cue: CueKind, cloth_limit: f32) -> f32 {
+        let default = if cue == CueKind::Break { 12.0 } else { 6.5 };
+        self.0
+            .get(&cue)
+            .copied()
+            .unwrap_or(default)
+            .min(cloth_limit)
+    }
+
+    pub fn set(&mut self, cue: CueKind, speed_mps: f32) {
+        self.0.insert(cue, speed_mps);
+    }
+
+    fn valid(&self) -> bool {
+        self.0.values().all(|s| s.is_finite() && *s > 0.)
     }
 }
 
@@ -100,6 +122,7 @@ impl Default for Aim {
 #[serde(default, deny_unknown_fields)]
 struct Preferences {
     cue: CueKind,
+    cue_speeds_mps: CueSpeeds,
     aim: Aim,
     cloths: BTreeMap<String, ClothSpec>,
 }
@@ -113,6 +136,7 @@ impl Preferences {
             && (0.0..=60.0).contains(&a.smoothing_ms)
             && (0.25..=2.0).contains(&a.stroke_scale)
             && (0.0..=ShotCommand::MAX_SQUIRT_SCALE).contains(&a.squirt_scale)
+            && self.cue_speeds_mps.valid()
             && self
                 .cloths
                 .iter()
@@ -147,6 +171,7 @@ impl Preferences {
 
 pub struct Draft {
     pub cue: CueKind,
+    pub cue_speeds_mps: CueSpeeds,
     pub aim: Aim,
     pub cloth: ClothSpec,
     pub page: usize,
@@ -218,6 +243,10 @@ impl Settings {
         self.saved.aim
     }
 
+    pub fn speed_limit(&self, cloth_limit: f32) -> f32 {
+        self.saved.cue_speeds_mps.limit(self.cue(), cloth_limit)
+    }
+
     pub fn cycle_cue(&mut self) {
         self.quick_break = QuickBreak::Off;
         self.saved.cue = self.saved.cue.next();
@@ -237,6 +266,7 @@ impl Settings {
     pub fn open(&mut self, session: &Session) {
         self.draft = Some(Draft {
             cue: self.saved.cue,
+            cue_speeds_mps: self.saved.cue_speeds_mps.clone(),
             aim: self.saved.aim,
             cloth: session.setup().cloth.clone(),
             page: 0,
@@ -254,6 +284,7 @@ impl Settings {
             return;
         }
         self.saved.cue = draft.cue;
+        self.saved.cue_speeds_mps = draft.cue_speeds_mps;
         self.quick_break = QuickBreak::Off;
         self.saved.aim = draft.aim;
         if draft.cloth == session.original_cloth() {
@@ -321,6 +352,10 @@ mod tests {
         assert_eq!(legacy.aim.squirt_scale, 1.);
         assert_eq!(legacy.aim.stroke_scale, 1.4);
         assert_eq!(legacy.cue, CueKind::Snooker);
+        for cue in CueKind::ALL {
+            let expected = if cue == CueKind::Break { 12. } else { 6.5 };
+            assert_eq!(legacy.cue_speeds_mps.limit(cue, 15.), expected);
+        }
         let cloth: ClothSpec =
             ron::from_str(include_str!("../../../assets/cloths/chinese-cloth.ron")).unwrap();
         prefs.cloths.insert(cloth.id.clone(), cloth);
@@ -333,6 +368,10 @@ mod tests {
         assert!(Preferences::read(&path).is_err());
         fs::write(&path, "(aim: (yaw_mrad: NaN))").unwrap();
         assert!(Preferences::read(&path).is_err());
+        for invalid in ["0.0", "-1.0", "NaN", "inf"] {
+            fs::write(&path, format!("(cue_speeds_mps: {{Break: {invalid}}})")).unwrap();
+            assert!(Preferences::read(&path).is_err());
+        }
         fs::remove_file(&path).unwrap();
     }
 }

@@ -36,15 +36,14 @@ fn basket(path: &PocketPath, pocket: &Pocket, bed: f32, back: &[Vec3], close: bo
     // At table scale a strand covers about one pixel. Keep all knots and
     // openings, but omit the individual plies and correct for the square tube.
     let samples_per_row = if close { 6 } else { 1 };
-    let yarn = path.ball_radius * if close { 0.049 } else { 0.057 };
+    let yarn = path.ball_radius * if close { 0.053 } else { 0.061 };
     let lace = |phase: f32, t: f32| {
         let upper = binding(pocket, back, bed, phase);
         let (sin, cos) = (phase * TAU).sin_cos();
         let radial = path.outward * sin + path.tangent * cos;
         let (center, radius) = path.section(t);
-        let spread = (1. - t / 0.54).clamp(0., 1.);
         let offset = (upper - height - path.center - radial * path.radius).with_y(0.);
-        let p = height + center + radial * (radius + yarn) + offset * spread * spread;
+        let p = height + center + radial * (radius + yarn) + offset * path.binding_weight(t);
         p.with_y(p.y + (upper.y - bed) * (1. - t))
     };
 
@@ -65,13 +64,33 @@ fn basket(path: &PocketPath, pocket: &Pocket, bed: f32, back: &[Vec3], close: bo
                 let at = point
                     + radial * (yarn * 0.76 * twist)
                     + Vec3::Y * (yarn * s * direction * knot);
-                let light = (1.35 + 0.50 * (t * 5.).min(1.)) * (1. - 0.25 * knot);
+                let light = (2.20 - 0.35 * (t * 4.).min(1.)) * (1. - 0.22 * knot);
                 samples.push((at, yarn * (1. + 0.24 * knot), light));
             }
             if close {
                 mesh.cotton(&samples);
             } else {
                 mesh.strand(&samples, 4);
+            }
+        }
+    }
+    // Short diagonal turns bind each pair of crossing cords. The crossings
+    // move half a mesh horizontally on alternate rows.
+    if close {
+        for row in 1..ROWS {
+            let t = row as f32 / ROWS as f32;
+            for i in 0..KNOTS {
+                let phase = (i as f32 + 0.5 * row as f32) / KNOTS as f32;
+                let p = lace(phase, t);
+                let out = (p - height - path.section(t).0).with_y(0.).normalize();
+                let side = Vec3::Y.cross(out);
+                let turn: [_; 11] = std::array::from_fn(|j| {
+                    let u = j as f32 / 10. - 0.5;
+                    let (s, c) = (u * TAU).sin_cos();
+                    let wrap = out * (c * 1.55) + side * s + Vec3::Y * (1.45 * u + 0.48 * s);
+                    (p + wrap * yarn, yarn * 0.72, 1.65)
+                });
+                mesh.strand(&turn, 5);
             }
         }
     }
@@ -100,6 +119,39 @@ fn basket(path: &PocketPath, pocket: &Pocket, bed: f32, back: &[Vec3], close: bo
 }
 
 impl Surface {
+    /// Five flat linen ties thread through slots in the inclined back panel.
+    /// Each end turns into the leather, leaving a narrow shadow between ties.
+    fn pocket_lacing(&mut self, path: &PocketPath, bed: f32) {
+        let [hem, crest] = PocketPath::lining_heights(path.ball_radius);
+        let center = path.center + Vec3::Y * bed;
+        for i in -2..=2 {
+            let row = |height: f32, thickness: f32| {
+                let y = hem.lerp(crest, height);
+                std::array::from_fn::<_, 13, _>(|j| {
+                    // Cluster the samples at the slots so the tie turns sharply.
+                    let u = -0.5 * (j as f32 * TAU / 24.).cos();
+                    let (s, c) = ((i as f32 + u * 0.98) * 0.36).sin_cos();
+                    let radial = path.outward * c + path.tangent * s;
+                    let rise = if j == 0 || j == 12 {
+                        -0.00045
+                    } else {
+                        thickness
+                    };
+                    center + radial * (path.lining_radius(y) - rise) + Vec3::Y * y
+                })
+            };
+            self.stitches.wrap(
+                &[
+                    &row(0.26, -0.0001),
+                    &row(0.28, 0.00045),
+                    &row(0.41, 0.00045),
+                    &row(0.43, -0.0001),
+                ],
+                |a, b| (center - (a + b) * 0.5).with_y(0.),
+            );
+        }
+    }
+
     pub(super) fn pocket_hardware(
         &mut self,
         path: PocketPath,
@@ -117,9 +169,7 @@ impl Surface {
             basket(&path, pocket, bed, back, true),
             basket(&path, pocket, bed, back, false),
         ));
-        // Inner binding above the top knots.
-        let edge: Vec<_> = back.iter().map(|p| *p + Vec3::Y * 0.0013).collect();
-        self.collar.tube(&edge, 0.00175);
+        self.pocket_lacing(&path, bed);
         // Fold the leather around the wooden backing so the free camera
         // cannot see through the rear face of the skirt inside the net.
         let crown = bed + rail_height(r);
@@ -289,7 +339,7 @@ impl Net {
                 let mut value = light;
                 for &center in &nearby {
                     let d = Vec3::from(p).distance_squared(center) / (r * r);
-                    value *= 0.56 + 0.44 * ((d - 1.) / 2.7).clamp(0., 1.);
+                    value *= 0.32 + 0.68 * ((d - 1.) / 2.7).clamp(0., 1.);
                 }
                 *c = [value, value, value, 1.];
             }

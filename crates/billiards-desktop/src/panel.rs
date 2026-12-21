@@ -11,6 +11,7 @@ use crate::{
 enum Field {
     Scalar(fn(&mut Draft) -> &mut f32),
     BallGrip,
+    CueSpeed(CueKind),
 }
 
 struct Slider {
@@ -27,16 +28,25 @@ impl Slider {
             Field::Scalar(field) => *field(d),
             Field::BallGrip if d.cloth.ball_friction == BallFriction::Frictionless => 0.0,
             Field::BallGrip => d.cloth.ball_friction_scale,
+            Field::CueSpeed(cue) => d.cue_speeds_mps.limit(cue, d.cloth.max_speed_mps),
         }
     }
 
     fn change(&self, d: &mut Draft, value: f32) {
-        let rounded = ((value / self.step).round() * self.step).clamp(self.min, self.max);
+        let rounded = if value >= self.max {
+            self.max
+        } else {
+            ((value / self.step).round() * self.step).clamp(self.min, self.max)
+        };
         match self.field {
             Field::Scalar(field) => *field(d) = rounded,
             Field::BallGrip => {
                 d.cloth.ball_friction = BallFriction::Alciatore;
                 d.cloth.ball_friction_scale = rounded;
+            }
+            Field::CueSpeed(cue) => {
+                d.cue_speeds_mps.set(cue, rounded);
+                return;
             }
         }
         // Preserve valid ordering even for custom catalogs with wider bounds.
@@ -49,6 +59,9 @@ impl Slider {
     }
 
     fn fraction(&self, value: f32) -> f32 {
+        if self.min == self.max {
+            return 1.;
+        }
         ((value - self.min) / (self.max - self.min)).clamp(0., 1.)
     }
 }
@@ -188,6 +201,18 @@ const PAGES: [&[Slider]; 3] = [
     ],
 ];
 
+const CUE_PAGE: usize = PAGES.len();
+
+fn cue_sliders(cloth_limit: f32) -> [Slider; CueKind::ALL.len()] {
+    CueKind::ALL.map(|cue| Slider {
+        label: [cue.name(true), cue.name(false)],
+        min: 0.1_f32.min(cloth_limit),
+        max: cloth_limit,
+        step: 0.1,
+        field: Field::CueSpeed(cue),
+    })
+}
+
 #[derive(Component, Clone, Copy, PartialEq)]
 pub enum Action {
     Page(usize),
@@ -292,6 +317,7 @@ pub fn spawn(commands: &mut Commands, lang: &Language, font: impl Fn(f32, FontWe
                     lang.text("碰撞", "Impact"),
                     lang.text("台面与球速", "Cloth & speed"),
                     lang.text("鼠标与出杆", "Mouse & cue"),
+                    lang.text("球杆参数", "Cues"),
                 ]
                 .into_iter()
                 .enumerate()
@@ -439,26 +465,34 @@ pub fn input(
         return;
     }
     let d = settings.draft.as_mut().unwrap();
+    let previous_cue = d.cue;
     if clicked == Some(Action::Reset) || keys.just_pressed(KeyCode::Home) {
         d.cloth = session.original_cloth();
         d.aim = default();
         d.cue = default();
+        d.cue_speeds_mps = default();
     }
     if let Some(Action::Cue(kind)) = clicked {
         d.cue = kind;
     } else if keys.just_pressed(KeyCode::KeyC) {
         d.cue = d.cue.next();
     }
-    if let Some(Action::Page(page)) = clicked {
+    let next_page = match clicked {
+        Some(Action::Page(page)) => Some(page),
+        _ if keys.just_pressed(KeyCode::Tab) => Some((d.page + 1) % (CUE_PAGE + 1)),
+        _ => None,
+    };
+    if let Some(page) = next_page {
         d.page = page;
         d.row = 0;
         d.dragging = None;
-    } else if keys.just_pressed(KeyCode::Tab) {
-        d.page = (d.page + 1) % PAGES.len();
-        d.row = 0;
+    }
+    if d.page == CUE_PAGE && (next_page.is_some() || d.cue != previous_cue) {
+        d.row = CueKind::ALL.iter().position(|&cue| cue == d.cue).unwrap();
         d.dragging = None;
     }
-    let page = PAGES[d.page];
+    let cues = cue_sliders(d.cloth.max_speed_mps);
+    let page = PAGES.get(d.page).copied().unwrap_or(&cues);
     if keys.just_pressed(KeyCode::ArrowDown) {
         d.row = (d.row + 1) % page.len();
     } else if keys.just_pressed(KeyCode::ArrowUp) {
@@ -513,7 +547,8 @@ pub fn refresh(
         }
         return;
     };
-    let page = PAGES[d.page];
+    let cues = cue_sliders(d.cloth.max_speed_mps);
+    let page = PAGES.get(d.page).copied().unwrap_or(&cues);
     for (part, mut node) in &mut parts {
         match *part {
             Part::Root => node.display = Display::Flex,
@@ -564,6 +599,12 @@ pub fn refresh(
                 };
                 format!("{:.*}", precision, page[i].value(d))
             }
+            Caption::Summary if d.page == CUE_PAGE => format!(
+                "{} (m/s)   ·   {} {:.2} m/s",
+                lang.text("最大击球杆速", "Max cue speed"),
+                lang.text("台呢上限", "Cloth limit"),
+                d.cloth.max_speed_mps
+            ),
             Caption::Summary if d.page == 0 => format!(
                 "{}  {:.3}   /   {}  {:.3}",
                 lang.text("重碰库回弹", "Hard rail"),
@@ -615,6 +656,7 @@ mod tests {
     fn slider_limits_remain_valid_for_saved_settings_and_old_frictionless_tables() {
         let mut draft = Draft {
             cue: CueKind::Chinese,
+            cue_speeds_mps: default(),
             cloth: ron::from_str(include_str!("../../../assets/cloths/chinese-cloth.ron")).unwrap(),
             aim: default(),
             page: 0,
@@ -633,12 +675,37 @@ mod tests {
         let next = spin.value(&mut draft) + spin.step;
         spin.change(&mut draft, next);
         assert_eq!(draft.cloth.spin_decel_rad_s2, 0.2);
+        let cues = cue_sliders(draft.cloth.max_speed_mps);
         for high in [true, false] {
-            for slider in PAGES.into_iter().flatten() {
+            for slider in PAGES.into_iter().flatten().chain(&cues) {
                 let endpoint = if high { slider.max } else { slider.min };
                 slider.change(&mut draft, endpoint);
                 assert!((slider.value(&mut draft) - endpoint).abs() < 1e-5);
                 draft.cloth.validate().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn cue_sliders_edit_independent_limits_without_overwriting_them_on_a_slower_table() {
+        let mut d = Draft {
+            cue: CueKind::American,
+            cue_speeds_mps: default(),
+            cloth: ron::from_str(include_str!("../../../assets/cloths/chinese-cloth.ron")).unwrap(),
+            aim: default(),
+            page: CUE_PAGE,
+            row: 0,
+            dragging: None,
+        };
+        let limits = [7.5, 5.0, 8.0, 10.0];
+        for (slider, speed) in cue_sliders(d.cloth.max_speed_mps).iter().zip(limits) {
+            slider.change(&mut d, speed);
+        }
+        assert_eq!(d.cue, CueKind::American);
+        for cap in [4.25, 12.] {
+            d.cloth.max_speed_mps = cap;
+            for (cue, speed) in CueKind::ALL.into_iter().zip(limits) {
+                assert_eq!(d.cue_speeds_mps.limit(cue, cap), speed.min(cap));
             }
         }
     }
@@ -724,10 +791,19 @@ mod tests {
         key(&mut app, KeyCode::Tab);
         key(&mut app, KeyCode::ArrowUp);
         key(&mut app, KeyCode::ArrowRight);
+        key(&mut app, KeyCode::Tab);
+        key(&mut app, KeyCode::ArrowLeft); // Selected snooker cue
+        key(&mut app, KeyCode::ArrowUp);
+        key(&mut app, KeyCode::ArrowUp);
+        key(&mut app, KeyCode::ArrowLeft); // Break cue
         key(&mut app, KeyCode::F2);
         assert!((read(&app) - 0.625).abs() < 1e-6);
-        let saved = Settings::load(&path);
+        let mut saved = Settings::load(&path);
         assert_eq!(saved.cue(), CueKind::Snooker);
+        assert!((saved.speed_limit(12.) - 6.4).abs() < 1e-6);
+        saved.toggle_break();
+        assert!((saved.speed_limit(12.) - 11.9).abs() < 1e-6);
+        saved.toggle_break();
         assert!((saved.aim().squirt_scale - 1.05).abs() < 1e-6);
         app.insert_resource(saved);
         app.world_mut().resource_mut::<Session>().reset();
@@ -738,12 +814,19 @@ mod tests {
         assert!((cloth.rail_roll_loss_scale - 0.95).abs() < 1e-6);
         key(&mut app, KeyCode::F2);
         key(&mut app, KeyCode::Home);
+        key(&mut app, KeyCode::Escape);
+        assert!((app.world().resource::<Settings>().speed_limit(12.) - 6.4).abs() < 1e-6);
+        key(&mut app, KeyCode::F2);
+        key(&mut app, KeyCode::Home);
         key(&mut app, KeyCode::Enter);
         assert_eq!(read(&app), original);
         let cloth = &app.world().resource::<Session>().setup().cloth;
         assert_eq!(cloth.rail_roll_loss_scale, 1.0);
-        assert_eq!(Settings::load(&path).cue(), CueKind::Chinese);
-        assert_eq!(Settings::load(&path).aim().squirt_scale, 1.);
+        let mut reset = Settings::load(&path);
+        assert_eq!(reset.cue(), CueKind::Chinese);
+        assert_eq!(reset.aim().squirt_scale, 1.);
+        reset.toggle_break();
+        assert_eq!(reset.speed_limit(12.), 12.);
         std::fs::remove_file(path.with_extension("player.ron")).unwrap();
     }
 }

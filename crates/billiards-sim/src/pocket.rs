@@ -14,6 +14,9 @@ const CAPACITY: usize = 6;
 // The compressible edge can support a ball resting a fraction of a millimetre
 // beyond the cloth. Once handed off, it must stay on the falling side of the arc.
 const EDGE_TOLERANCE: f32 = 0.0005;
+// The leather rolls over the top of the iron and recedes towards the laces.
+// This is the radial run per metre of drop on its inside face.
+const LINING_SLOPE: f32 = 0.15;
 
 /// Common dimensions for the cloth cut, bag, outlet and curved ball return.
 #[derive(Clone, Copy, Debug)]
@@ -77,6 +80,53 @@ impl PocketPath {
             widest.lerp(self.neck_radius, ease((t - 0.45) / 0.55))
         };
         (center, radius)
+    }
+
+    /// Heights above the bed of the bottom binding and the turned leather lip.
+    pub fn lining_heights(ball_radius: f32) -> [f32; 2] {
+        [0.38, 1.15].map(|h| h * ball_radius)
+    }
+
+    /// Inside of the sloping back panel between the binding and lip.
+    pub fn lining_radius(&self, height: f32) -> f32 {
+        self.radius + (Self::lining_heights(self.ball_radius)[1] - height) * LINING_SLOPE
+    }
+
+    /// How much of the shape at the binding remains at a given net depth.
+    pub fn binding_weight(&self, t: f32) -> f32 {
+        (1. - t / 0.54).clamp(0., 1.).powi(2)
+    }
+
+    // The lowest contact on the inclined panel is still above the equator.
+    fn lining_exit(&self) -> f32 {
+        Self::lining_heights(self.ball_radius)[0]
+            - self.ball_radius * LINING_SLOPE / LINING_SLOPE.hypot(1.)
+    }
+
+    // Offset the panel along its normal by one ball radius.
+    fn back_clearance(&self, y: f32) -> f32 {
+        self.lining_radius(y) - self.ball_radius * LINING_SLOPE.hypot(1.)
+    }
+
+    // The front of the D follows the slate at the bed, then rounds out
+    // towards the outlet. Above the bed only a slice of the ball meets it.
+    fn bag_wall(&self, at: Vec3, t: f32) -> (Vec3, f32) {
+        let r = self.ball_radius;
+        let (center, radius) = self.section(t);
+        let weight = self.binding_weight(t);
+        let slice = (r * r - at.y.max(0.).powi(2)).max(0.).sqrt();
+        let length =
+            (self.depth + self.shelf.sag - self.shelf.half_width).max(0.) * weight + (r - slice);
+        let rel = (at - center).with_y(0.);
+        let along = rel.dot(self.outward).clamp(-length, 0.);
+        let radial = rel - self.outward * along;
+        let distance = radial.length();
+        let normal = -radial.normalize_or_zero();
+        let flare = self.back_clearance(self.lining_exit()) - (self.radius - r);
+        let width = (self.shelf.half_width - self.radius) * (-along / self.depth).min(1.);
+        let back = (-normal.dot(self.outward) * 3.).clamp(0., 1.);
+        let clearance = (radius - r + width.lerp(flare, back) * weight).max(0.);
+        (normal, distance - clearance)
     }
 
     pub fn rail_length(&self) -> f32 {
@@ -255,7 +305,8 @@ impl ReturnedBall {
         matches!(self.motion, Motion::Parked { .. })
     }
 
-    pub(super) fn enter(id: BallId, pocket: usize, ball: &BallState, r: f32) -> Self {
+    pub(super) fn enter(id: BallId, pocket: usize, ball: &BallState, path: &PocketPath) -> Self {
+        let r = path.ball_radius;
         let previous = BallPose {
             position: horizontal(ball.previous_position).with_y(r),
             rotation: Quat::from_array(ball.previous_rotation),
@@ -264,7 +315,7 @@ impl ReturnedBall {
             position: horizontal(ball.position).with_y(r),
             rotation: Quat::from_array(ball.rotation),
         };
-        Self {
+        let mut returned = Self {
             id,
             pocket,
             previous,
@@ -272,11 +323,66 @@ impl ReturnedBall {
             velocity: horizontal(ball.velocity),
             spin: Vec3::from_array(ball.angular_velocity),
             motion: Motion::Falling,
-        }
+        };
+        // A hard shot can clear the jaws and reach the leather in the same
+        // cloth tick. Never publish the unconstrained endpoint to the replay.
+        returned.hit_lining(path, DT);
+        returned
     }
 }
 
 impl ReturnedBall {
+    // Sweep the last part of the incoming flight against the rear half of
+    // the lining. Use the outgoing velocity from any earlier jaw collision.
+    fn hit_lining(&mut self, path: &PocketPath, dt: f32) {
+        let rel = self.pose.position - path.center;
+        let beyond = |p: Vec3| {
+            p.dot(path.outward) >= 0. && p.xz().length_squared() > path.back_clearance(p.y).powi(2)
+        };
+        if !beyond(rel) {
+            return;
+        }
+        // Search backwards from the penetrated endpoint. At 12 m/s even a
+        // full 240 Hz tick is resolved to less than 0.013 mm in 12 halvings.
+        let (mut tail, mut hi) = (0., dt);
+        for _ in 0..12 {
+            let t = (tail + hi) * 0.5;
+            if beyond(rel - self.velocity * t) {
+                tail = t;
+            } else {
+                hi = t;
+            }
+        }
+        let hit = rel - self.velocity * tail;
+        let radial = hit.with_y(0.).normalize();
+        let normal = -(radial + Vec3::Y * LINING_SLOPE).normalize();
+        if self.velocity.dot(normal) >= 0. {
+            // A neighbouring ball can push a separating ball into the wall.
+            // Only restore clearance, without rewinding its free flight.
+            let direction = rel.with_y(0.).normalize();
+            self.pose.position =
+                (path.center + direction * path.back_clearance(rel.y)).with_y(rel.y);
+            return;
+        }
+        self.pose.position = (path.center + radial * path.back_clearance(hit.y)).with_y(hit.y);
+        let spin = self.spin;
+        // The overhang directs the impulse down. Leather wrapped around the
+        // ball springs back slightly in shear too. Leaving the full tangent
+        // velocity here would send a hard cut around the rim.
+        let speed = self.velocity.xz().length();
+        let rebound = 0.18 / (1. + 0.5 * speed);
+        self.contact(normal, path.ball_radius, rebound, 0.055);
+        let tangent = Vec3::Y.cross(radial);
+        let shear = self.velocity.dot(tangent);
+        self.velocity -= tangent * (shear * (1. + rebound));
+        self.spin *= 1. - 0.48 * speed / (0.30 + speed);
+        self.pose.position += self.velocity * tail;
+        self.pose.rotation = (Quat::from_scaled_axis(self.spin * tail)
+            * Quat::from_scaled_axis(-spin * tail)
+            * self.pose.rotation)
+            .normalize();
+    }
+
     // Impulse per unit mass for a solid sphere against a fixed surface. The
     // tangential impulse is Coulomb-limited and cannot reverse contact slip.
     fn contact(&mut self, normal: Vec3, r: f32, rebound: f32, grip: f32) {
@@ -284,12 +390,52 @@ impl ReturnedBall {
         if incoming <= 0. {
             return;
         }
-        let impulse = (1. + rebound) * incoming;
+        self.impulse(normal, r, (1. + rebound) * incoming, grip);
+    }
+
+    fn impulse(&mut self, normal: Vec3, r: f32, impulse: f32, grip: f32) {
         let arm = -r * normal;
-        let slip = self.velocity + self.spin.cross(arm) + normal * incoming;
+        let slip = (self.velocity + self.spin.cross(arm)).reject_from_normalized(normal);
         let friction = (-slip / 3.5).clamp_length_max(grip * impulse);
         self.velocity += normal * impulse + friction;
         self.spin += arm.cross(friction) * (2.5 / (r * r));
+    }
+
+    fn meet_bag(&mut self, path: &PocketPath, dt: f32) {
+        let p = self.pose.position;
+        if p.y >= path.lining_exit() && (p - path.center).dot(path.outward) >= 0. {
+            self.hit_lining(path, dt);
+            return;
+        }
+        let r = path.ball_radius;
+        let t = (p.y / path.neck.y).clamp(0., 1.);
+        let (normal, compression) = path.bag_wall(p, t);
+        if compression > 0. {
+            if p.y > PocketPath::lining_heights(r)[0] {
+                // Short side of the channel between the jaws.
+                self.pose.position += normal * compression;
+                self.contact(normal, r, 0.18, 0.055);
+            } else {
+                // A damped spring models slack in the cotton. The binding and
+                // brass ring are fixed. Taut strands limit any further travel.
+                let give = 0.15 * r * (4. * t * (1. - t));
+                let closing = -self.velocity.dot(normal);
+                let rate = 160.;
+                let load = rate * (rate * compression.min(give) + 1.6 * closing) * dt;
+                let mut impulse = load.max(0.);
+                if compression > give {
+                    self.pose.position += normal * (compression - give);
+                    impulse = impulse.max(1.04 * closing);
+                }
+                self.impulse(normal, r, impulse, 0.22);
+                self.spin *= 1. - 5. * dt;
+            }
+        }
+        if t > 0. {
+            // Distributed drag as the mesh closes around the ball.
+            self.velocity *= 1. - dt * (0.45 + 2.1 * t);
+            self.spin *= 1. - dt * (1.6 + 4.5 * t);
+        }
     }
 
     fn fall(&mut self, path: &PocketPath, dt: f32, leader: Option<&Self>) {
@@ -327,35 +473,7 @@ impl ReturnedBall {
             }
         }
 
-        // A D-shaped mouth blends into a circular bag. The line segment
-        // whose end caps form the D shortens as the lacing takes the load.
-        let t = (self.pose.position.y / path.neck.y).clamp(0., 1.);
-        let (center, radius) = path.section(t);
-        let extra = (path.shelf.sag + r - path.shelf.half_width).max(0.);
-        let length = (path.depth + extra) * (1. - t / 0.48).max(0.);
-        let rel = (self.pose.position - center).with_y(0.);
-        let along = rel.dot(path.outward).clamp(-length, 0.);
-        let radial = rel - path.outward * along;
-        let radius = radius + (path.radius - path.shelf.half_width) * along / (path.depth + extra);
-        let distance = radial.length();
-        let clearance = (radius - r).max(r * 0.02);
-        if distance > clearance {
-            let normal = -radial / distance;
-            self.pose.position += normal * (distance - clearance);
-            if self.pose.position.y > 0.012 {
-                // The padded leather absorbs most of the normal momentum.
-                self.contact(normal, r, 0.18, 0.055);
-            } else {
-                // Cotton stretches and rubs against the spinning surface.
-                self.contact(normal, r, 0.095, 0.22);
-                self.spin *= 1. - 5. * dt;
-            }
-        }
-        if t > 0. {
-            // Distributed drag as the mesh closes around the ball.
-            self.velocity *= 1. - dt * (0.45 + 2.1 * t);
-            self.spin *= 1. - dt * (1.6 + 4.5 * t);
-        }
+        self.meet_bag(path, dt);
 
         // The vertical guides below the ring narrow onto the inclined seat.
         let (seat, _) = path.rail(0.);
@@ -561,7 +679,78 @@ mod tests {
         let v = path.outward * speed;
         ball.velocity = Point::new(v.x, v.z);
         ball.angular_velocity = (Vec3::Y.cross(v) / path.ball_radius + spin * Vec3::Y).to_array();
-        ReturnedBall::enter("test".into(), 0, &ball, path.ball_radius)
+        ReturnedBall::enter("test".into(), 0, &ball, &path)
+    }
+
+    #[test]
+    fn hard_shots_drop_after_hitting_the_back_of_the_pocket() {
+        let dt = DT / SUBSTEPS as f32;
+        for path in pockets().into_iter().take(2) {
+            let r = path.ball_radius;
+            for speed in [2., 5., 6.5, 12.] {
+                for (offset, slope) in [
+                    (-0.012, 0.),
+                    (-0.008, 0.),
+                    (0., 0.),
+                    (0.008, 0.),
+                    (0.012, 0.),
+                    (-0.004, 0.28),
+                    (0.004, -0.28),
+                ] {
+                    for spin in [-120., 0., 120.] {
+                        for roll in [-0.4, 0., 1.] {
+                            let mut b = entering(path, speed, offset, spin);
+                            b.velocity += path.tangent * slope * speed;
+                            b.spin = Vec3::Y.cross(b.velocity) * (roll / r) + Vec3::Y * spin;
+                            for _ in 0..50 {
+                                b.fall(&path, dt, None);
+                                if b.velocity.dot(path.outward) < 0.95 * speed {
+                                    break;
+                                }
+                            }
+                            assert!(b.velocity.y < 0. && b.velocity.xz().length() < 0.5, "{b:?}");
+                            // Bound the full length of the path, since an orbit can
+                            // finish close to where it started. Allow a small recoil.
+                            let mut travel = 0.;
+                            for _ in 0..100 {
+                                let pos = b.pose.position;
+                                b.fall(&path, dt, None);
+                                assert!(b.pose.position.y < pos.y, "{b:?}");
+                                travel += pos.xz().distance(b.pose.position.xz());
+                                if b.pose.position.y < -r {
+                                    break;
+                                }
+                            }
+                            assert!(b.pose.position.y < -r && travel < r, "{travel} m: {b:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cotton_yields_under_load_and_guides_the_ball_back_inward() {
+        let dt = DT / SUBSTEPS as f32;
+        for path in pockets().into_iter().take(2) {
+            let (center, radius) = path.section(0.45);
+            let mut b = entering(path, 0., 0., 0.);
+            b.pose.position = center + path.tangent * (radius - path.ball_radius);
+            b.velocity = path.tangent * 0.55 - Vec3::Y * 0.3;
+            let mut stretch = 0_f32;
+            for i in 0..30 {
+                b.fall(&path, dt, None);
+                let at = b.pose.position;
+                stretch = stretch.max(path.bag_wall(at, at.y / path.neck.y).1);
+                assert!(b.velocity.y < 0.);
+                if i == 0 {
+                    // The yarn takes up the load over several substeps.
+                    assert!((0.0..0.55).contains(&b.velocity.dot(path.tangent)));
+                }
+            }
+            assert!((0.0005..0.0043).contains(&stretch), "{stretch}");
+            assert!(b.velocity.dot(path.tangent) < 0.);
+        }
     }
 
     #[test]
@@ -599,7 +788,7 @@ mod tests {
                     assert!(b.parked(), "{speed}, {offset}, {spin}: {b:?}");
                     assert!((0.001..0.024).contains(&hop) && bounced_back, "{hop} {b:?}");
                     if speed >= 2. {
-                        assert!(rebounded);
+                        assert!(rebounded, "speed={speed} offset={offset} spin={spin}");
                     }
                     for wire in path.wires(path.rail_length()) {
                         let distance = b.pose.position.distance(wire);

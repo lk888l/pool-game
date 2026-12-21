@@ -106,7 +106,7 @@ impl Stroke {
         self.max_draw + CONTACT_EPS_M >= MIN_DRAW_M
     }
 
-    pub fn advance(&mut self, dy: f32, dt: f32, cue: CueKind, cloth_limit: f32) -> Option<f32> {
+    pub fn advance(&mut self, dy: f32, dt: f32, cue: CueKind, speed_limit: f32) -> Option<f32> {
         let distance = dy as f64
             * if cue == CueKind::Break {
                 0.0018
@@ -151,7 +151,7 @@ impl Stroke {
         }
         self.withdrawn = next;
         self.trace.sample(elapsed as f32, self.gap());
-        contact.then(|| self.launch_speed(cue, cloth_limit))
+        contact.then(|| self.launch_speed(cue, speed_limit))
     }
 
     fn travel(&self, window: f64) -> f64 {
@@ -167,7 +167,7 @@ impl Stroke {
         travel
     }
 
-    fn launch_speed(&self, cue: CueKind, cloth_limit: f32) -> f32 {
+    fn launch_speed(&self, cue: CueKind, speed_limit: f32) -> f32 {
         let time = self.duration.min(WINDOW);
         let travel = self.travel(time);
         let base = travel / time;
@@ -199,8 +199,7 @@ impl Stroke {
         let draw = smooth((self.drive_draw - 0.10) / 0.30);
         let fast = smooth((base - 0.5) / 2.5);
         let gain = 1. + draw * fast * if cue == CueKind::Break { 2.05 } else { 0.5 };
-        let max_speed = cue.speed_limit(cloth_limit);
-        ((speed * gain) as f32).clamp(0.05_f32.min(max_speed), max_speed)
+        ((speed * gain) as f32).clamp(0.05_f32.min(speed_limit), speed_limit)
     }
 }
 

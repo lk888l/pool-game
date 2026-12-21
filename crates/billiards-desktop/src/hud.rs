@@ -485,7 +485,7 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
                 "按住 S 后拉再前推，触球前松开取消，触球后按住停杆、松开隐藏\n",
                 "仅剩原地侧旋时，按空格跳过余转。下一杆打点自动回中\n",
                 "B 单次开球，打完自动换回  ·  C 换杆  ·  F2 设置\n",
-                "T 试杆 2 m/s  ·  Shift + T 大力试杆，普通杆 4.5 m/s，开球杆 11 m/s\n",
+                "T 试杆 2 m/s  ·  Shift + T 大力试杆 4.5 m/s，开球杆 11 m/s  ·  均受杆速上限限制\n",
                 "F3 打乱全部号码球，母球不动  ·  R 回放上一杆  ·  F11 全屏  ·  Esc 释放鼠标"
             ),
             concat!(
@@ -497,7 +497,7 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
                 "Hold S, pull back and push. Release before contact to cancel or after to hide the cue.\n",
                 "Space skips spin in place. Each new shot starts at center.\n",
                 "B  Break cue for one shot     C  Cycle cue     F2  Settings     Shift / RMB  Fine aim\n",
-                "T  Test shot 2 m/s     Shift+T  Hard shot 4.5 m/s or 11 m/s with the break cue\n",
+                "T  Test 2 m/s     Shift+T  Hard 4.5 m/s or 11 m/s with break cue. Speed limits apply.\n",
                 "F3  Shuffle all object balls     R  Replay     F11  Fullscreen     Esc  Release mouse"
             ),
         );

@@ -919,12 +919,10 @@ fn publish(
                 || crosses(entry.previous_position, entry.position, p)
         });
         if let Some((index, pocket)) = pocket {
-            // Preserve the exact velocity and spin before retiring the planar
-            // body. The shot report continues to measure just the cloth path.
-            pocket::receive(
-                &mut state.returns,
-                ReturnedBall::enter(ball.id.clone(), index, entry, *r),
-            );
+            let returned = ReturnedBall::enter(ball.id.clone(), index, entry, &state.paths[index]);
+            entry.position = point(returned.pose.position);
+            entry.rotation = returned.pose.rotation.to_array();
+            pocket::receive(&mut state.returns, returned);
             entry.pocketed = true;
             entry.velocity = point(Vec3::ZERO);
             entry.angular_velocity = [0.0; 3];

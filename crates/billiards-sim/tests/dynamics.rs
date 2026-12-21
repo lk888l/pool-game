@@ -1142,6 +1142,45 @@ fn check_pockets(setup: &Setup, speed: f32) {
 }
 
 #[test]
+fn a_fast_side_pot_hits_the_leather_within_the_capture_tick() {
+    let setup = equipment();
+    let r = setup.table.ball_radius_m;
+    for p in setup.table.geometry().pockets {
+        if p.outward.x != 0. {
+            continue;
+        }
+        let [a, b] = p.shelf_edge.ends;
+        let tangent = (a - b) * (1. / (a - b).length());
+        for offset in [-0.012, 0.012] {
+            // End the third tick just short of the shelf chord. The fourth
+            // tick would carry the centre several mm through the back panel.
+            let start = (a + b) * 0.5 + tangent * offset - p.outward * 0.1504;
+            let mut table = Table::start(setup.clone(), start, AWAY, p.outward, 12.);
+            for _ in 0..3 {
+                table.tick();
+                assert!(table.state().returns.is_empty());
+            }
+            table.tick();
+            let state = table.state();
+            let path = state.return_path(&table.cue).unwrap();
+            let [prev, now] = state.poses(&table.cue).unwrap();
+            assert_eq!(prev.position.y, r);
+            assert!(now.position.y < r && now.rotation.is_normalized());
+            let distance = now.position.xz().distance(path.center.xz());
+            assert!(
+                distance + r <= path.lining_radius(now.position.y),
+                "{now:?}"
+            );
+            table.tick();
+            let [last, next] = table.state().poses(&table.cue).unwrap();
+            assert_eq!(last, now);
+            assert!(next.position.y < now.position.y);
+            assert!(next.position.xz().distance(now.position.xz()) < 0.002);
+        }
+    }
+}
+
+#[test]
 fn a_soft_roll_can_hang_on_the_cloth_or_tip_over_the_curved_shelf() {
     let setup = equipment();
     for p in setup.table.geometry().pockets.into_iter().take(2) {
