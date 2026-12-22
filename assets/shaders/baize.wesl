@@ -8,23 +8,58 @@ import package::shaders::table_light::{scene, DYE, CLOTH, strip_response, strip_
 
 struct BaizeParams {
     pile: vec4<f32>,
+    tuft_size_m: vec2<f32>,
+    tuft_bend: f32,
+    tuft_strength: f32,
+    tuft_response: vec4<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100)
 var<uniform> baize: BaizeParams;
 
-fn hash(p: vec2<f32>) -> f32 {
-    let q = fract(p * vec2<f32>(123.34, 456.21));
-    let r = q + dot(q, q + 45.32);
-    return fract(r.x * r.y);
+// Hash integer cells, including negative UVs. Taking fract after a large
+// floating-point multiply used to repeat patches at millimetre scales.
+fn hash(cell: u32) -> f32 {
+    let h = (cell ^ (cell >> 16u)) * 0x7feb352du;
+    let j = (h ^ (h >> 15u)) * 0x846ca68bu;
+    return f32(j >> 8u) / 16777216.;
 }
 
 fn brushed_patch(p: vec2<f32>) -> f32 {
-    let i = floor(p);
+    let dx = 0x9e3779b9u;
+    let dy = 0x85ebca6bu;
+    let i = bitcast<vec2<u32>>(vec2<i32>(floor(p)));
+    let base = i.x * dx + i.y * dy + 1u;
     let f = fract(p);
     let u = f * f * (3.0 - 2.0 * f);
-    return mix(mix(hash(i), hash(i + vec2<f32>(1.0, 0.0)), u.x),
-               mix(hash(i + vec2<f32>(0.0, 1.0)), hash(i + vec2<f32>(1.0, 1.0)), u.x), u.y) - 0.5;
+    return mix(mix(hash(base), hash(base+dx), u.x),
+               mix(hash(base+dy), hash(base+dy+dx), u.x), u.y) - .5;
+}
+
+fn tuft_visibility(span: vec2<f32>) -> f32 {
+    return 1. - smoothstep(.45, 1.30, max(span.x,span.y));
+}
+
+struct Tuft {
+    density: f32,
+    bend_m: f32,
+}
+
+// The mesh UVs wrap around each cushion in metres. Rotate the noise
+// lattice after scaling along the nap to break up straight rows.
+fn tuft_field(uv: vec2<f32>) -> Tuft {
+    let cell = uv / baize.tuft_size_m;
+    let span = fwidth(cell);
+    let scale = vec2<f32>(.75,.45);
+    let cluster = brushed_patch(cell * scale);
+    let bend = cluster * baize.tuft_bend;
+    let bent = cell + vec2<f32>(.35,1.) * bend;
+    let lattice = mat2x2<f32>(vec2<f32>(.8,.6),vec2<f32>(-.6,.8));
+    // Neighbouring tufts bend together. Fade their shared density later
+    // than the fine detail, keeping the diffuse modulation within bounds.
+    let fine = 2. * brushed_patch(lattice * bent) * tuft_visibility(span);
+    let density = clamp(fine + 1.1 * cluster * tuft_visibility(span * scale), -1., 1.);
+    return Tuft(density * baize.tuft_strength, bend * baize.tuft_size_m.y * baize.tuft_strength);
 }
 
 // Fraction of a finite line source hidden by a sphere. In the plane of
@@ -92,24 +127,28 @@ fn sphere_visibility(p: vec3<f32>, light: vec3<f32>, rect: vec4<f32>, mask: u32,
 
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
-    let pbr = pbr_input_from_standard_material(in, is_front);
+    let tuft = tuft_field(in.uv);
+    // Bend the existing dye, normal and roughness maps together. Keep the
+    // offset independent of the camera so the fibres stay fixed on the cloth.
+    var swatch = in;
+    swatch.uv.y += tuft.bend_m * .7;
+    let pbr = pbr_input_from_standard_material(swatch, is_front);
     let p = pbr.world_position.xyz;
     let n = pbr.N;
     let t = normalize(in.world_tangent.xyz);
     let view = pbr.V;
     let nv = clamp(dot(n,view),0.001,1.);
     let along = dot(view,t);
-    let brush = brushed_patch(in.uv * vec2<f32>(1.8,11.5));
     let sweep = brushed_patch(p.xz * vec2<f32>(1.65,9.2)+vec2<f32>(0.72,3.1));
-    let lay = baize.pile.x + brush*0.065 + sweep*0.044;
+    let lay = baize.pile.x + tuft.density*baize.tuft_response.x + sweep*0.044;
     let fibre = normalize(n+t*lay);
     // Mix chalk into the dyed fibres before lighting. Ball contact and
     // the cue shadow now cross the string without a bright overlay.
     let mark = chalk_mark(p.xz,0.5*fwidth(p.xz)) * select(0.,1.,abs(p.y-scene.bed.z)<0.00005 && in.world_normal.y>.9);
     let dye = mix(pbr.material.base_color.rgb * DYE,vec3<f32>(0.76,0.80,0.70),mark);
     let sheen = mix(dye,sqrt(dye),0.22) * baize.pile.z;
-    let nap = 1. + baize.pile.y*along + brush*0.032 + sweep*(0.019+0.017*along);
-    let reflectance = dye * nap * (1.-max(sheen.g,sheen.r));
+    let nap = 1. + baize.pile.y*along + sweep*(0.019+0.017*along);
+    let reflectance = dye * nap * (1.+tuft.density*baize.tuft_response.y) * (1.-max(sheen.g,sheen.r));
 
     let grid = vec2<u32>(saturate(.5+.5*p.xz/scene.bed.xy) * vec2<f32>(31.99999,15.99999));
     let mask = scene.tiles[grid.x+grid.y*32u];
@@ -166,10 +205,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
     let room = room_light(n) + CLOTH*170.*(1.-n.y);
     let grazing = pow(1.-nv,3.) * (0.90+0.10*along);
-    // Fibre tips return a broader, less saturated lobe at grazing angles.
-    // The cushion's baked occlusion already affects the dye via base_color.
-    // Apply it to the fibre tips too, including at grazing views down a rail.
-    var fuzz = vec3<f32>(0.019,0.021,0.018)*grazing;
+    // The baked ORM is smoother at cut tips and rougher in hollows. Its
+    // mip chain already filters this finer detail independently of the tufts.
+    let tips = clamp((.89-pbr.material.perceptual_roughness)*16.,-1.,1.);
+    let tip_light = 1. + tuft.density*baize.tuft_response.z + tips*baize.tuft_strength*baize.tuft_response.w;
+    var fuzz = vec3<f32>(0.019,0.021,0.018)*grazing*tip_light;
+    // Match the baked occlusion already applied to the cushion dye.
     @if(VERTEX_COLORS)
     fuzz *= in.color.rgb;
     let indirect = (ambient * room + bounce*vec3<f32>(39.,76.,39.)) * (reflectance+sheen*grazing);

@@ -1,5 +1,5 @@
 //! Reuse the opaque pass's depth per sample so balls, the cue and pocket
-//! fittings take precedence over the three protected table surfaces.
+//! fittings take precedence over the three colour-graded table surfaces.
 use std::collections::HashMap;
 
 use bevy::{
@@ -24,7 +24,7 @@ use bevy::{
     shader::ShaderCacheError,
 };
 
-use super::{HybridCamera, HybridStatus, PreserveOriginalTonemapping};
+use super::{Gt7Camera, Gt7Status, TableColorGrade};
 
 const SAMPLES: u32 = 4;
 const FORMAT: TextureFormat = TextureFormat::R8Unorm;
@@ -38,7 +38,7 @@ pub(super) fn install(app: &mut App) {
     };
     render
         .world_mut()
-        .register_required_components::<HybridCamera, Coverage>();
+        .register_required_components::<Gt7Camera, Coverage>();
     render
         .init_resource::<Surfaces>()
         .add_systems(ExtractSchedule, extract)
@@ -59,7 +59,7 @@ pub(super) fn install(app: &mut App) {
         );
 }
 
-fn enabled(status: Res<HybridStatus>) -> bool {
+fn enabled(status: Res<Gt7Status>) -> bool {
     !status.disabled()
 }
 
@@ -84,7 +84,7 @@ fn reset(mut views: Query<&mut Coverage>) {
 struct Surfaces(Vec<(AssetId<Mesh>, Mat4)>);
 
 fn extract(
-    meshes: Extract<Query<(&Mesh3d, &GlobalTransform), With<PreserveOriginalTonemapping>>>,
+    meshes: Extract<Query<(&Mesh3d, &GlobalTransform), With<TableColorGrade>>>,
     mut surfaces: ResMut<Surfaces>,
 ) {
     surfaces.0.clear();
@@ -188,7 +188,7 @@ fn prepare(
     surfaces: Res<Surfaces>,
     assets: MaskAssets,
     mut pipeline: ResMut<MaskPipeline>,
-    mut status: ResMut<HybridStatus>,
+    mut status: ResMut<Gt7Status>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     uniforms: Res<ViewUniforms>,
@@ -251,7 +251,7 @@ type MaskView = (
 );
 
 fn draw(
-    view: ViewQuery<MaskView, With<HybridCamera>>,
+    view: ViewQuery<MaskView, With<Gt7Camera>>,
     surfaces: Res<Surfaces>,
     assets: MaskAssets,
     allocator: Res<MeshAllocator>,

@@ -94,12 +94,12 @@ const shots = [
 ];
 const get=id=>document.getElementById(id);
 const items=get('views'),slider=get('slider');
-const hybrid=location.pathname.endsWith('/gt7.html');
+const gt7=location.pathname.endsWith('/gt7.html');
 const base=location.pathname.includes('/tools/visual_qa/')?'../../target/visual-qa/':'';
-const newLabel=hybrid?'GT7 保色版':'写实版';
+const newLabel=gt7?'全场 GT7':'写实版';
 // The portable review includes a movie and report. A source checkout only needs PNGs.
-get('movie').hidden=get('report').hidden=!!base||hybrid;
-if(hybrid){
+get('movie').hidden=get('report').hidden=!!base||gt7;
+if(gt7){
  document.title=document.querySelector('h1').textContent='中式台球 · GT7 色调映射对照';
  document.querySelector('.legend strong').textContent='左　TonyMcMapface';
  document.querySelector('.legend b').textContent=newLabel+'　右';
@@ -114,7 +114,7 @@ if(hybrid){
   ['replay-corner-039','角袋慢放','对照回放中 10 号球和袋口的亮暗层次。',138]
  );
  const mask=document.createElement('a');
- mask.id='mask';mask.target='_blank';mask.textContent='遮罩原图 ↗';
+ mask.id='mask';mask.target='_blank';mask.textContent='校色遮罩 ↗';
  get('right').after(mask);
 }
 let index=0;
@@ -153,14 +153,14 @@ function change(i){
    };
    tick.oninput();
  }else showPair(file,title);
- if(hybrid){
+ if(gt7){
    get('mask').hidden=!!count;
    get('mask').href='studio-mask/'+file+'.png';
  }
 }
 shots.forEach(([file,title],i)=>{
  items.add(new Option(String(i+1).padStart(2,'0')+'　'+title,i));
- if(i<11||(hybrid&&shots[i][3])){
+ if(i<11||(gt7&&shots[i][3])){
   const b=document.createElement('button');
   b.dataset.view=i;
   b.textContent=title;b.onclick=()=>change(i);get('nav').append(b);
@@ -185,7 +185,7 @@ document.addEventListener('keydown',event=>{
 slider.oninput=cut;
 function openCamera(){
  const id=shots.findIndex(([file])=>'#'+file===location.hash);
- change(id<0?(hybrid?5:1):id);
+ change(id<0?(gt7?8:1):id);
 }
 addEventListener('hashchange',openCamera);
 cut();openCamera();

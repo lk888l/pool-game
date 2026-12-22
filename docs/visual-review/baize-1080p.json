@@ -1,0 +1,796 @@
+{
+  "resolution": [
+    1920,
+    1080
+  ],
+  "tonemapping": "gt7",
+  "msaa": 4,
+  "gpu": "NVIDIA GeForce RTX 3050 Laptop GPU",
+  "driver": "595.97",
+  "backend": "Vulkan",
+  "contrast": "SD of encoded Y prime (sRGB weights 0.2126, 0.7152, 0.0722) blurred at sigma 0.8 minus sigma 3 pixels, SciPy reflect. Boxes exclude right/bottom.",
+  "material_sources_sha256_before_after": {
+    "assets/shaders/baize.wesl": [
+      "7236a39e116877dd209a9ba1464f6395489540ea654f5e685b9d2dd27a7b9587",
+      "5aa897410daea1cb2d95ca0d5418fc187fcad3a1289f3d534bf2a063aefaa686"
+    ],
+    "crates/billiards-desktop/src/shaders.rs": [
+      "7788b71d29288b4d34cefb3e7bef02d375aac195cc3d20af865875742ae0f53a",
+      "0b21b43480eae58e22af5b163f46c3b22c83ccf4afae4d7b61fe1e6fd3bda3ae"
+    ]
+  },
+  "tests": {
+    "opening_steps": 1455,
+    "opening_sha256": "2b19230e42256aa7f75826ef4a5c29edc3d587bc175360b2790e49307a21d5f1",
+    "regions": {
+      "free-opening/far": {
+        "box": [
+          530,
+          415,
+          820,
+          460
+        ],
+        "rgb": [
+          [
+            44.0,
+            149.0,
+            48.0
+          ],
+          [
+            44.0,
+            149.0,
+            48.0
+          ]
+        ],
+        "contrast": [
+          0.3794,
+          0.4543
+        ],
+        "gain_pct": 19.75,
+        "max_channel_shift": 0.0
+      },
+      "free-opening/middle": {
+        "box": [
+          420,
+          490,
+          800,
+          580
+        ],
+        "rgb": [
+          [
+            42.0,
+            148.0,
+            46.0
+          ],
+          [
+            42.0,
+            149.0,
+            46.0
+          ]
+        ],
+        "contrast": [
+          0.5357,
+          0.7627
+        ],
+        "gain_pct": 42.38,
+        "max_channel_shift": 1.0
+      },
+      "free-opening/bed": {
+        "box": [
+          250,
+          720,
+          730,
+          805
+        ],
+        "rgb": [
+          [
+            34.0,
+            142.0,
+            40.0
+          ],
+          [
+            34.0,
+            142.0,
+            40.0
+          ]
+        ],
+        "contrast": [
+          0.8713,
+          1.1583
+        ],
+        "gain_pct": 32.94,
+        "max_channel_shift": 0.0
+      },
+      "free-opening/near": {
+        "box": [
+          250,
+          915,
+          730,
+          1000
+        ],
+        "rgb": [
+          [
+            27.0,
+            136.0,
+            34.0
+          ],
+          [
+            27.0,
+            136.0,
+            34.0
+          ]
+        ],
+        "contrast": [
+          1.176,
+          1.4107
+        ],
+        "gain_pct": 19.96,
+        "max_channel_shift": 0.0
+      },
+      "aim/middle": {
+        "box": [
+          420,
+          490,
+          800,
+          580
+        ],
+        "rgb": [
+          [
+            42.0,
+            148.0,
+            46.0
+          ],
+          [
+            42.0,
+            149.0,
+            46.0
+          ]
+        ],
+        "contrast": [
+          0.5357,
+          0.7627
+        ],
+        "gain_pct": 42.38,
+        "max_channel_shift": 1.0
+      },
+      "free-zoom/middle": {
+        "box": [
+          420,
+          490,
+          800,
+          580
+        ],
+        "rgb": [
+          [
+            41.0,
+            148.0,
+            45.0
+          ],
+          [
+            42.0,
+            149.0,
+            45.0
+          ]
+        ],
+        "contrast": [
+          0.7945,
+          1.2058
+        ],
+        "gain_pct": 51.76,
+        "max_channel_shift": 1.0
+      },
+      "free-half/middle": {
+        "box": [
+          550,
+          500,
+          842,
+          565
+        ],
+        "rgb": [
+          [
+            40.0,
+            147.0,
+            44.0
+          ],
+          [
+            40.0,
+            148.0,
+            45.0
+          ]
+        ],
+        "contrast": [
+          0.3393,
+          0.4584
+        ],
+        "gain_pct": 35.1,
+        "max_channel_shift": 1.0
+      },
+      "nap-with/bed": {
+        "box": [
+          360,
+          810,
+          950,
+          965
+        ],
+        "rgb": [
+          [
+            27.0,
+            141.0,
+            35.0
+          ],
+          [
+            27.0,
+            141.0,
+            35.0
+          ]
+        ],
+        "contrast": [
+          1.2369,
+          1.4323
+        ],
+        "gain_pct": 15.8,
+        "max_channel_shift": 0.0
+      },
+      "nap-against/bed": {
+        "box": [
+          360,
+          810,
+          950,
+          965
+        ],
+        "rgb": [
+          [
+            33.0,
+            152.0,
+            39.0
+          ],
+          [
+            33.0,
+            152.0,
+            39.0
+          ]
+        ],
+        "contrast": [
+          1.2368,
+          1.3974
+        ],
+        "gain_pct": 12.98,
+        "max_channel_shift": 0.0
+      },
+      "resin-cue/bed": {
+        "box": [
+          100,
+          385,
+          500,
+          670
+        ],
+        "rgb": [
+          [
+            35.0,
+            154.0,
+            41.0
+          ],
+          [
+            35.0,
+            153.0,
+            40.0
+          ]
+        ],
+        "contrast": [
+          1.6942,
+          1.7768
+        ],
+        "gain_pct": 4.87,
+        "max_channel_shift": 1.0
+      },
+      "resin-ball/bed": {
+        "box": [
+          228,
+          520,
+          598,
+          843
+        ],
+        "rgb": [
+          [
+            38.0,
+            158.0,
+            42.0
+          ],
+          [
+            38.0,
+            159.0,
+            42.0
+          ]
+        ],
+        "contrast": [
+          1.8512,
+          1.945
+        ],
+        "gain_pct": 5.07,
+        "max_channel_shift": 1.0
+      },
+      "inlay/bed": {
+        "box": [
+          105,
+          252,
+          338,
+          504
+        ],
+        "rgb": [
+          [
+            36.0,
+            148.0,
+            42.0
+          ],
+          [
+            36.0,
+            148.0,
+            42.0
+          ]
+        ],
+        "contrast": [
+          0.8744,
+          1.0076
+        ],
+        "gain_pct": 15.24,
+        "max_channel_shift": 0.0
+      },
+      "shaft/bed": {
+        "box": [
+          990,
+          748,
+          1390,
+          930
+        ],
+        "rgb": [
+          [
+            25.0,
+            142.0,
+            33.0
+          ],
+          [
+            24.0,
+            141.0,
+            33.0
+          ]
+        ],
+        "contrast": [
+          2.014,
+          2.0596
+        ],
+        "gain_pct": 2.26,
+        "max_channel_shift": 1.0
+      },
+      "overview/bed": {
+        "box": [
+          690,
+          260,
+          1218,
+          460
+        ],
+        "rgb": [
+          [
+            23.0,
+            149.0,
+            32.0
+          ],
+          [
+            23.0,
+            149.0,
+            32.0
+          ]
+        ],
+        "contrast": [
+          0.5063,
+          0.5882
+        ],
+        "gain_pct": 16.17,
+        "max_channel_shift": 0.0
+      },
+      "corner/bed": {
+        "box": [
+          805,
+          680,
+          1150,
+          900
+        ],
+        "rgb": [
+          [
+            13.0,
+            129.0,
+            26.0
+          ],
+          [
+            13.0,
+            129.0,
+            25.0
+          ]
+        ],
+        "contrast": [
+          1.1429,
+          1.2535
+        ],
+        "gain_pct": 9.68,
+        "max_channel_shift": 1.0
+      },
+      "lip/cushion": {
+        "box": [
+          1320,
+          653,
+          1460,
+          716
+        ],
+        "rgb": [
+          [
+            22.0,
+            144.0,
+            30.0
+          ],
+          [
+            23.0,
+            145.0,
+            31.0
+          ]
+        ],
+        "contrast": [
+          1.6128,
+          1.6647
+        ],
+        "gain_pct": 3.22,
+        "max_channel_shift": 1.0
+      },
+      "side-vertical/cushion": {
+        "box": [
+          210,
+          500,
+          705,
+          590
+        ],
+        "rgb": [
+          [
+            19.0,
+            144.0,
+            28.0
+          ],
+          [
+            19.0,
+            144.0,
+            28.0
+          ]
+        ],
+        "contrast": [
+          1.3421,
+          1.4064
+        ],
+        "gain_pct": 4.78,
+        "max_channel_shift": 0.0
+      }
+    },
+    "passed": true
+  },
+  "control_regions": {
+    "resin-cue": {
+      "box": [
+        820,
+        336,
+        1100,
+        748
+      ],
+      "delta_abs_p95": 0.0,
+      "delta_abs_max": 0
+    },
+    "inlay": {
+      "box": [
+        768,
+        370,
+        1776,
+        495
+      ],
+      "delta_abs_p95": 0.0,
+      "delta_abs_max": 0
+    },
+    "club": {
+      "box": [
+        16,
+        86,
+        1760,
+        520
+      ],
+      "delta_abs_p95": 0.0,
+      "delta_abs_max": 0
+    },
+    "free-opening": {
+      "box": [
+        950,
+        795,
+        968,
+        985
+      ],
+      "delta_abs_p95": 0.0,
+      "delta_abs_max": 1
+    },
+    "lip": {
+      "box": [
+        955,
+        362,
+        1120,
+        432
+      ],
+      "delta_abs_p95": 0.0,
+      "delta_abs_max": 0
+    },
+    "side-vertical": {
+      "box": [
+        946,
+        440,
+        974,
+        488
+      ],
+      "delta_abs_p95": 0.0,
+      "delta_abs_max": 0
+    }
+  },
+  "motion_method": "50 Hz, 350 matching camera poses. During 200 pan intervals the previous frame was mapped to the next on the cloth plane. Correlation for mean displacement above 0.5 px. Errors in Y prime levels for all intervals.",
+  "motion": {
+    "matched_frames": 350,
+    "pan_intervals": 200,
+    "mid": {
+      "box": [
+        420,
+        490,
+        800,
+        580
+      ],
+      "before": {
+        "mean_displacement_px": 0.789,
+        "samples": 146,
+        "mean_correlation": 0.9768,
+        "mean_motion_compensated_error": 0.11,
+        "p95_motion_compensated_error": 0.1194,
+        "peak_motion_compensated_error": 0.121,
+        "mean_same_pixel_error": 0.3321,
+        "mean_contrast": 0.5394
+      },
+      "after": {
+        "mean_displacement_px": 0.789,
+        "samples": 146,
+        "mean_correlation": 0.9892,
+        "mean_motion_compensated_error": 0.1162,
+        "p95_motion_compensated_error": 0.1267,
+        "peak_motion_compensated_error": 0.1279,
+        "mean_same_pixel_error": 0.4392,
+        "mean_contrast": 0.8363
+      }
+    },
+    "front": {
+      "box": [
+        300,
+        770,
+        710,
+        935
+      ],
+      "before": {
+        "mean_displacement_px": 0.6395,
+        "samples": 134,
+        "mean_correlation": 0.9926,
+        "mean_motion_compensated_error": 0.1219,
+        "p95_motion_compensated_error": 0.1327,
+        "peak_motion_compensated_error": 0.1337,
+        "mean_same_pixel_error": 0.5877,
+        "mean_contrast": 1.0461
+      },
+      "after": {
+        "mean_displacement_px": 0.6395,
+        "samples": 134,
+        "mean_correlation": 0.9949,
+        "mean_motion_compensated_error": 0.1272,
+        "p95_motion_compensated_error": 0.1384,
+        "peak_motion_compensated_error": 0.1395,
+        "mean_same_pixel_error": 0.6724,
+        "mean_contrast": 1.316
+      }
+    },
+    "far": {
+      "box": [
+        550,
+        416,
+        740,
+        460
+      ],
+      "before": {
+        "mean_displacement_px": 1.2148,
+        "samples": 166,
+        "mean_correlation": 0.9535,
+        "mean_motion_compensated_error": 0.1125,
+        "p95_motion_compensated_error": 0.1218,
+        "peak_motion_compensated_error": 0.1253,
+        "mean_same_pixel_error": 0.3283,
+        "mean_contrast": 0.3823
+      },
+      "after": {
+        "mean_displacement_px": 1.2148,
+        "samples": 166,
+        "mean_correlation": 0.9629,
+        "mean_motion_compensated_error": 0.1197,
+        "p95_motion_compensated_error": 0.131,
+        "peak_motion_compensated_error": 0.1329,
+        "mean_same_pixel_error": 0.3697,
+        "mean_contrast": 0.4554
+      }
+    }
+  },
+  "frame_intervals": 34450,
+  "benchmark_method": "Alternating release builds, 8 s warmup + 30 s per run, no screenshots, no vsync. Median of three runs per build.",
+  "performance": {
+    "bench": {
+      "before": {
+        "runs": [
+          {
+            "samples": 3255,
+            "average_fps": 108.46277,
+            "p50_ms": 8.6402,
+            "p95_ms": 12.156,
+            "p99_ms": 13.9572,
+            "gpu_pct": 59,
+            "gpu_c": 86,
+            "cpu_pct": 13.9
+          },
+          {
+            "samples": 3144,
+            "average_fps": 104.75299,
+            "p50_ms": 8.9594,
+            "p95_ms": 12.5654,
+            "p99_ms": 13.7018,
+            "gpu_pct": 59,
+            "gpu_c": 87,
+            "cpu_pct": 15.9
+          },
+          {
+            "samples": 3244,
+            "average_fps": 108.01411,
+            "p50_ms": 8.6869,
+            "p95_ms": 12.0192,
+            "p99_ms": 13.0527,
+            "gpu_pct": 59,
+            "gpu_c": 87,
+            "cpu_pct": 13.8
+          }
+        ],
+        "median": {
+          "average_fps": 108.014,
+          "p50_ms": 8.687,
+          "p95_ms": 12.156,
+          "p99_ms": 13.702
+        }
+      },
+      "after": {
+        "runs": [
+          {
+            "samples": 3181,
+            "average_fps": 105.99847,
+            "p50_ms": 8.8926,
+            "p95_ms": 12.0941,
+            "p99_ms": 13.9935,
+            "gpu_pct": 58,
+            "gpu_c": 87,
+            "cpu_pct": 15.4
+          },
+          {
+            "samples": 3056,
+            "average_fps": 101.84563,
+            "p50_ms": 9.3959,
+            "p95_ms": 12.453,
+            "p99_ms": 13.5621,
+            "gpu_pct": 59,
+            "gpu_c": 87,
+            "cpu_pct": 14.4
+          },
+          {
+            "samples": 3273,
+            "average_fps": 109.08973,
+            "p50_ms": 8.6196,
+            "p95_ms": 12.0493,
+            "p99_ms": 13.0185,
+            "gpu_pct": 60,
+            "gpu_c": 87,
+            "cpu_pct": 12.3
+          }
+        ],
+        "median": {
+          "average_fps": 105.998,
+          "p50_ms": 8.893,
+          "p95_ms": 12.094,
+          "p99_ms": 13.562
+        }
+      },
+      "average_fps_change_pct": -1.87,
+      "p95_ms_change_pct": -0.51,
+      "within_budget": true
+    },
+    "bench16": {
+      "before": {
+        "runs": [
+          {
+            "samples": 2601,
+            "average_fps": 86.66616,
+            "p50_ms": 10.6091,
+            "p95_ms": 14.5796,
+            "p99_ms": 16.0677,
+            "gpu_pct": 62,
+            "gpu_c": 87,
+            "cpu_pct": 12.8
+          },
+          {
+            "samples": 2387,
+            "average_fps": 79.51746,
+            "p50_ms": 11.912,
+            "p95_ms": 15.6882,
+            "p99_ms": 16.5168,
+            "gpu_pct": 61.0,
+            "gpu_c": 87,
+            "cpu_pct": 20.6
+          },
+          {
+            "samples": 2660,
+            "average_fps": 88.63561,
+            "p50_ms": 10.0533,
+            "p95_ms": 14.4727,
+            "p99_ms": 15.3582,
+            "gpu_pct": 64,
+            "gpu_c": 87,
+            "cpu_pct": 13.4
+          }
+        ],
+        "median": {
+          "average_fps": 86.666,
+          "p50_ms": 10.609,
+          "p95_ms": 14.58,
+          "p99_ms": 16.068
+        }
+      },
+      "after": {
+        "runs": [
+          {
+            "samples": 2614,
+            "average_fps": 87.06958,
+            "p50_ms": 10.3825,
+            "p95_ms": 14.5388,
+            "p99_ms": 15.1989,
+            "gpu_pct": 61,
+            "gpu_c": 87,
+            "cpu_pct": 12.7
+          },
+          {
+            "samples": 2369,
+            "average_fps": 78.91412,
+            "p50_ms": 11.924,
+            "p95_ms": 15.8466,
+            "p99_ms": 16.7698,
+            "gpu_pct": 62.5,
+            "gpu_c": 87,
+            "cpu_pct": 21.85
+          },
+          {
+            "samples": 2666,
+            "average_fps": 88.85399,
+            "p50_ms": 10.0731,
+            "p95_ms": 14.1781,
+            "p99_ms": 14.7284,
+            "gpu_pct": 63,
+            "gpu_c": 87,
+            "cpu_pct": 10.8
+          }
+        ],
+        "median": {
+          "average_fps": 87.07,
+          "p50_ms": 10.383,
+          "p95_ms": 14.539,
+          "p99_ms": 15.199
+        }
+      },
+      "average_fps_change_pct": 0.47,
+      "p95_ms_change_pct": -0.28,
+      "within_budget": true
+    }
+  }
+}

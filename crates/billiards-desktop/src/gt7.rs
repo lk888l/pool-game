@@ -1,5 +1,5 @@
-//! Map the main camera's HDR buffer once, after bloom. Native Tony remains
-//! installed as the fallback for a missing mask, LUT or pipeline.
+//! Map the whole HDR scene with GT7 after bloom. The table mask only controls
+//! the input colour grade. Native Tony stays available as a full-view fallback.
 mod mask;
 
 use bevy::{
@@ -7,7 +7,7 @@ use bevy::{
     core_pipeline::{
         Core3dSystems, FullscreenShader,
         schedule::Core3d,
-        tonemapping::{Tonemapping, TonemappingLuts, tonemapping},
+        tonemapping::{Tonemapping, tonemapping},
     },
     image::{ImageLoaderSettings, ImageSampler},
     post_process::bloom::bloom,
@@ -24,17 +24,18 @@ use bevy::{
         texture::GpuImage,
         view::{ViewTarget, ViewUniform, ViewUniformOffset, ViewUniforms},
     },
-    shader::{ShaderCacheError, ShaderDefVal},
+    shader::ShaderCacheError,
 };
 
-pub struct HybridTonemappingPlugin;
+pub struct Gt7Plugin;
 
 #[derive(Component, Clone, Copy, ExtractComponent)]
 #[extract_app(RenderApp)]
-pub struct HybridCamera;
+pub struct Gt7Camera;
 
+/// Apply the cloth and mahogany calibration before the shared GT7 lookup.
 #[derive(Component)]
-pub struct PreserveOriginalTonemapping;
+pub struct TableColorGrade;
 
 const LUT: &str = "studio/gt7.ktx2";
 
@@ -49,22 +50,22 @@ fn use_gt7(mode: Option<&str>) -> bool {
     }
 }
 
-impl Plugin for HybridTonemappingPlugin {
+impl Plugin for Gt7Plugin {
     fn build(&self, app: &mut App) {
         if !use_gt7(std::env::var("BILLIARDS_TONEMAP").ok().as_deref()) {
             info!("BILLIARDS_TONEMAP active=tony");
             return;
         }
-        app.add_plugins(ExtractComponentPlugin::<HybridCamera>::default());
+        app.add_plugins(ExtractComponentPlugin::<Gt7Camera>::default());
         mask::install(app);
         app.sub_app_mut(RenderApp)
-            .init_resource::<HybridStatus>()
+            .init_resource::<Gt7Status>()
             .add_systems(RenderStartup, check_adapter)
             .add_systems(
                 Render,
                 init_pipeline
                     .in_set(RenderSystems::PrepareResources)
-                    .run_if(not(resource_exists::<HybridPipeline>)),
+                    .run_if(not(resource_exists::<Gt7Pipeline>)),
             )
             .add_systems(
                 Core3d,
@@ -78,14 +79,14 @@ impl Plugin for HybridTonemappingPlugin {
 }
 
 #[derive(Default, Resource, PartialEq)]
-pub(crate) enum HybridStatus {
+pub(crate) enum Gt7Status {
     #[default]
     Loading,
     Active,
     Disabled,
 }
 
-impl HybridStatus {
+impl Gt7Status {
     fn disabled(&self) -> bool {
         *self == Self::Disabled
     }
@@ -104,14 +105,14 @@ impl HybridStatus {
 }
 
 #[derive(Resource)]
-struct HybridPipeline {
+struct Gt7Pipeline {
     layout: BindGroupLayoutDescriptor,
     id: CachedRenderPipelineId,
     lut: Handle<Image>,
     show_mask: bool,
 }
 
-fn check_adapter(adapter: Res<RenderAdapter>, mut status: ResMut<HybridStatus>) {
+fn check_adapter(adapter: Res<RenderAdapter>, mut status: ResMut<Gt7Status>) {
     let flags = adapter
         .get_texture_format_features(TextureFormat::R8Unorm)
         .flags;
@@ -127,7 +128,7 @@ fn init_pipeline(
     server: Res<AssetServer>,
     fullscreen: Res<FullscreenShader>,
     pipelines: Res<PipelineCache>,
-    mut status: ResMut<HybridStatus>,
+    mut status: ResMut<Gt7Status>,
     mut shader: Local<Option<Handle<Shader>>>,
 ) {
     if status.disabled() {
@@ -135,11 +136,11 @@ fn init_pipeline(
     }
     // A queued pipeline referring to an absent shader would keep the
     // renderer's global warmup queue nonempty even after falling back.
-    let shader = shader.get_or_insert_with(|| server.load("shaders/hybrid_tonemapping.wesl"));
+    let shader = shader.get_or_insert_with(|| server.load("shaders/gt7_tonemapping.wesl"));
     match server.get_load_state(shader.id()) {
         Some(LoadState::Loaded) => {}
         Some(LoadState::Failed(_)) => {
-            status.fallback("hybrid shader failed to load");
+            status.fallback("GT7 shader failed to load");
             return;
         }
         _ => return,
@@ -152,7 +153,7 @@ fn init_pipeline(
         })
         .load(LUT);
     let layout = BindGroupLayoutDescriptor::new(
-        "hybrid tone mapping",
+        "GT7 tone mapping",
         &BindGroupLayoutEntries::sequential(
             ShaderStages::FRAGMENT,
             (
@@ -161,23 +162,17 @@ fn init_pipeline(
                 texture_2d(TextureSampleType::Float { filterable: false }),
                 texture_3d(TextureSampleType::Float { filterable: true }),
                 sampler(SamplerBindingType::Filtering),
-                texture_3d(TextureSampleType::Float { filterable: true }),
-                sampler(SamplerBindingType::Filtering),
             ),
         ),
     );
     let show_mask = std::env::var_os("BILLIARDS_QA_MODE").is_some()
         && std::env::var("BILLIARDS_QA_MASK").is_ok_and(|s| s == "1");
-    let mut shader_defs = vec![
-        "TONEMAP_METHOD_TONY_MC_MAPFACE".into(),
-        ShaderDefVal::UInt("TONEMAPPING_LUT_TEXTURE_BINDING_INDEX".into(), 3),
-        ShaderDefVal::UInt("TONEMAPPING_LUT_SAMPLER_BINDING_INDEX".into(), 4),
-    ];
+    let mut shader_defs = Vec::new();
     if show_mask {
         shader_defs.push("SHOW_COVERAGE".into());
     }
     let id = pipelines.queue_render_pipeline(RenderPipelineDescriptor {
-        label: Some("hybrid tone mapping".into()),
+        label: Some("GT7 tone mapping".into()),
         layout: vec![layout.clone()],
         vertex: fullscreen.to_vertex_state(),
         fragment: Some(FragmentState {
@@ -192,7 +187,7 @@ fn init_pipeline(
         }),
         ..default()
     });
-    commands.insert_resource(HybridPipeline {
+    commands.insert_resource(Gt7Pipeline {
         layout,
         id,
         lut,
@@ -214,19 +209,17 @@ struct Inputs {
     view: BufferId,
     hdr: TextureViewId,
     mask: TextureViewId,
-    tony: TextureViewId,
     gt7: TextureViewId,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn map_scene(
-    view: ViewQuery<SceneView, With<HybridCamera>>,
-    mut status: ResMut<HybridStatus>,
-    pipeline: Option<Res<HybridPipeline>>,
+    view: ViewQuery<SceneView, With<Gt7Camera>>,
+    mut status: ResMut<Gt7Status>,
+    pipeline: Option<Res<Gt7Pipeline>>,
     pipelines: Res<PipelineCache>,
     images: Res<RenderAssets<GpuImage>>,
     server: Res<AssetServer>,
-    luts: Res<TonemappingLuts>,
     uniforms: Res<ViewUniforms>,
     mut cached: Local<Option<(Inputs, BindGroup)>>,
     mut ctx: RenderContext,
@@ -265,18 +258,17 @@ fn map_scene(
             ShaderCacheError::ProcessShaderError(_) | ShaderCacheError::CreateShaderModule(_),
         ) = pipelines.get_render_pipeline_state(pipeline.id)
         {
-            status.fallback("hybrid shader failed to compile");
+            status.fallback("GT7 shader failed to compile");
         }
         return;
     };
-    let (Some(mask), Some(tony), Some(buffer)) = (
+    let (Some(mask), Some(buffer)) = (
         coverage.and_then(mask::Coverage::view),
-        images.get(&luts.tony_mc_mapface),
         uniforms.uniforms.buffer(),
     ) else {
-        if *status == HybridStatus::Active {
+        if *status == Gt7Status::Active {
             warn!("BILLIARDS_TONEMAP temporary fallback to Tony (view resources unavailable)");
-            *status = HybridStatus::Loading;
+            *status = Gt7Status::Loading;
         }
         return;
     };
@@ -287,21 +279,18 @@ fn map_scene(
         view: buffer.id(),
         hdr: post.source.id(),
         mask: mask.id(),
-        tony: tony.texture_view.id(),
         gt7: gt7.texture_view.id(),
     };
     let group = match &mut *cached {
         Some((last, group)) if *last == inputs => group,
         slot => {
             let group = ctx.render_device().create_bind_group(
-                "hybrid tone mapping",
+                "GT7 tone mapping",
                 &pipelines.get_bind_group_layout(&pipeline.layout),
                 &BindGroupEntries::sequential((
                     &uniforms.uniforms,
                     post.source,
                     mask,
-                    &tony.texture_view,
-                    &tony.sampler,
                     &gt7.texture_view,
                     &gt7.sampler,
                 )),
@@ -312,7 +301,7 @@ fn map_scene(
     let mut pass = ctx
         .command_encoder()
         .begin_render_pass(&RenderPassDescriptor {
-            label: Some("hybrid tone mapping"),
+            label: Some("GT7 tone mapping"),
             color_attachments: &[Some(RenderPassColorAttachment {
                 view: post.destination,
                 depth_slice: None,
@@ -328,16 +317,16 @@ fn map_scene(
     // Only the extracted camera is changed. Native tonemapping checks this
     // flag before swapping textures. Restore it in the same view schedule.
     *method = Tonemapping::None;
-    if *status != HybridStatus::Active {
+    if *status != Gt7Status::Active {
         info!(
             "BILLIARDS_TONEMAP active={}",
             if pipeline.show_mask { "mask" } else { "gt7" }
         );
-        *status = HybridStatus::Active;
+        *status = Gt7Status::Active;
     }
 }
 
-fn restore_tony(view: ViewQuery<&mut Tonemapping, With<HybridCamera>>) {
+fn restore_tony(view: ViewQuery<&mut Tonemapping, With<Gt7Camera>>) {
     let mut method = view.into_inner();
     if *method == Tonemapping::None {
         *method = Tonemapping::TonyMcMapface;
@@ -358,11 +347,11 @@ mod tests {
 
     #[test]
     fn warmup_needs_a_draw_or_a_permanent_fallback() {
-        let mut status = HybridStatus::Loading;
+        let mut status = Gt7Status::Loading;
         assert!(!status.ready(false));
         assert!(status.ready(true));
         assert!(status.disabled());
-        let mut active = HybridStatus::Active;
+        let mut active = Gt7Status::Active;
         assert!(active.ready(true));
         assert!(!active.disabled());
     }

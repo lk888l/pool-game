@@ -26,6 +26,25 @@ impl Plugin for BilliardsMaterialsPlugin {
 pub struct BaizeParams {
     /// Tangent-space pile slope, directional diffuse contrast, sheen weight, Charlie roughness.
     pub pile: Vec4,
+    /// Bundle dimensions along and across the pile, in the mesh's metre UVs.
+    pub tuft_size_m: Vec2,
+    /// Lateral bend in bundle widths.
+    pub tuft_bend: f32,
+    pub tuft_strength: f32,
+    /// Local slope, diffuse contrast, grazing response of bundles and of individual tips.
+    pub tuft_response: Vec4,
+}
+
+impl BaizeParams {
+    fn new(pile: Vec4, tuft_strength: f32) -> Self {
+        Self {
+            pile,
+            tuft_size_m: Vec2::new(0.006, 0.0012),
+            tuft_bend: 0.85,
+            tuft_strength,
+            tuft_response: Vec4::new(0.085, 0.05, 0.20, 0.25),
+        }
+    }
 }
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
@@ -44,9 +63,7 @@ impl BaizeExtension {
         Self {
             scene,
             room_diffuse,
-            params: BaizeParams {
-                pile: Vec4::new(0.28, 0.14, 0.12, 0.68),
-            },
+            params: BaizeParams::new(Vec4::new(0.28, 0.14, 0.12, 0.68), 1.0),
         }
     }
 
@@ -54,9 +71,7 @@ impl BaizeExtension {
         Self {
             scene,
             room_diffuse,
-            params: BaizeParams {
-                pile: Vec4::new(0.22, 0.10, 0.10, 0.72),
-            },
+            params: BaizeParams::new(Vec4::new(0.22, 0.10, 0.10, 0.72), 0.7),
         }
     }
 }

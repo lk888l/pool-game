@@ -32,13 +32,13 @@ pub fn ready(state: Option<Res<Warmup>>) -> bool {
 fn observe_pipelines(
     mut main: ResMut<MainWorld>,
     cache: Res<PipelineCache>,
-    hybrid: Option<ResMut<crate::hybrid_tonemapping::HybridStatus>>,
+    gt7: Option<ResMut<crate::gt7::Gt7Status>>,
 ) {
     let elapsed = main.resource::<Time<Real>>().elapsed_secs();
     if let Some(mut state) = main.get_resource_mut::<Warmup>() {
         // Decide on fallback before Last can remove the cover.
         state.timed_out = elapsed >= 30.;
-        state.pipelines_ready = hybrid.is_none_or(|mut status| status.ready(state.timed_out))
+        state.pipelines_ready = gt7.is_none_or(|mut status| status.ready(state.timed_out))
             && cache.pipelines().next().is_some()
             && cache.waiting_pipelines().next().is_none();
     }

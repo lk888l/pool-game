@@ -3,23 +3,29 @@
 Run python -B tools/visual_qa/gt7.py after collecting views and free for all
 three builds, plus switch, motion and replay with --keep-native for both looks.
 Measurements use the original 1080p PNGs. WebP sheets are for inspection only.
+Use --probe to verify the GT7 lookup on both sides of the table mask. This
+also requires the LUT baker's SciPy and zstandard dependencies.
 """
 import argparse
 import json
+import shutil
+import sys
+import tempfile
+from itertools import groupby
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
-from run import SIZE, TEMP, VIEW_NAMES
+from run import SIZE, TEMP, VIEW_NAMES, run_pass
 
 
 ROOT = TEMP / "gt7"
 BUILDS = ("studio-before", "studio-after", "studio-mask")
 
 # Predetermined native-pixel boxes, excluding UI and silhouette edges. Never
-# select the protected pixels from the very mask we are trying to validate.
-PROTECTED = {
+# select the colour-graded pixels from the very mask we are trying to validate.
+TABLE = {
     "free-opening": {
         "bed": (250, 720, 730, 805),
         "cushion face": (506, 319, 800, 336),
@@ -91,7 +97,7 @@ def measure_luma(before, after):
 
 
 def clipping(before, after, mask):
-    # Ignore fractional MSAA coverage, UI and protected materials. "White"
+    # Ignore fractional MSAA coverage, UI and table materials. "White"
     # tracks three-channel clipping separately from saturated single channels.
     included = (mask <= 1).all(axis=2)
     count = int(included.sum())
@@ -118,7 +124,7 @@ def analyze(root):
         def patch(box):
             return [np.asarray(image.crop(box)) for image in frames]
 
-        for name, box in PROTECTED.get(view, {}).items():
+        for name, box in TABLE.get(view, {}).items():
             before, after, mask = patch(box)
             stats = measure_color(before, after)
             stats["min_mask"] = int(mask.min())
@@ -130,7 +136,7 @@ def analyze(root):
             stats = measure_luma(before, after) if view in MIDTONES else {}
             stats["max_mask"] = int(mask.max())
             stats["passed"] = stats.get("passed", True) and stats["max_mask"] <= 1
-            checks.append(dict(view=view, surface="GT7", box=box, **stats))
+            checks.append(dict(view=view, surface="outside table grade", box=box, **stats))
         before, after, mask = patch(CLIP_BOX)
         peaks[view] = clipping(before, after, mask)
         if view in ("shaft", "inlay", "corner-vertical", "overview", "resin-cue"):
@@ -150,8 +156,8 @@ def analyze(root):
             "order": BUILDS[:2],
             "size": SIZE,
             "boxes": "x0 y0 x1 y1, top left origin, exclusive right and bottom",
-            "protected": "RGB median delta <= 1 per channel, P95(max |dRGB|) <= 2",
-            "mask": "RGB >= 254 on protected, <= 1 on GT7",
+            "table": "RGB median delta <= 1 per channel, P95(max |dRGB|) <= 2",
+            "mask": "RGB >= 254 on graded table surfaces, <= 1 elsewhere. Both use GT7.",
             "luma": "Encoded sRGB Y' = .2126 R' + .7152 G' + .0722 B'. Mean over baseline "
                     "96..160 inclusive, relative change within 5%, at least one changed pixel in box.",
             "clipping_box": CLIP_BOX,
@@ -168,7 +174,36 @@ def analyze(root):
     }
 
 
-# Each row uses identical 16:9 crops in the two columns.
+def probe_lut(root, checks, adapter):
+    """Matching the old colours alone would also pass with a Tony bypass."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "art"))
+    try:
+        from bake_gt7 import SIZE as LUT_SIZE, encode_ktx2
+    finally:
+        sys.path.pop(0)
+
+    # Use a disposable copy. Never replace the game's or the review's real LUT.
+    with tempfile.TemporaryDirectory(prefix="gt7-probe-") as folder:
+        work = Path(folder) / "work"
+        shutil.copytree(root / "studio-after-workspace", work,
+                        ignore=shutil.ignore_patterns("*.player.ron"))
+        rgba = np.full((LUT_SIZE, LUT_SIZE, LUT_SIZE, 4), 0.25, dtype="<f2")
+        rgba[..., 3] = 1
+        (work / "assets/studio/gt7.ktx2").write_bytes(encode_ktx2(rgba))
+        exe = work / ("review.exe" if sys.platform == "win32" else "review")
+        for mode in ("views", "free"):
+            run_pass(exe, Path(folder) / "probe", mode, adapter, quick_views=True, mapping="gt7")
+        # Linear 0.25 is sRGB 137. Allow a code for the final dither.
+        for view, patches in groupby(checks, key=lambda c: c["view"]):
+            frame = load(Path(folder), "probe", view)
+            for check in patches:
+                rgb = np.asarray(frame.crop(check["box"]), dtype=np.int16)
+                error = int(np.abs(rgb - 137).max())
+                check["probe_max_delta"] = error
+                check["passed"] &= error <= 1
+
+
+# Each row uses identical 16:9 crops across builds.
 VIEWS = [(view, None) for view in ("free-opening", "switch-10", "spread", "club")]
 DETAILS = [
     ("inlay", (420, 80, 1796, 854)),
@@ -183,7 +218,8 @@ MASK = [(view, None) for view in ("shaft", "inlay", "corner-vertical")]
 def sheet(root, rows, builds, width):
     height = width * 9 // 16
     gap = 6
-    canvas = Image.new("RGB", (2 * width + gap, (height + gap) * len(rows) - gap), "#222324")
+    size = ((width + gap) * len(builds) - gap, (height + gap) * len(rows) - gap)
+    canvas = Image.new("RGB", size, "#222324")
     for i, (view, box) in enumerate(rows):
         for column, build in enumerate(builds):
             frame = load(root, build, view)
@@ -196,8 +232,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--metrics-only", action="store_true")
+    parser.add_argument("--probe", action="store_true", help="test all swatches with a constant GT7 LUT")
+    parser.add_argument("--adapter", help="require this GPU for --probe")
     args = parser.parse_args()
     results = analyze(args.root)
+    if args.probe:
+        probe_lut(args.root, results["checks"], args.adapter)
+        results["method"]["probe"] = "Constant 0.25 linear GT7 LUT. All swatches must be sRGB 137 +/- 1."
+        results["passed"] &= all(check["passed"] for check in results["checks"])
     out = args.root / "report"
     out.mkdir(parents=True, exist_ok=True)
     (out / "gt7.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")

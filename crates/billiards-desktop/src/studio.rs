@@ -193,7 +193,7 @@ pub fn spawn(
 
     commands.spawn((
         Camera3d::default(),
-        crate::hybrid_tonemapping::HybridCamera,
+        crate::gt7::Gt7Camera,
         // From behind the cue, the bed covers most of the baked room. Resolve
         // visibility before evaluating lightmaps and multi-light materials.
         DepthPrepass,

@@ -14,7 +14,7 @@ cargo run --release
 
 也可以向程序传入内容清单的路径，例如 `cargo run --release -- assets/catalog.ron`。省略参数时，程序依次在当前目录、可执行文件所在目录和源码开发目录查找 `assets/catalog.ron`。分发时将 `target/release/billiards-desktop.exe` 和 `assets` 放在一起，复制资源时排除个人设置 `*.player.ron`。按 `F11` 可以在窗口和当前显示器的原生全屏之间切换。
 
-默认启用保色版 GT7。台呢、库布和木质库边沿用 TonyMcMapface，球、球杆、金属和球房使用 GT7 色调映射。启动前在 PowerShell 中设置 `$env:BILLIARDS_TONEMAP = 'tony'` 可恢复原版并跳过新增渲染步骤，设置 `$env:BILLIARDS_TONEMAP = 'gt7'` 可重新启用。详见[实机画面对照、性能与启动说明](docs/visual-review/gt7.md)。
+默认全场使用 GT7 色调映射。台呢、包布库鼻和木质库边在映射前单独校色，保留原来的绿色和深红木色。球、球杆、金属和球房沿用已有的 GT7 设置。启动前在 PowerShell 中设置 `$env:BILLIARDS_TONEMAP = 'tony'` 可切回全场 TonyMcMapface，设置 `$env:BILLIARDS_TONEMAP = 'gt7'` 可重新启用 GT7。详见[实机画面对照、性能与启动说明](docs/visual-review/gt7.md)。
 
 | 操作 | 输入 |
 | --- | --- |
@@ -134,6 +134,8 @@ cargo run --release
 库鼻在球心高度与球相切，上下两侧随即向木沿收进。直库截面上，距碰撞鼻线 0.3 mm 以内的包呢高度约为 4.7 mm。上方的小圆角接入水平顶面，下方的斜面收进约 17 mm 后贴合台面。靠近袋口时，斜面逐渐收窄，与石板切口衔接。这些尺寸是参考 ShootersPool 的乔氏桌画面和厂方照片所做的美术取值。碰撞鼻线与袋口捕获线仍由球桌规格决定。
 
 乔氏配置表列出的台呢为利百文 8848。台面采用 2048² 的颜色、法线和粗糙度贴图，每块纹理覆盖 96 mm，附完整 mip 链和 16 倍各向异性过滤。短绒的纤维方向沿台面长轴，各条库布沿自身长轴包覆库鼻。着色器沿七块灯面计算直射光，用 Charlie 分布和 Neubelt 可见性表现短绒的掠射光泽。开球线和三个球点参与同一套光照，球影从线上经过时白线也会变暗。[利百文中式 8848](https://www.liberwintex.com/Chinese/76.html) · [Filament 布料反射模型](https://google.github.io/filament/main/filament.html#materialsystem/clothmodel)
+
+杆后瞄准时，约 6 × 1.2 mm 的绒束让母球前后的台呢呈现细微的明暗变化。相邻绒束会一起弯曲，远处的细节随像素覆盖范围逐渐淡出。库布的新增绒束强度为台面的 70%。这些参数只影响画面，详见[台呢实机对照与性能测试](docs/visual-review/baize.md)。
 
 桌面程序默认最大化，以原生窗口像素前向渲染，采用单一写实档、深度预通道、4× MSAA 和轻量 HDR 辉光。球组参考 [Aramith Tournament Pro-Cup TV](https://aramith.com/regular-range-pool/) 和 [TV 配色说明](https://www.pooldawg.com/pool-table-accessories/pool-and-billiard-balls/billiards-snooker-and-pool-ball-sets/aramith-tournament-pro-cup-tv-set)。母球六红点，4/12 粉色，7/15 棕色，9–15 为条纹球。自制数字图集、双色嵌圈和条纹随物理姿态旋转。球面使用同一层抛光树脂，法线采用线性 RGBA16F，粗糙度包含稀疏微磨痕。顶灯由两条长灯和五条横灯组成。球面按反射方向比较台面、库边、袋口、球杆和全桌可见球的距离。邻球反射包含旋转后的号码、条纹和母球红点。台面按 32 × 16 个区域筛选附近的球，再计算灯面被球和球杆遮住的比例。
 
