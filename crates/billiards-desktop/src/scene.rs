@@ -1,13 +1,14 @@
 use std::{collections::BTreeMap, io, path::Path};
 
 use bevy::{camera::ScalingMode, ecs::system::SystemParam, light::NotShadowCaster, prelude::*};
-use billiards_domain::{BallRole, CUE_SLOPE, CueTipOffset, TableSpec};
+use billiards_domain::{BallRole, CUE_SLOPE, CueTipOffset, ShotCommand, TableSpec};
 use billiards_game::{Session, SessionPhase};
 use billiards_sim::SimState;
 use serde::Deserialize;
 
 use crate::{
     controls::Controls,
+    delivery,
     occlusion::ContactPatches,
     replay::Replay,
     settings::{CueKind, Settings},
@@ -438,7 +439,7 @@ fn view_projection(table: &TableSpec, lens: Lens) -> Projection {
 }
 
 fn camera_view(table: &TableSpec, anchor: Vec3, controls: &Controls) -> (Transform, Lens) {
-    if controls.overview {
+    if controls.overhead() {
         let pose = Transform::from_xyz(0.0, table.height_m + 2.0, 0.0)
             .looking_to(Vec3::NEG_Y, Vec3::NEG_Z);
         return (pose, Lens::Overview);
@@ -480,14 +481,6 @@ pub struct ViewState {
     projection: Option<(u64, Lens)>,
 }
 
-// A single decelerating stroke along the original cue axis. The endpoint is
-// fixed until release, even when a draw sends the ball back past the tip.
-fn follow_through(elapsed: f64, speed: f32) -> f32 {
-    let t = (elapsed / 0.080).clamp(0., 1.) as f32;
-    let reach = (0.016 * speed).min(0.060);
-    reach * t * (2. - t)
-}
-
 struct CueLine {
     axis: Vec3,
     /// Offset from the original ball centre to the centre of the rounded
@@ -498,6 +491,11 @@ struct CueLine {
 }
 
 impl CueLine {
+    fn strike(shot: ShotCommand, radius: f32, kind: CueKind) -> Self {
+        let dir = Vec3::new(shot.direction.x, 0., shot.direction.z);
+        Self::new(dir, radius, shot.tip, kind)
+    }
+
     fn new(dir: Vec3, radius: f32, tip: CueTipOffset, kind: CueKind) -> Self {
         let axis = (dir - Vec3::Y * CUE_SLOPE).normalize();
         let right = dir.cross(Vec3::Y);
@@ -565,30 +563,42 @@ pub fn update_view(
         state.projection = Some(view);
     }
     let (mut cue, mut visible) = cue.into_inner();
-    let (anchor, shot, kind, advance) = if let Some((clip, player)) = replay.active() {
+    let radius = table.ball_radius_m;
+    let follow = |line: &CueLine, elapsed, shot, hand| {
+        delivery::travel(
+            elapsed,
+            shot,
+            table.ball_mass_kg,
+            line.above_cloth(f32::INFINITY),
+            hand,
+        )
+    };
+    let (anchor, line, advance) = if let Some((clip, player)) = replay.active() {
         let strike = clip.strike_time();
         let elapsed = player.time - strike;
+        let line = CueLine::strike(clip.shot, radius, clip.cue);
         let advance = if elapsed < 0. {
             Some(-clip.cue_gap(player.time))
         } else {
             clip.cue_release()
                 .is_none_or(|release| player.time < strike + release)
-                .then(|| follow_through(elapsed, clip.shot.speed_mps))
+                .then(|| follow(&line, elapsed, clip.shot, clip.delivery()))
         };
-        (clip.anchor, Some(clip.shot), clip.cue, advance)
+        (clip.anchor, line, advance)
     } else if let (Some(finish), Some(shot)) = (controls.finish, controls.last_shot) {
         let elapsed = finish.elapsed(time.elapsed_secs_f64());
-        (
-            finish.anchor,
-            Some(shot),
-            settings.cue(),
-            Some(follow_through(elapsed, shot.speed_mps)),
-        )
+        let line = CueLine::strike(shot, radius, settings.cue());
+        let hand = if controls.holding_cue() {
+            replay.delivery()
+        } else {
+            None
+        };
+        let advance = follow(&line, elapsed, shot, hand);
+        (finish.anchor, line, Some(advance))
     } else {
         (
             state.anchor,
-            None,
-            settings.cue(),
+            CueLine::new(controls.direction(), radius, controls.tip(), settings.cue()),
             ready.then(|| -controls.cue_gap()),
         )
     };
@@ -599,11 +609,6 @@ pub fn update_view(
         return;
     };
     visible.set_if_neq(Visibility::Visible);
-    let (dir, tip) = shot.map_or_else(
-        || (controls.direction(), controls.tip()),
-        |shot| (Vec3::new(shot.direction.x, 0., shot.direction.z), shot.tip),
-    );
-    let line = CueLine::new(dir, table.ball_radius_m, tip, kind);
     let axis = line.axis;
     cue.translation = anchor + line.apex(line.above_cloth(advance));
     let side = Vec3::Y.cross(axis).normalize();
@@ -644,24 +649,38 @@ mod view_tests {
     }
 
     #[test]
-    fn the_cue_only_moves_forward_and_stays_at_its_endpoint() {
-        for (speed, reach) in [
-            (0.3, 0.0048),
-            (1., 0.016),
-            (2., 0.032),
-            (4.5, 0.060),
-            (11., 0.060),
-        ] {
-            let mut previous = follow_through(0., speed);
-            assert_eq!(previous, 0.);
-            for ms in 1..=80 {
-                let advance = follow_through(ms as f64 / 1000., speed);
-                assert!(advance >= previous);
-                previous = advance;
-            }
-            assert!((follow_through(0.040, speed) - 0.75 * reach).abs() < 1e-6);
-            for at in [0.080, 0.18, 0.4, 0.48, 3.5, 60.] {
-                assert!((follow_through(at, speed) - reach).abs() < 1e-6);
+    fn every_cue_brakes_before_the_cloth_even_with_maximum_extension() {
+        let table = table();
+        let mut hand = delivery::Delivery::default();
+        hand.shaft_mps = 9.;
+        hand.push(0., 0.040, 0.50);
+        for cue in CueKind::ALL {
+            for height in [0., -0.35, -0.5] {
+                for speed in [0.05, 0.3, 1.2, 2., 4.5, 6.5, 11., 12.] {
+                    let mut shot =
+                        ShotCommand::centered(billiards_domain::Point::new(1., 0.), speed);
+                    shot.tip.height = height;
+                    let line = CueLine::strike(shot, table.ball_radius_m, cue);
+                    let clearance = line.above_cloth(f32::INFINITY);
+                    let at = |elapsed, input| {
+                        delivery::travel(elapsed, shot, table.ball_mass_kg, clearance, input)
+                    };
+                    let end = at(0.135, None);
+                    assert_eq!(at(0., Some(&hand)), 0.);
+                    assert_eq!(end, at(2., None));
+                    let mut last = 0.;
+                    for ms in 1..=240 {
+                        let advance = at(ms as f64 / 1000., Some(&hand));
+                        assert!(advance + 1e-7 >= last && advance <= clearance + 1e-7);
+                        assert!(
+                            table.ball_radius_m + line.apex(advance).y
+                                >= cue.tip_mm() * 0.0005 - 1e-6
+                        );
+                        last = advance;
+                    }
+                    assert_eq!(at(60., Some(&hand)), last);
+                    assert!(last > end && last - end <= (0.5 * end).min(0.025) + 1e-7);
+                }
             }
         }
     }

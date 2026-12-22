@@ -183,6 +183,9 @@ pub struct Setup {
 /// Rise of the butt per metre along the table, shared by the cue pose and strike.
 pub const CUE_SLOPE: f32 = 0.065;
 
+/// Effective shaft and butt mass shared by shot calibration and cue recoil.
+pub const CUE_MASS_KG: f32 = 0.567;
+
 /// Contact point on the ball, viewed down the shaft, in units of ball radius.
 /// Positive values mean right english and follow respectively.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -206,7 +209,6 @@ impl CueTipOffset {
     /// At equal shaft speed, a larger lever arm sends more energy into rotation.
     /// Normalize to the existing centre-ball calibration. Fixed-speed shots bypass this.
     pub fn speed_factor(self, ball_mass_kg: f32) -> f32 {
-        const CUE_MASS_KG: f32 = 0.567;
         let center = 1.0 + ball_mass_kg / CUE_MASS_KG;
         center / (center + 2.5 * (self.side * self.side + self.height * self.height))
     }

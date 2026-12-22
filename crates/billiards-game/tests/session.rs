@@ -65,6 +65,47 @@ fn skip_spin(app: &mut App) -> bool {
 }
 
 #[test]
+fn delayed_strikes_reserve_one_turn_and_preserve_the_physical_clock() {
+    let mut app = host(catalog(), TrainingRules, 1);
+    let mut reference = host(catalog(), TrainingRules, 1);
+    let shot = ShotCommand::centered(Point::new(1., 0.), 2.);
+    let start = app.world().resource::<SimState>().balls["cue"].position;
+    for cancel in [true, false] {
+        let mut session = app.world_mut().resource_mut::<Session>();
+        assert!(session.shoot_after_ticks(shot, 3));
+        assert_eq!(session.phase(), SessionPhase::InMotion);
+        assert!(!session.shoot(shot));
+        for _ in 0..3 {
+            app.update();
+            assert!(app.world().resource::<Session>().active_command().is_none());
+            let state = app.world().resource::<SimState>();
+            assert_eq!(state.tick(), 0);
+            assert_eq!(state.balls["cue"].position, start);
+        }
+        if cancel {
+            app.world_mut().resource_mut::<Session>().reset();
+            app.update();
+            assert_eq!(
+                app.world().resource::<Session>().phase(),
+                SessionPhase::Ready
+            );
+        }
+    }
+    assert!(reference.world_mut().resource_mut::<Session>().shoot(shot));
+    for tick in 1..=200 {
+        app.update();
+        reference.update();
+        let actual = app.world().resource::<SimState>();
+        let expected = reference.world().resource::<SimState>();
+        assert_eq!(actual.tick(), tick);
+        assert_eq!(actual.facts, expected.facts);
+        for id in expected.balls.keys() {
+            assert_eq!(actual.poses(id), expected.poses(id));
+        }
+    }
+}
+
+#[test]
 fn invalid_offsets_and_squirt_are_rejected_before_queueing() {
     let mut app = host(catalog(), TrainingRules, 4);
     let mut session = app.world_mut().resource_mut::<Session>();

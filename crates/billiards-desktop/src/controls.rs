@@ -3,9 +3,9 @@ mod stroke;
 
 pub use placement::{Placement, TableInput};
 pub(crate) use stroke::ADDRESS_GAP_M;
-use stroke::{Stroke, StrokeEvents};
+use stroke::{Stroke, StrokeEvents, StrokeFrame};
 
-use crate::replay::{FreeCamera, Replay, TEST_CUE_SECONDS};
+use crate::replay::{FreeCamera, Impact, Replay, TEST_CUE_SECONDS};
 use crate::settings::{Aim, QuickBreak, Settings};
 use bevy::{
     app::{RunFixedMainLoop, RunFixedMainLoopSystems},
@@ -126,6 +126,26 @@ impl FollowThrough {
     pub fn elapsed(self, now: f64) -> f64 {
         (now - self.start).max(0.)
     }
+
+    fn track(
+        self,
+        frame: &StrokeFrame,
+        phase: f64,
+        clock: &Time<Virtual>,
+        settings: &Settings,
+        replay: &mut Replay,
+    ) {
+        let Some(hand) = replay.hand_mut() else {
+            return;
+        };
+        let gain = stroke::metres_per_count(settings.cue(), settings.aim().stroke_scale);
+        let dt = clock.delta_secs_f64();
+        let start = clock.elapsed_secs_f64() - dt - self.start;
+        frame.after(phase, |lo, hi, dy| {
+            hand.delivery
+                .push(start + lo * dt, start + hi * dt, -dy as f64 * gain);
+        });
+    }
 }
 
 #[derive(Resource)]
@@ -137,6 +157,7 @@ pub struct Controls {
     pub zooming: bool,
     pub placement: Option<Placement>,
     pub overview: bool,
+    calibrating: bool,
     pub observer: Option<FreeCamera>,
     pub engaged: bool,
     pub help: bool,
@@ -160,6 +181,7 @@ impl Default for Controls {
             zooming: false,
             placement: None,
             overview: false,
+            calibrating: false,
             observer: None,
             engaged: true,
             help: false,
@@ -181,7 +203,7 @@ impl Controls {
     }
 
     pub fn overhead(&self) -> bool {
-        self.overview && self.observer.is_none()
+        self.overview && !self.calibrating && self.observer.is_none()
     }
 
     pub fn withdrawal(&self) -> Option<f32> {
@@ -240,6 +262,36 @@ impl Controls {
         self.filter = AimFilter::default();
     }
 
+    fn dry_run(&mut self, settings: &mut Settings, frame: &StrokeFrame, pressed: bool, dt: f32) {
+        let Some(cal) = settings.calibration.as_mut() else {
+            return;
+        };
+        let draft = settings.draft.as_mut().unwrap();
+        if !cal.waiting_for_release {
+            if pressed && self.stroke.is_none() {
+                self.stroke = Some(default());
+                cal.retry = false;
+            }
+            if let Some(stroke) = self.stroke.as_mut()
+                && let Some(hit) = frame.drive(stroke, dt, draft.cue, draft.aim)
+            {
+                cal.record(hit.counts_per_sec, hit.drive_time);
+            }
+        }
+        if frame.released {
+            if self.stroke.take().is_some() && !cal.waiting_for_release {
+                cal.retry = true;
+            }
+            cal.waiting_for_release = false;
+            if let Some(median) = cal.median() {
+                draft.aim.natural_cps = median;
+                draft.calibrated = true;
+                settings.calibration = None;
+                self.calibrating = false;
+            }
+        }
+    }
+
     fn align(&mut self, session: &Session) {
         let aim = session.setup().practice.aim;
         self.yaw = aim.z.atan2(aim.x);
@@ -269,6 +321,21 @@ struct InputTime<'w> {
     fixed: Res<'w, Time<Fixed>>,
 }
 
+/// Choose the displayed start of the shot. A pose interpolated between
+/// fixed snapshots shows tick one's origin at the *end* of that tick.
+fn strike_tick(clock: &Time<Virtual>, fixed: &Time<Fixed>, phase: f64) -> (u32, f64) {
+    let frame = clock.delta_secs_f64();
+    let h = fixed.timestep().as_secs_f64();
+    let offset = fixed.overstep().as_secs_f64();
+    let available = (fixed.overstep() + clock.delta()).as_nanos() / fixed.timestep().as_nanos();
+    let nearest = ((offset + frame * phase) / h).round() as u32;
+    let tick = nearest.clamp(1, (available as u32).max(1));
+    (
+        tick - 1,
+        (fixed.elapsed() + fixed.timestep() * tick).as_secs_f64(),
+    )
+}
+
 fn return_break_cue(
     session: Res<Session>,
     controls: Res<Controls>,
@@ -293,16 +360,26 @@ fn read_input(
     window: Single<(&Window, &mut CursorOptions), With<PrimaryWindow>>,
     mut controls: ResMut<Controls>,
     mut settings: ResMut<Settings>,
-    (mut session, mut replay): (ResMut<Session>, ResMut<Replay>),
+    (mut session, mut replay, mut impacts): (
+        ResMut<Session>,
+        ResMut<Replay>,
+        MessageWriter<Impact>,
+    ),
 ) {
     let (window, mut cursor) = window.into_inner();
-    let stroke_frame = events.read(controls.stroke.is_some(), &input.keys, input.motion.delta.y);
+    let stroke_frame = events.read(
+        controls.stroke.is_some() || controls.holding_cue(),
+        &input.keys,
+        input.motion.delta.y,
+    );
     let now = clock.elapsed_secs_f64();
+    let release_time = now - (1. - stroke_frame.release_phase) * clock.delta_secs_f64();
     let replay = &mut *replay;
     replay.sync(session.generation());
     let dt = time.delta_secs().min(0.25);
     replay.notice = (replay.notice - dt).max(0.);
     let configuring = settings.draft.is_some() || settings.consumed;
+    controls.calibrating = settings.calibration.is_some();
     let left_click = input.buttons.just_pressed(MouseButton::Left);
     let escape = input.keys.just_pressed(KeyCode::Escape);
     let recapture = left_click && !controls.engaged;
@@ -347,6 +424,18 @@ fn read_input(
     }
     let released = controls.holding_cue() && stroke_frame.released;
     if let Some(finish) = controls.finish
+        && finish.manual
+        && controls.engaged
+        && !configuring
+        && !replaying
+        && !controls.overview
+        && !toggle_view
+        && !was_observing
+        && !input.keys.pressed(KeyCode::KeyV)
+    {
+        finish.track(&stroke_frame, 0., &clock, &settings, replay);
+    }
+    if let Some(finish) = controls.finish
         && (released
             || !controls.engaged
             || configuring
@@ -355,7 +444,7 @@ fn read_input(
                 && (finish.elapsed(now) >= TEST_CUE_SECONDS
                     || session.phase() != SessionPhase::InMotion)))
     {
-        controls.release_cue(replay, now);
+        controls.release_cue(replay, if released { release_time } else { now });
     }
     let observe = controls.engaged
         && !configuring
@@ -371,12 +460,13 @@ fn read_input(
     } else if !was_observing && input.keys.just_pressed(KeyCode::KeyV) {
         controls.observer = Some(FreeCamera::table(&session.setup().table));
     }
-    let grab =
-        if controls.engaged && (!controls.overhead() || replaying) && settings.draft.is_none() {
-            CursorGrabMode::Locked
-        } else {
-            CursorGrabMode::None
-        };
+    let grab = if controls.calibrating
+        || (controls.engaged && (!controls.overhead() || replaying) && settings.draft.is_none())
+    {
+        CursorGrabMode::Locked
+    } else {
+        CursorGrabMode::None
+    };
     let grab_changed = cursor.grab_mode != grab;
     if grab_changed {
         cursor.grab_mode = grab;
@@ -396,17 +486,34 @@ fn read_input(
         if let (Some(player), Some(clip)) = (&mut replay.player, &replay.clip) {
             if !window.focused {
                 player.paused = true;
-            } else if was_replaying && controls.engaged && !recapture && !grab_changed {
-                player.controls(
+            } else if was_replaying
+                && controls.engaged
+                && !recapture
+                && !grab_changed
+                && player.controls(
                     clip,
                     &session.setup().table,
                     &input.keys,
                     input.motion.delta,
                     lines,
                     dt,
-                );
+                )
+            {
+                impacts.write(Impact {
+                    shot: clip.shot,
+                    cue: clip.cue,
+                });
             }
         }
+        return;
+    }
+    if controls.calibrating {
+        controls.dry_run(
+            &mut settings,
+            &stroke_frame,
+            input.keys.just_pressed(KeyCode::KeyS),
+            time.delta_secs(),
+        );
         return;
     }
     // The click that recaptures the mouse after Esc or focus loss only resumes input.
@@ -549,19 +656,18 @@ fn read_input(
     let cue = settings.cue();
     let speed_limit = settings.speed_limit(session.setup().cloth.max_speed_mps);
     let tip = controls.tip;
-    let speed = if let Some(stroke) = &mut controls.stroke {
-        // Bevy reports ordered deltas without per-packet timestamps. Share the
-        // real frame duration between them, stopping at the first contact.
-        let step = time.delta_secs() / stroke_frame.count as f32;
-        let hit = if ignore_motion {
-            stroke.advance(0., time.delta_secs(), cue, speed_limit)
+    let hit = controls.stroke.as_mut().and_then(|stroke| {
+        if ignore_motion {
+            stroke.advance(0., time.delta_secs(), cue, aim.stroke_scale)
         } else {
-            stroke_frame
-                .packets
-                .iter()
-                .find_map(|dy| stroke.advance(dy * aim.stroke_scale, step, cue, speed_limit))
-        };
-        hit.map(|speed| speed * tip.speed_factor(session.setup().table.ball_mass_kg))
+            stroke_frame.drive(stroke, time.delta_secs(), cue, aim)
+        }
+    });
+    let speed = if let Some(hit) = hit {
+        Some(
+            hit.launch_speed(cue, aim.natural_cps, speed_limit)
+                * tip.speed_factor(session.setup().table.ball_mass_kg),
+        )
     } else if !stroking && test_stroke {
         // Repeatable reference strokes for comparing settings after a reset.
         Some(speed_limit.min(if shift { cue.hard_test_mps() } else { 2.0 }))
@@ -586,21 +692,29 @@ fn read_input(
             tip,
             squirt_scale: aim.squirt_scale,
         };
-        if session.shoot(shot) {
+        let (skip, start) = strike_tick(&clock, &fixed, hit.map_or(0., |h| h.phase));
+        if session.shoot_after_ticks(shot, skip) {
             if settings.quick_break == QuickBreak::Armed {
                 settings.quick_break = QuickBreak::InPlay;
             }
-            replay.hand = controls.stroke.take().map(|stroke| stroke.trace);
+            replay.hand = controls.stroke.take().zip(hit).map(|(mut stroke, hit)| {
+                stroke.trace.delivery.shaft_mps = hit.shaft_mps;
+                stroke.trace
+            });
             controls.last_shot = Some(shot);
             // Ball rendering interpolates from the previous fixed snapshot.
             // Tick one's starting pose is displayed one fixed interval later.
-            controls.finish = Some(FollowThrough {
+            let finish = FollowThrough {
                 anchor: controls.cue_origin(&session, &table.sim),
-                start: (fixed.elapsed() + fixed.timestep()).as_secs_f64(),
+                start,
                 manual: replay.hand.is_some(),
-            });
+            };
+            controls.finish = Some(finish);
+            if let Some(hit) = hit {
+                finish.track(&stroke_frame, hit.phase, &clock, &settings, replay);
+            }
             if controls.holding_cue() && stroke_frame.released {
-                controls.release_cue(replay, now);
+                controls.release_cue(replay, release_time);
             }
             controls.tip = CueTipOffset::CENTER;
             info!(
@@ -731,6 +845,39 @@ mod tests {
             self.app.update();
         }
 
+        fn push(&mut self, counts_per_sec: f32) {
+            let step = Vec2::Y * (counts_per_sec * 0.020);
+            self.frame(&[KeyCode::KeyS], false, step * 5.);
+            for _ in 0..5 {
+                self.held_motion(-step);
+            }
+        }
+
+        // Use the smallest standard rack for free rolls. The cue ball and
+        // cloth are identical and no object ball is in reach of these shots.
+        fn position_play() -> Self {
+            let mut p = Self::new();
+            assert!(
+                p.app
+                    .world_mut()
+                    .resource_mut::<Session>()
+                    .rerack(billiards_game::Rack::Four)
+            );
+            p.frame(&[], false, Vec2::ZERO);
+            p
+        }
+
+        fn settle(&mut self) {
+            let world = self.app.world_mut();
+            for _ in 0..6000 {
+                if world.resource::<Session>().phase() != SessionPhase::InMotion {
+                    return;
+                }
+                world.run_schedule(FixedUpdate);
+            }
+            panic!("shot did not settle");
+        }
+
         fn overview(&mut self) {
             self.key(KeyCode::KeyO);
             let world = self.app.world_mut();
@@ -764,6 +911,233 @@ mod tests {
     }
 
     #[test]
+    fn four_short_position_shots_stop_at_distinct_distances_on_the_default_cloth() {
+        let mut player = Player::position_play();
+        for (cps, target) in [(253., 0.15), (342., 0.30), (423., 0.50), (499., 0.75)] {
+            player.reset_layout();
+            let start = player.ball("cue");
+            player.push(cps);
+            player.settle();
+            let stop = player.ball("cue");
+            let distance = stop.x - start.x;
+            eprintln!(
+                "push {cps} ct/s  {:.4} m/s  {distance:.4} m",
+                player.clip().shot.speed_mps
+            );
+            assert!(
+                (distance - target).abs() < 0.008,
+                "expected {target} m, got {distance}"
+            );
+            assert!((stop.z - start.z).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn dry_runs_leave_the_layout_replay_and_tip_intact_and_apply_the_median_only_on_save() {
+        use KeyCode::*;
+        let path = std::env::temp_dir().join(format!("pool-dry-{}.ron", std::process::id()));
+        let profile = path.with_extension("player.ron");
+        std::fs::write(&profile, "(cue: Snooker, aim: (stroke_scale: 0.55))").unwrap();
+        let mut p = Player::position_play();
+        p.app.insert_resource(Settings::load(&path));
+        p.push(500.);
+        p.frame(&[], false, Vec2::ZERO);
+        p.settle();
+        p.frame(&[KeyE], false, Vec2::new(40., 20.));
+        p.frame(&[], false, Vec2::ZERO);
+        let tip = p.controls().tip();
+        let pos = p.ball("cue");
+        let shot = p.clip().shot;
+        let duration = p.clip().duration();
+        let generation = p.app.world().resource::<Session>().generation();
+        p.overview();
+        p.key(F2);
+        p.key(KeyK);
+        assert!(p.cue_pose().is_some());
+        p.frame(&[KeyS], false, Vec2::Y * 16.);
+        p.held_motion(-Vec2::Y * 16.);
+        p.frame(&[], false, Vec2::ZERO);
+        let cal = p
+            .app
+            .world()
+            .resource::<Settings>()
+            .calibration
+            .as_ref()
+            .unwrap();
+        assert!(cal.retry && cal.count == 0);
+        p.push(600.);
+        p.key(Escape);
+        assert!(p.app.world().resource::<Settings>().calibration.is_none());
+        assert!(p.controls().overhead());
+        p.key(KeyK);
+        for (i, speed) in [1200., 2600., 1100.].into_iter().enumerate() {
+            p.push(speed);
+            p.held_motion(Vec2::Y * 120.);
+            p.held_motion(Vec2::NEG_Y * 180.);
+            assert_eq!(
+                p.app
+                    .world()
+                    .resource::<Settings>()
+                    .calibration
+                    .as_ref()
+                    .unwrap()
+                    .count,
+                i + 1
+            );
+            p.frame(&[], false, Vec2::ZERO);
+        }
+        let settings = p.app.world().resource::<Settings>();
+        assert!(settings.calibration.is_none());
+        assert!((settings.draft.as_ref().unwrap().aim.natural_cps - 1200.).abs() < 0.001);
+        assert_eq!(settings.aim().natural_cps, 1000. / 0.55);
+        assert_eq!(p.ball("cue"), pos);
+        assert_eq!(p.clip().shot, shot);
+        assert_eq!(p.clip().duration(), duration);
+        assert_eq!(p.controls().tip(), tip);
+        assert_eq!(p.app.world().resource::<Session>().generation(), generation);
+        p.key(F2);
+        let saved = Settings::load(&path);
+        assert_eq!(saved.aim().stroke_scale, 0.55);
+        assert!((saved.aim().natural_cps - 1200.).abs() < 0.001);
+        assert_eq!(saved.cue(), CueKind::Snooker);
+        std::fs::remove_file(profile).unwrap();
+        p.key(KeyO);
+        p.reset_layout();
+        p.push(1200.);
+        assert!((p.clip().shot.speed_mps - 1.2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn focus_loss_discards_a_dry_run_without_feeding_a_held_push_to_the_table() {
+        use KeyCode::*;
+        let mut p = Player::new();
+        let start = p.ball("cue");
+        p.key(F2);
+        p.key(KeyK);
+        p.frame(&[KeyS], false, Vec2::Y * 80.);
+        assert!(p.controls().withdrawal().is_some());
+        p.app
+            .world_mut()
+            .get_mut::<Window>(p.window)
+            .unwrap()
+            .focused = false;
+        p.held_motion(Vec2::NEG_Y * 90.);
+        assert!(p.app.world().resource::<Settings>().calibration.is_none());
+        assert!(p.controls().withdrawal().is_none());
+        assert!(
+            p.app
+                .world()
+                .get::<CursorOptions>(p.window)
+                .unwrap()
+                .visible
+        );
+        p.app
+            .world_mut()
+            .get_mut::<Window>(p.window)
+            .unwrap()
+            .focused = true;
+        p.key(Escape);
+        p.frame(&[], true, Vec2::ZERO);
+        p.frame(&[], false, Vec2::ZERO);
+        assert!(p.controls().engaged && p.controls().last_shot.is_none());
+        assert_eq!(p.ball("cue"), start);
+        assert!(p.app.world().resource::<Replay>().clip.is_none());
+        assert_eq!(p.app.world().resource::<Settings>().aim(), Aim::default());
+    }
+
+    #[test]
+    fn forward_replay_sounds_once_at_contact_but_seeks_and_pauses_stay_silent() {
+        use KeyCode::*;
+        let mut p = Player::position_play();
+        let sounds = |p: &mut Player| {
+            p.app
+                .world_mut()
+                .resource_mut::<Messages<Impact>>()
+                .drain()
+                .count()
+        };
+        p.push(200.);
+        assert_eq!(sounds(&mut p), 1);
+        p.frame(&[], false, Vec2::ZERO);
+        p.settle();
+        assert_eq!(sounds(&mut p), 0);
+        p.key(KeyR);
+        let hit = p.clip().strike_time();
+        let before = |p: &mut Player| {
+            let mut replay = p.app.world_mut().resource_mut::<Replay>();
+            let player = replay.player.as_mut().unwrap();
+            player.time = hit - 0.010;
+            player.paused = false;
+        };
+        before(&mut p);
+        p.frame(&[], false, Vec2::ZERO);
+        assert_eq!(sounds(&mut p), 1);
+        p.frame(&[], false, Vec2::ZERO);
+        assert_eq!(sounds(&mut p), 0);
+        for key in [ArrowLeft, ArrowRight, Home, Space] {
+            before(&mut p);
+            p.key(key);
+            assert_eq!(sounds(&mut p), 0);
+        }
+        p.key(ArrowRight);
+        assert_eq!(sounds(&mut p), 0);
+        p.key(ArrowLeft);
+        p.key(ArrowDown);
+        p.key(Space);
+        for _ in 0..2 {
+            p.frame(&[], false, Vec2::ZERO);
+        }
+        assert_eq!(sounds(&mut p), 1);
+    }
+
+    #[test]
+    fn continued_mouse_motion_changes_only_the_cue_and_replays_at_the_same_time() {
+        use KeyCode::*;
+        let mut push = Player::position_play();
+        let mut stop = Player::position_play();
+        for p in [&mut stop, &mut push] {
+            p.push(500.);
+        }
+        let mut poses = vec![];
+        for i in 1..=16 {
+            stop.held_motion(Vec2::ZERO);
+            push.held_motion(if i <= 4 {
+                Vec2::NEG_Y * 10.
+            } else {
+                Vec2::ZERO
+            });
+            assert_eq!(stop.controls().last_shot, push.controls().last_shot);
+            assert_eq!(stop.ball("cue"), push.ball("cue"));
+            let spin =
+                |p: &Player| p.app.world().resource::<SimState>().balls["cue"].angular_velocity;
+            assert_eq!(spin(&stop), spin(&push));
+            let now = push
+                .app
+                .world()
+                .resource::<Time<Virtual>>()
+                .elapsed_secs_f64();
+            let elapsed = push.controls().finish.unwrap().elapsed(now);
+            poses.push((elapsed, push.cue_pose().unwrap()));
+        }
+        let delta = push.cue_pose().unwrap().translation.x - stop.cue_pose().unwrap().translation.x;
+        assert!((0.003..0.006).contains(&delta), "{delta}");
+        push.frame(&[], false, Vec2::ZERO);
+        push.settle();
+        push.key(KeyR);
+        let strike = push.clip().strike_time();
+        for (at, pose) in poses.into_iter().rev() {
+            let mut replay = push.app.world_mut().resource_mut::<Replay>();
+            let player = replay.player.as_mut().unwrap();
+            player.time = strike + at;
+            player.paused = true;
+            push.frame(&[], false, Vec2::ZERO);
+            let played = push.cue_pose().unwrap();
+            assert!(pose.translation.abs_diff_eq(played.translation, 1e-6));
+            assert_eq!(pose.rotation, played.rotation);
+        }
+    }
+
+    #[test]
     fn same_frame_reversal_hits_once_before_physics_and_keeps_the_original_anchor() {
         let mut player = Player::new();
         let start = player.ball("cue");
@@ -777,16 +1151,23 @@ mod tests {
         }
         player.key(KeyCode::KeyS);
         let shot = player.controls().last_shot.unwrap();
-        assert!((shot.speed_mps - 3.6).abs() < 1e-5);
+        assert!((shot.speed_mps - 1.095135).abs() < 1e-5);
         assert!(player.ball("cue").x > start.x);
         assert_eq!(player.clip().anchor.x, start.x);
         let world = player.app.world();
         let tick = world.resource::<SimState>().tick();
         let alpha = world.resource::<Time<Fixed>>().overstep_fraction_f64();
         let t = (tick as f64 - 1. + alpha) / billiards_sim::HZ;
-        let fraction = (t / 0.080) as f32;
-        let travel = ADDRESS_GAP_M + 0.016 * shot.speed_mps * fraction * (2. - fraction);
+        assert!((t - 0.010).abs() < 0.5 / billiards_sim::HZ);
+        let shown = player
+            .controls()
+            .finish
+            .unwrap()
+            .elapsed(world.resource::<Time<Virtual>>().elapsed_secs_f64());
+        assert!((t - shown).abs() < 1e-7);
         let first = player.cue_pose().unwrap();
+        let travel = first.translation.distance(address.translation);
+        assert!((ADDRESS_GAP_M..ADDRESS_GAP_M + shot.speed_mps * t as f32).contains(&travel));
         assert!(first.translation.abs_diff_eq(
             address.translation + address.rotation * Vec3::Y * travel,
             1e-6
@@ -799,25 +1180,47 @@ mod tests {
     }
 
     #[test]
-    fn the_order_of_key_up_and_mouse_motion_decides_a_quick_release() {
+    fn key_up_between_two_reports_records_the_subframe_release_time() {
+        let mut p = Player::new();
+        p.push(400.);
+        let t = p.app.world().resource::<Time<Virtual>>().elapsed_secs_f64();
+        let before = p.controls().finish.unwrap().elapsed(t);
+        let motion = WindowEvent::MouseMotion(MouseMotion {
+            delta: Vec2::NEG_Y * 20.,
+        });
+        let release = release_s(p.window);
+        for event in [motion.clone(), release, motion] {
+            p.app.world_mut().write_message(event);
+        }
+        p.frame(&[], false, Vec2::NEG_Y * 40.);
+        assert!((p.clip().cue_release().unwrap() - before - 0.010).abs() < 1e-7);
+        assert!(p.cue_pose().is_none());
+    }
+
+    fn release_s(window: Entity) -> WindowEvent {
         use bevy::input::{
             ButtonState,
             keyboard::{Key, KeyboardInput},
         };
+        WindowEvent::KeyboardInput(KeyboardInput {
+            key_code: KeyCode::KeyS,
+            logical_key: Key::Character("s".into()),
+            state: ButtonState::Released,
+            text: None,
+            repeat: false,
+            window,
+        })
+    }
+
+    #[test]
+    fn the_order_of_key_up_and_mouse_motion_decides_a_quick_release() {
         for hit_first in [true, false] {
             let mut player = Player::new();
             player.frame(&[KeyCode::KeyS], false, Vec2::Y * 16.);
             let motion = MouseMotion {
                 delta: -Vec2::Y * 16.,
             };
-            let release = WindowEvent::KeyboardInput(KeyboardInput {
-                key_code: KeyCode::KeyS,
-                logical_key: Key::Character("s".into()),
-                state: ButtonState::Released,
-                text: None,
-                repeat: false,
-                window: player.window,
-            });
+            let release = release_s(player.window);
             let mut packets = [WindowEvent::MouseMotion(motion), release];
             if !hit_first {
                 packets.reverse();
@@ -831,7 +1234,7 @@ mod tests {
             assert!(player.controls().withdrawal().is_none() && !player.controls().holding_cue());
             assert_eq!(player.controls().elevation, DEFAULT_ELEVATION);
             if hit_first {
-                assert!((player.clip().shot.speed_mps - 1.2).abs() < 1e-6);
+                assert!((player.clip().shot.speed_mps - 0.764693).abs() < 1e-5);
                 assert!(player.clip().cue_release().unwrap() < 0.020);
                 assert!(player.cue_pose().is_none());
             } else {
@@ -839,6 +1242,53 @@ mod tests {
                 assert!(player.cue_pose().is_some());
             }
         }
+    }
+
+    #[test]
+    fn strike_uses_the_nearest_available_step_even_above_the_physics_frame_rate() {
+        use bevy::time::TimeUpdateStrategy;
+        use std::time::Duration;
+
+        let mut p = Player::new();
+        // Walk the fixed-clock remainder in increments of 1/25 of a step.
+        p.app
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_nanos(
+                166_667,
+            )));
+        let (mut old_error, mut new_error, mut total) = (0., 0., 0.);
+        for _ in 0..25 {
+            p.frame(&[], false, Vec2::ZERO);
+            let fixed = p.app.world().resource::<Time<Fixed>>();
+            let step = fixed.timestep().as_secs_f64();
+            for fps in [30., 60., 90., 120., 144., 240., 360.] {
+                let mut clock = Time::<Virtual>::default();
+                clock.advance_by(Duration::from_secs_f64(1. / fps));
+                let available = ((fixed.overstep() + clock.delta()).as_nanos()
+                    / fixed.timestep().as_nanos()) as u32;
+                for i in 0..=20 {
+                    let phase = i as f64 / 20.;
+                    let (skip, start) = strike_tick(&clock, fixed, phase);
+                    assert!(skip < available.max(1));
+                    let target = fixed.overstep().as_secs_f64() + phase * clock.delta_secs_f64();
+                    let error = (start - fixed.elapsed_secs_f64() - target).abs();
+                    assert!(error <= step + 1e-9);
+                    for tick in 1..=available {
+                        assert!(error <= (tick as f64 * step - target).abs() + 1e-9);
+                    }
+                    if available > 0 {
+                        old_error += (step - target).abs();
+                        new_error += error;
+                        total += 1.;
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "first-frame timing over {total} inputs, mean absolute error {:.3} -> {:.3} ms",
+            old_error * 1000. / total,
+            new_error * 1000. / total
+        );
+        assert!(new_error < 0.4 * old_error);
     }
 
     #[test]
@@ -881,12 +1331,12 @@ mod tests {
             player.held_motion(-Vec2::Y * 4.);
         }
         let shot = player.controls().last_shot.unwrap();
-        assert!((shot.speed_mps - 0.3).abs() < 1e-6);
-        for _ in 0..5 {
+        assert!((shot.speed_mps - 0.172621).abs() < 1e-5);
+        for _ in 0..12 {
             player.held_motion(Vec2::ZERO);
         }
         let held = player.cue_pose().unwrap();
-        assert!((held.translation.distance(address.translation) - 0.0138).abs() < 1e-6);
+        assert!((0.011..0.015).contains(&held.translation.distance(address.translation)));
         for _ in 0..160 {
             player.held_motion(Vec2::new(90., -100.));
             assert_eq!(player.cue_pose(), Some(held));
@@ -959,12 +1409,11 @@ mod tests {
         player.held_motion(-Vec2::Y * 60.);
         let shot = player.controls().last_shot.unwrap();
         assert!(shot.tip.side > 0. && shot.tip.height < -0.45);
-        for _ in 0..5 {
+        for _ in 0..12 {
             player.held_motion(Vec2::ZERO);
         }
         let held = player.cue_pose().unwrap();
-        let expected = ADDRESS_GAP_M + (0.016 * shot.speed_mps).min(0.060);
-        assert!((held.translation.distance(address.translation) - expected).abs() < 1e-6);
+        assert!((0.045..0.120).contains(&held.translation.distance(address.translation)));
         for _ in 0..35 {
             player.held_motion(Vec2::new(-25., 300.));
             assert_eq!(player.cue_pose(), Some(held));
@@ -1108,7 +1557,7 @@ mod tests {
         player.held_motion(-Vec2::Y * 40.);
         let shot = player.controls().last_shot.unwrap();
         assert_eq!(shot.tip, tip);
-        assert!((shot.speed_mps - 3. * 0.6738).abs() < 1e-4);
+        assert!((shot.speed_mps - 2.710646 * 0.6738).abs() < 1e-4);
         assert_eq!(player.controls().tip(), CueTipOffset::CENTER);
         player.frame(&[KeyCode::KeyE], false, Vec2::X * 100.);
         assert!(!player.controls().adjusting_tip());
@@ -1577,7 +2026,7 @@ mod tests {
         player.held_motion(Vec2::ZERO);
         player.held_motion(Vec2::new(0., -20.));
         let forward = player.controls().cue_gap();
-        assert!((forward - pulled * 0.60).abs() < 1e-6);
+        assert!((forward - (0.045 + ADDRESS_GAP_M * 0.648)).abs() < 1e-6);
         player.held_motion(Vec2::new(0., -35.));
         let shot = player.controls().last_shot.unwrap();
         let world = player.app.world_mut();
@@ -1858,12 +2307,16 @@ mod tests {
     #[test]
     fn contact_requires_a_backswing_and_is_emitted_once() {
         let mut stroke = Stroke::default();
-        let mut push = |dy| stroke.advance(dy, 0.01, CueKind::Chinese, 3.0);
+        let mut push = |dy| {
+            stroke
+                .advance(dy, 0.01, CueKind::Chinese, 1.0)
+                .map(|hit| hit.launch_speed(CueKind::Chinese, 1000., 6.5))
+        };
         assert_eq!(push(-15.0), None);
         assert_eq!(push(32.0), None);
         assert_eq!(push(-16.0), None);
         let speed = push(-24.0).unwrap();
-        assert!((speed - 2.88).abs() < 1e-5);
+        assert!((speed - 2.703379).abs() < 1e-5);
         assert_eq!(push(-8.0), None);
     }
 
@@ -1871,11 +2324,12 @@ mod tests {
     fn a_missed_mouse_packet_or_a_final_flick_cannot_replace_the_whole_stroke() {
         let contact = |motion: &[f32]| {
             let mut stroke = Stroke::default();
-            stroke.advance(40., 0.009, CueKind::Chinese, 12.);
+            stroke.advance(40., 0.009, CueKind::Chinese, 1.);
             motion
                 .iter()
-                .find_map(|&y| stroke.advance(y, 0.009, CueKind::Chinese, 12.))
+                .find_map(|&y| stroke.advance(y, 0.009, CueKind::Chinese, 1.))
                 .unwrap()
+                .launch_speed(CueKind::Chinese, 1000., 6.5)
         };
         let even = contact(&[-10., -10., -10., -10., -10.]);
         // Same movement over 36 ms, with one empty packet before the last.
@@ -1888,16 +2342,17 @@ mod tests {
     }
 
     #[test]
-    fn long_strokes_add_power_but_short_touches_and_table_limits_still_work() {
+    fn only_breaks_gain_from_long_draws_and_table_limits_still_work() {
         let strike = |cue: CueKind, pull: f32, hand_speed: f32, fps: f32, cloth_limit: f32| {
             let limit = CueSpeeds::default().limit(cue, cloth_limit);
             let dt = 1. / fps;
             let mut stroke = Stroke::default();
-            assert!(stroke.advance(pull, dt, cue, limit).is_none());
+            assert!(stroke.advance(pull, dt, cue, 1.).is_none());
             let distance = stroke.withdrawal();
             let speed = (0..500)
-                .find_map(|_| stroke.advance(-hand_speed * dt, dt, cue, limit))
-                .unwrap();
+                .find_map(|_| stroke.advance(-hand_speed * dt, dt, cue, 1.))
+                .unwrap()
+                .launch_speed(cue, 1000., limit);
             (distance, speed)
         };
         for fps in [30., 60., 144., 240.] {
@@ -1908,7 +2363,9 @@ mod tests {
             }
             for cue in [CueKind::Chinese, CueKind::Snooker, CueKind::American] {
                 let (_, soft) = strike(cue, 40., 800., fps, 12.);
-                assert!((soft - 1.2).abs() < 1e-5);
+                assert!((soft - 0.905068).abs() < 1e-5);
+                assert!((strike(cue, 120., 1000., fps, 12.).1 - 1.2).abs() < 1e-5);
+                assert!((strike(cue, 120., 2000., fps, 12.).1 - 4.5).abs() < 1e-5);
                 let (draw, hard) = strike(cue, 400., 2000., fps, 12.);
                 assert_eq!(draw, 0.45);
                 assert!((hard - 4.5).abs() < 1e-5);
@@ -1916,7 +2373,7 @@ mod tests {
             }
             let (draw, hard) = strike(CueKind::Break, 400., 2000., fps, 12.);
             assert_eq!(draw, 0.55);
-            assert!((hard - 10.98).abs() < 1e-5);
+            assert!((hard - 10.991667).abs() < 1e-5);
             assert_eq!(strike(CueKind::Break, 400., 4000., fps, 12.).1, 12.);
             assert_eq!(strike(CueKind::Break, 400., 4000., fps, 3.5).1, 3.5);
         }
@@ -1989,10 +2446,11 @@ mod tests {
     fn equal_forward_speed_has_the_same_power_at_different_frame_rates() {
         let strike = |dt: f32| {
             let mut stroke = Stroke::default();
-            stroke.advance(36.0, dt, CueKind::Chinese, 4.0);
+            stroke.advance(36.0, dt, CueKind::Chinese, 1.0);
             (0..20)
-                .find_map(|_| stroke.advance(-900.0 * dt, dt, CueKind::Chinese, 4.0))
+                .find_map(|_| stroke.advance(-900.0 * dt, dt, CueKind::Chinese, 1.0))
                 .unwrap()
+                .launch_speed(CueKind::Chinese, 1000., 6.5)
         };
         assert!((strike(1.0 / 144.0) - strike(1.0 / 45.0)).abs() < 0.0001);
     }

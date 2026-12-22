@@ -12,6 +12,7 @@ enum Field {
     Scalar(fn(&mut Draft) -> &mut f32),
     BallGrip,
     CueSpeed(CueKind),
+    Volume,
 }
 
 struct Slider {
@@ -29,6 +30,7 @@ impl Slider {
             Field::BallGrip if d.cloth.ball_friction == BallFriction::Frictionless => 0.0,
             Field::BallGrip => d.cloth.ball_friction_scale,
             Field::CueSpeed(cue) => d.cue_speeds_mps.limit(cue, d.cloth.max_speed_mps),
+            Field::Volume => d.aim.strike_volume,
         }
     }
 
@@ -46,6 +48,10 @@ impl Slider {
             }
             Field::CueSpeed(cue) => {
                 d.cue_speeds_mps.set(cue, rounded);
+                return;
+            }
+            Field::Volume => {
+                d.aim.strike_volume = rounded;
                 return;
             }
         }
@@ -185,7 +191,7 @@ const PAGES: [&[Slider]; 3] = [
             field: Field::Scalar(|d| &mut d.aim.smoothing_ms),
         },
         Slider {
-            label: ["运杆倍率", "Stroke gain"],
+            label: ["运杆行程倍率", "Cue travel"],
             min: 0.25,
             max: 2.,
             step: 0.01,
@@ -203,13 +209,22 @@ const PAGES: [&[Slider]; 3] = [
 
 const CUE_PAGE: usize = PAGES.len();
 
-fn cue_sliders(cloth_limit: f32) -> [Slider; CueKind::ALL.len()] {
-    CueKind::ALL.map(|cue| Slider {
-        label: [cue.name(true), cue.name(false)],
-        min: 0.1_f32.min(cloth_limit),
-        max: cloth_limit,
-        step: 0.1,
-        field: Field::CueSpeed(cue),
+fn cue_sliders(cloth_limit: f32) -> [Slider; CueKind::ALL.len() + 1] {
+    std::array::from_fn(|i| match CueKind::ALL.get(i) {
+        Some(&cue) => Slider {
+            label: [cue.name(true), cue.name(false)],
+            min: 0.1_f32.min(cloth_limit),
+            max: cloth_limit,
+            step: 0.1,
+            field: Field::CueSpeed(cue),
+        },
+        None => Slider {
+            label: ["击球音量", "Strike volume"],
+            min: 0.,
+            max: 1.,
+            step: 0.05,
+            field: Field::Volume,
+        },
     })
 }
 
@@ -218,6 +233,7 @@ pub enum Action {
     Page(usize),
     Cue(CueKind),
     Slide(usize),
+    Calibrate,
     Reset,
     Cancel,
     Apply,
@@ -227,6 +243,7 @@ pub enum Action {
 pub enum Part {
     Root,
     Row(usize),
+    Calibration,
     Fill(usize),
 }
 
@@ -234,6 +251,7 @@ pub enum Part {
 pub enum Caption {
     Label(usize),
     Value(usize),
+    Reference,
     Summary,
 }
 
@@ -402,10 +420,27 @@ pub fn spawn(commands: &mut Commands, lang: &Language, font: impl Fn(f32, FontWe
                     ));
                 });
             }
+            p.spawn((Part::Calibration, line(32.))).with_children(|p| {
+                p.spawn(button(
+                    Action::Calibrate,
+                    lang.text("三杆校准  K", "Calibrate  K").to_owned(),
+                ));
+                p.spawn((
+                    Caption::Reference,
+                    Node {
+                        width: px(285),
+                        padding: UiRect::left(px(10)),
+                        ..default()
+                    },
+                    Text::default(),
+                    font(13., FontWeight::MEDIUM),
+                    TextColor(MINT),
+                ));
+            });
             p.spawn((
                 Text::new(lang.text(
-                    "拖动滑块   ·   方向键微调   ·   Tab 切页   ·   C 换杆",
-                    "Drag sliders   /   Arrows adjust   /   Tab page   /   C cue",
+                    "方向键微调   ·   Tab 切页   ·   C 换杆   ·   K 三杆校准",
+                    "Arrows adjust   /   Tab page   /   C cue   /   K calibrate",
                 )),
                 font(12., FontWeight::NORMAL),
                 TextColor(MUTED),
@@ -433,6 +468,7 @@ pub fn input(
 ) {
     settings.consumed = false;
     if !window.focused || replay.player.is_some() || replay.queued {
+        settings.calibration = None;
         if let Some(d) = &mut settings.draft {
             d.dragging = None;
         }
@@ -447,6 +483,12 @@ pub fn input(
         return;
     }
     settings.consumed = true;
+    if settings.calibration.is_some() {
+        if keys.just_pressed(KeyCode::Escape) {
+            settings.calibration = None;
+        }
+        return;
+    }
     let clicked = buttons
         .just_pressed(MouseButton::Left)
         .then(|| {
@@ -465,10 +507,18 @@ pub fn input(
         return;
     }
     let d = settings.draft.as_mut().unwrap();
+    if keys.just_pressed(KeyCode::KeyK) || clicked == Some(Action::Calibrate) {
+        d.dragging = None;
+        d.page = CUE_PAGE;
+        d.row = CueKind::ALL.iter().position(|&cue| cue == d.cue).unwrap();
+        settings.calibration = Some(default());
+        return;
+    }
     let previous_cue = d.cue;
     if clicked == Some(Action::Reset) || keys.just_pressed(KeyCode::Home) {
         d.cloth = session.original_cloth();
         d.aim = default();
+        d.calibrated = false;
         d.cue = default();
         d.cue_speeds_mps = default();
     }
@@ -539,6 +589,7 @@ pub fn refresh(
     if scale.0 != fit {
         scale.0 = fit;
     }
+    let calibrating = settings.calibration.is_some();
     let Some(d) = &mut settings.draft else {
         for (part, mut node) in &mut parts {
             if matches!(part, Part::Root) && node.display != Display::None {
@@ -551,7 +602,20 @@ pub fn refresh(
     let page = PAGES.get(d.page).copied().unwrap_or(&cues);
     for (part, mut node) in &mut parts {
         match *part {
-            Part::Root => node.display = Display::Flex,
+            Part::Root => {
+                node.display = if calibrating {
+                    Display::None
+                } else {
+                    Display::Flex
+                }
+            }
+            Part::Calibration => {
+                node.display = if d.page == CUE_PAGE {
+                    Display::Flex
+                } else {
+                    Display::None
+                }
+            }
             Part::Row(i) => {
                 node.display = if i < page.len() {
                     Display::Flex
@@ -589,6 +653,9 @@ pub fn refresh(
                 color.0 = if d.row == i { MINT } else { PAPER };
                 page[i].label[usize::from(!lang.chinese)].to_owned()
             }
+            Caption::Value(i) if i < page.len() && matches!(page[i].field, Field::Volume) => {
+                format!("{:.0}%", 100. * d.aim.strike_volume)
+            }
             Caption::Value(i) if i < page.len() => {
                 let precision = if page[i].step < 0.001 {
                     4
@@ -599,9 +666,20 @@ pub fn refresh(
                 };
                 format!("{:.*}", precision, page[i].value(d))
             }
+            Caption::Reference if d.page == CUE_PAGE => {
+                let natural = d
+                    .cue_speeds_mps
+                    .limit(d.cue, d.cloth.max_speed_mps)
+                    .min(1.20);
+                format!(
+                    "{}  {:.0} ct/s  =  {natural:.2} m/s",
+                    lang.text("自然前推", "Natural push"),
+                    d.aim.natural_cps
+                )
+            }
             Caption::Summary if d.page == CUE_PAGE => format!(
                 "{} (m/s)   ·   {} {:.2} m/s",
-                lang.text("最大击球杆速", "Max cue speed"),
+                lang.text("中杆出球初速上限", "Centre-ball speed limits"),
                 lang.text("台呢上限", "Cloth limit"),
                 d.cloth.max_speed_mps
             ),
@@ -622,6 +700,12 @@ pub fn refresh(
                 .text(
                     "滚动阻力越大，走位越短。降弹按垂直碰撞速度计算。",
                     "More drag shortens roll. Loss uses normal speed.",
+                )
+                .to_owned(),
+            Caption::Summary if d.page == 2 && d.row == 4 => lang
+                .text(
+                    "只改变球杆行程。按 K 校准自然前推的力度。",
+                    "Travel only. Press K to calibrate shot power.",
                 )
                 .to_owned(),
             Caption::Summary if d.page == 2 && d.row == 5 => lang
@@ -655,6 +739,7 @@ mod tests {
     #[test]
     fn slider_limits_remain_valid_for_saved_settings_and_old_frictionless_tables() {
         let mut draft = Draft {
+            calibrated: false,
             cue: CueKind::Chinese,
             cue_speeds_mps: default(),
             cloth: ron::from_str(include_str!("../../../assets/cloths/chinese-cloth.ron")).unwrap(),
@@ -689,6 +774,7 @@ mod tests {
     #[test]
     fn cue_sliders_edit_independent_limits_without_overwriting_them_on_a_slower_table() {
         let mut d = Draft {
+            calibrated: false,
             cue: CueKind::American,
             cue_speeds_mps: default(),
             cloth: ron::from_str(include_str!("../../../assets/cloths/chinese-cloth.ron")).unwrap(),
@@ -795,11 +881,14 @@ mod tests {
         key(&mut app, KeyCode::ArrowLeft); // Selected snooker cue
         key(&mut app, KeyCode::ArrowUp);
         key(&mut app, KeyCode::ArrowUp);
+        key(&mut app, KeyCode::ArrowLeft); // Volume
+        key(&mut app, KeyCode::ArrowUp);
         key(&mut app, KeyCode::ArrowLeft); // Break cue
         key(&mut app, KeyCode::F2);
         assert!((read(&app) - 0.625).abs() < 1e-6);
         let mut saved = Settings::load(&path);
         assert_eq!(saved.cue(), CueKind::Snooker);
+        assert!((saved.aim().strike_volume - 0.60).abs() < 1e-6);
         assert!((saved.speed_limit(12.) - 6.4).abs() < 1e-6);
         saved.toggle_break();
         assert!((saved.speed_limit(12.) - 11.9).abs() < 1e-6);

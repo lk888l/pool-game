@@ -62,7 +62,7 @@ pub struct Session {
     /// Changes when a new layout is requested, including a reset of the same layout.
     generation: u64,
     reset_pending: bool,
-    queued_shot: Option<ShotCommand>,
+    queued_shot: Option<(ShotCommand, u32)>,
     active_shot: Option<ShotReport>,
 }
 
@@ -186,7 +186,13 @@ impl Session {
     }
 
     /// Queue exactly one physical shot. Invalid or out-of-turn input has no effect.
-    pub fn shoot(&mut self, mut command: ShotCommand) -> bool {
+    pub fn shoot(&mut self, command: ShotCommand) -> bool {
+        self.shoot_after_ticks(command, 0)
+    }
+
+    /// Reserve this shot now, skipping `ticks` fixed updates before launch.
+    /// The report and simulator clocks still start at the actual strike.
+    pub fn shoot_after_ticks(&mut self, mut command: ShotCommand, ticks: u32) -> bool {
         if self.phase != SessionPhase::Ready
             || !command.is_valid()
             || command.speed_mps > self.setup.cloth.max_speed_mps
@@ -196,7 +202,7 @@ impl Session {
         let length = command.direction.length();
         command.direction.x /= length;
         command.direction.z /= length;
-        self.queued_shot = Some(command);
+        self.queued_shot = Some((command, ticks));
         self.phase = SessionPhase::InMotion;
         true
     }
@@ -275,7 +281,13 @@ fn submit<R: RuleSet>(
         rules.0.reset(&session.setup);
         control.reset(session.setup.clone());
     }
-    if let Some(command) = session.queued_shot.take() {
+    if let Some((_, ticks)) = &mut session.queued_shot
+        && *ticks > 0
+    {
+        *ticks -= 1;
+        return;
+    }
+    if let Some((command, _)) = session.queued_shot.take() {
         session.active_shot = Some(ShotReport {
             command,
             facts: Vec::new(),

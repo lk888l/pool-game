@@ -102,6 +102,10 @@ pub struct Aim {
     pub fine_scale: f32,
     pub smoothing_ms: f32,
     pub stroke_scale: f32,
+    /// Natural push in raw mouse counts per second, independent of cue travel.
+    #[serde(default)]
+    pub natural_cps: f32,
+    pub strike_volume: f32,
     pub squirt_scale: f32,
 }
 
@@ -113,6 +117,8 @@ impl Default for Aim {
             fine_scale: 0.16,
             smoothing_ms: 12.0,
             stroke_scale: 1.0,
+            natural_cps: 1000.,
+            strike_volume: 0.65,
             squirt_scale: 1.0,
         }
     }
@@ -135,6 +141,9 @@ impl Preferences {
             && (0.02..=1.0).contains(&a.fine_scale)
             && (0.0..=60.0).contains(&a.smoothing_ms)
             && (0.25..=2.0).contains(&a.stroke_scale)
+            && a.natural_cps.is_finite()
+            && a.natural_cps > 0.
+            && (0.0..=1.0).contains(&a.strike_volume)
             && (0.0..=ShotCommand::MAX_SQUIRT_SCALE).contains(&a.squirt_scale)
             && self.cue_speeds_mps.valid()
             && self
@@ -149,8 +158,13 @@ impl Preferences {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e),
         };
-        let prefs: Self = ron::de::from_bytes(&bytes)
+        let mut prefs: Self = ron::de::from_bytes(&bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        // An old profile only has one gain. Derive its reference once, before
+        // any edits, so moving the travel slider never changes shot power.
+        if prefs.aim.natural_cps == 0. {
+            prefs.aim.natural_cps = 1000. / prefs.aim.stroke_scale;
+        }
         if !prefs.valid() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -177,6 +191,38 @@ pub struct Draft {
     pub page: usize,
     pub row: usize,
     pub dragging: Option<usize>,
+    pub calibrated: bool,
+}
+
+/// A dry run belongs to the settings editor. A completed set updates only
+/// the draft, so Esc can still discard it along with the other changes.
+#[derive(Default)]
+pub struct Calibration {
+    speeds: [f32; 3],
+    pub count: usize,
+    pub retry: bool,
+    pub waiting_for_release: bool,
+}
+
+impl Calibration {
+    pub fn record(&mut self, speed: f32, seconds: f64) {
+        self.waiting_for_release = true;
+        // Reject brief jabs. A natural push should cover most of the
+        // velocity window, however low the player's mouse sensitivity.
+        self.retry = seconds < 0.048 || !speed.is_finite() || speed <= 0.;
+        if !self.retry {
+            self.speeds[self.count] = speed;
+            self.count += 1;
+        }
+    }
+
+    pub fn median(&self) -> Option<f32> {
+        (self.count == self.speeds.len()).then(|| {
+            let mut speeds = self.speeds;
+            speeds.sort_by(f32::total_cmp);
+            speeds[1]
+        })
+    }
 }
 
 /// B borrows the break cue for one shot without changing the player's profile.
@@ -193,6 +239,7 @@ pub struct Settings {
     path: PathBuf,
     saved: Preferences,
     pub draft: Option<Draft>,
+    pub calibration: Option<Calibration>,
     pub quick_break: QuickBreak,
     pub consumed: bool,
     pub save_failed: bool,
@@ -214,6 +261,7 @@ impl Settings {
             path,
             saved: result.unwrap_or_default(),
             draft: None,
+            calibration: None,
             quick_break: QuickBreak::Off,
             consumed: false,
             save_failed: invalid_file,
@@ -272,6 +320,7 @@ impl Settings {
             page: 0,
             row: 0,
             dragging: None,
+            calibrated: false,
         });
     }
 
@@ -346,9 +395,11 @@ mod tests {
     fn player_file_round_trips_and_rejects_invalid_controls() {
         let path = std::env::temp_dir().join(format!("billiards-{}-prefs.ron", std::process::id()));
         let mut prefs = Preferences::default();
-        let legacy: Preferences =
-            ron::from_str("(cue: Snooker, aim: (stroke_scale: 1.4))").unwrap();
+        fs::write(&path, "(cue: Snooker, aim: (stroke_scale: 1.4))").unwrap();
+        let legacy = Preferences::read(&path).unwrap();
         assert!(legacy.valid());
+        assert_eq!(legacy.aim.natural_cps, 1000. / 1.4);
+        assert_eq!(legacy.aim.strike_volume, 0.65);
         assert_eq!(legacy.aim.squirt_scale, 1.);
         assert_eq!(legacy.aim.stroke_scale, 1.4);
         assert_eq!(legacy.cue, CueKind::Snooker);
@@ -361,6 +412,8 @@ mod tests {
         prefs.cloths.insert(cloth.id.clone(), cloth);
         prefs.write(&path).unwrap();
         prefs.cue = CueKind::Snooker;
+        prefs.aim.natural_cps = 1712.;
+        prefs.aim.strike_volume = 0.;
         prefs.aim.squirt_scale = 1.25;
         prefs.write(&path).unwrap();
         assert_eq!(Preferences::read(&path).unwrap(), prefs);
@@ -368,6 +421,15 @@ mod tests {
         assert!(Preferences::read(&path).is_err());
         fs::write(&path, "(aim: (yaw_mrad: NaN))").unwrap();
         assert!(Preferences::read(&path).is_err());
+        for invalid in [
+            "natural_cps: NaN",
+            "natural_cps: -1.",
+            "strike_volume: 1.2",
+            "strike_volume: -0.1",
+        ] {
+            fs::write(&path, format!("(aim: ({invalid}))")).unwrap();
+            assert!(Preferences::read(&path).is_err());
+        }
         for invalid in ["0.0", "-1.0", "NaN", "inf"] {
             fs::write(&path, format!("(cue_speeds_mps: {{Break: {invalid}}})")).unwrap();
             assert!(Preferences::read(&path).is_err());

@@ -1,6 +1,7 @@
 mod ball_set;
 mod controls;
 mod cue;
+mod delivery;
 mod gt7;
 mod hud;
 mod mesh;
@@ -10,6 +11,7 @@ mod replay;
 mod scene;
 mod settings;
 mod shaders;
+mod strike_audio;
 mod studio;
 mod surface;
 mod table_light;
@@ -94,6 +96,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             GamePlugin::new(catalog),
             replay::ReplayPlugin,
             controls::ControlsPlugin,
+            strike_audio::StrikeAudioPlugin,
             shaders::BilliardsMaterialsPlugin,
             gt7::Gt7Plugin,
             hud::warmup::WarmupPlugin,

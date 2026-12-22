@@ -8,13 +8,17 @@ use bevy::{
     window::WindowEvent,
 };
 
-use crate::{replay::StrokeTrace, settings::CueKind};
+use crate::{
+    replay::StrokeTrace,
+    settings::{Aim, CueKind},
+};
 
 pub(crate) const ADDRESS_GAP_M: f32 = 0.009;
 const MIN_DRAW_M: f64 = 0.009;
 const CONTACT_EPS_M: f64 = 1e-7;
-const WINDOW: f64 = 0.036;
-const FAST_WINDOW: f64 = 0.018;
+const WINDOW: f64 = 0.056;
+const RECENT: f64 = 0.028;
+const SHORT: f64 = 0.012;
 
 #[derive(SystemParam)]
 pub(super) struct StrokeEvents<'w, 's> {
@@ -25,8 +29,10 @@ pub(super) struct StrokeEvents<'w, 's> {
 
 pub(super) struct StrokeFrame<'a> {
     pub packets: &'a [f32],
+    start: usize,
     pub count: usize,
     pub released: bool,
+    pub release_phase: f64,
 }
 
 impl StrokeEvents<'_, '_> {
@@ -69,9 +75,120 @@ impl StrokeEvents<'_, '_> {
         let stop = end.unwrap_or(if released { start } else { packets.len() });
         StrokeFrame {
             packets: &packets[start..stop],
+            start,
             count: packets.len().max(1),
             released,
+            release_phase: end
+                .filter(|_| !packets.is_empty())
+                .map_or(1., |i| i as f64 / packets.len() as f64),
         }
+    }
+}
+
+/// The window stream has order but no hardware timestamps. Keep even the
+/// reports outside S in the time scale, including any overshoot after impact.
+impl StrokeFrame<'_> {
+    pub fn drive(&self, stroke: &mut Stroke, dt: f32, cue: CueKind, aim: Aim) -> Option<Contact> {
+        let step = dt / self.count as f32;
+        for (index, &dy) in self.packets.iter().enumerate() {
+            if let Some(mut hit) = stroke.advance(dy, step, cue, aim.stroke_scale) {
+                hit.phase = ((self.start + index) as f64 + hit.phase) / self.count as f64;
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    /// Consume only the part of the gesture after impact, up to S-up.
+    pub fn after(&self, phase: f64, mut consume: impl FnMut(f64, f64, f32)) {
+        let n = self.count as f64;
+        for (i, &dy) in self.packets.iter().enumerate() {
+            let i = (self.start + i) as f64;
+            let lo = phase.max(i / n);
+            let hi = (i + 1.) / n;
+            if hi > lo {
+                consume(lo, hi, dy * ((hi - lo) * n) as f32);
+            }
+        }
+    }
+}
+
+pub(super) fn metres_per_count(cue: CueKind, scale: f32) -> f64 {
+    scale as f64
+        * if cue == CueKind::Break {
+            0.0018
+        } else {
+            0.0015
+        }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Contact {
+    pub phase: f64,
+    pub counts_per_sec: f32,
+    pub shaft_mps: f32,
+    pub drive_time: f64,
+    drive_draw: f64,
+}
+
+fn smooth(x: f64) -> f64 {
+    let t = x.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+// Monotone cubic Hermite interpolation. Weighted harmonic slopes keep the
+// touch range shallow without kinks on either side of the natural stroke.
+fn response(x: f64) -> f64 {
+    const POINTS: [(f64, f64); 8] = [
+        (0., 0.),
+        (0.25, 0.22),
+        (0.5, 0.50),
+        (1., 1.20),
+        (1.15, 1.41),
+        (1.5, 2.40),
+        (2., 4.50),
+        (3., 7.50),
+    ];
+    if x >= 3. {
+        return 7.5 + 3. * (x - 3.);
+    }
+    let width = |i: usize| POINTS[i + 1].0 - POINTS[i].0;
+    let slope = |i: usize| (POINTS[i + 1].1 - POINTS[i].1) / width(i);
+    let tangent = |i| {
+        if i == 0 {
+            return slope(0);
+        }
+        if i == POINTS.len() - 1 {
+            return 3.;
+        }
+        let a = 2. * width(i) + width(i - 1);
+        let b = width(i) + 2. * width(i - 1);
+        (a + b) / (a / slope(i - 1) + b / slope(i))
+    };
+    let i = POINTS.partition_point(|&(at, _)| at <= x).saturating_sub(1);
+    let (at, y) = POINTS[i];
+    let t = (x - at) / width(i);
+    y + (POINTS[i + 1].1 - y) * smooth(t)
+        + width(i) * t * (1. - t) * ((1. - t) * tangent(i) - t * tangent(i + 1))
+}
+
+impl Contact {
+    pub fn launch_speed(self, cue: CueKind, natural_cps: f32, limit: f32) -> f32 {
+        let ratio = self.counts_per_sec as f64 / natural_cps as f64;
+        let mut speed = response(ratio);
+        if cue == CueKind::Break {
+            speed += 6.5 * smooth((ratio - 1.1) / 0.9) * smooth((self.drive_draw - 0.10) / 0.30);
+        }
+        // Blend the identity into a flat ceiling over +/-10%. Do not bend
+        // the calibrated 1.2 m/s point unless the actual limit is lower.
+        let cap = limit as f64;
+        let knee = (0.10 * cap).min((cap - 1.2).max(0.));
+        if speed >= cap + knee {
+            speed = cap;
+        } else if speed > cap - knee {
+            speed -= (speed - cap + knee).powi(2) / (4. * knee);
+        }
+        (speed as f32).clamp(0.05_f32.min(limit), limit)
     }
 }
 
@@ -81,6 +198,7 @@ pub(super) struct Stroke {
     max_draw: f64,
     drive_draw: f64,
     reverse: f64,
+    // Signed travel in raw mouse counts and real elapsed seconds.
     forward: VecDeque<(f64, f64)>,
     duration: f64,
     pub trace: StrokeTrace,
@@ -91,11 +209,11 @@ impl Stroke {
         self.withdrawn as f32
     }
 
-    // The initial gap is visual only. Spread it over the return stroke so
-    // the hand can return exactly to its origin without a 9 mm tip jump.
+    // The initial gap is visual only. Zero slope at both ends means the
+    // extra 9 mm does not double tip speed at contact on a very short draw.
     pub fn gap(&self) -> f32 {
         let fraction = if self.armed() {
-            (self.withdrawn / self.max_draw) as f32
+            smooth(self.withdrawn / self.max_draw) as f32
         } else {
             1.
         };
@@ -106,28 +224,22 @@ impl Stroke {
         self.max_draw + CONTACT_EPS_M >= MIN_DRAW_M
     }
 
-    pub fn advance(&mut self, dy: f32, dt: f32, cue: CueKind, speed_limit: f32) -> Option<f32> {
-        let distance = dy as f64
-            * if cue == CueKind::Break {
-                0.0018
-            } else {
-                0.0015
-            };
+    pub fn advance(&mut self, dy: f32, dt: f32, cue: CueKind, scale: f32) -> Option<Contact> {
+        let gain = metres_per_count(cue, scale);
+        let distance = dy as f64 * gain;
         let mut next = (self.withdrawn + distance).clamp(0., cue.backswing_m() as f64);
         let contact = self.armed() && distance < 0. && self.withdrawn > 0. && next <= CONTACT_EPS_M;
-        let dt = (dt as f64).max(1e-6);
-        let elapsed = if contact {
+        let phase = if contact {
             next = 0.;
-            // Ignore travel and time beyond contact, including a final flick.
-            dt * (self.withdrawn / -distance).min(1.)
+            (self.withdrawn / -distance).min(1.)
         } else {
-            dt
+            1.
         };
+        let elapsed = (dt as f64).max(1e-6) * phase;
 
         self.max_draw = self.max_draw.max(next);
         if distance > 0. {
             self.reverse += next - self.withdrawn;
-            // A deliberate reversal may span several high-rate mouse reports.
             if self.reverse > 0.002 {
                 self.forward.clear();
                 self.duration = 0.;
@@ -139,7 +251,8 @@ impl Stroke {
             }
         }
         if (distance < 0. && self.withdrawn > 0.) || !self.forward.is_empty() {
-            self.forward.push_back((self.withdrawn - next, elapsed));
+            self.forward
+                .push_back(((self.withdrawn - next) / gain, elapsed));
             self.duration += elapsed;
             while let Some(&(_, t)) = self.forward.front() {
                 if self.duration - t < WINDOW {
@@ -151,55 +264,37 @@ impl Stroke {
         }
         self.withdrawn = next;
         self.trace.sample(elapsed as f32, self.gap());
-        contact.then(|| self.launch_speed(cue, speed_limit))
+        contact.then(|| {
+            let recent = self.rate(RECENT);
+            let rate = self.rate(WINDOW).min(1.5 * recent);
+            Contact {
+                phase,
+                counts_per_sec: rate as f32,
+                // A very slow final report must never make the tip speed up
+                // on contact, even if the preceding 28 ms were much faster.
+                shaft_mps: (recent * gain).min(-distance / (dt as f64).max(1e-6)) as f32,
+                drive_draw: self.drive_draw,
+                drive_time: self.duration.min(WINDOW),
+            }
+        })
     }
 
-    fn travel(&self, window: f64) -> f64 {
+    fn rate(&self, window: f64) -> f64 {
         let mut remaining = window;
-        let mut travel = 0.;
+        let mut counts = 0.;
         for &(dx, dt) in self.forward.iter().rev() {
             if dt >= remaining {
-                return travel + dx * (remaining / dt);
+                counts += dx * (remaining / dt);
+                break;
             }
-            travel += dx;
+            counts += dx;
             remaining -= dt;
         }
-        travel
-    }
-
-    fn launch_speed(&self, cue: CueKind, speed_limit: f32) -> f32 {
-        let time = self.duration.min(WINDOW);
-        let travel = self.travel(time);
-        let base = travel / time;
-        let mut speed = base;
-        if base as f32 > 0.5 && time > FAST_WINDOW {
-            let last = self.travel(FAST_WINDOW);
-            let recent = last / FAST_WINDOW;
-            let early = (travel - last) / (time - FAST_WINDOW);
-            // Require two faster forward reports. One isolated jump or a
-            // packet catching up after a pause cannot trigger the boost.
-            if recent > base
-                && self.forward.len() >= 2
-                && self
-                    .forward
-                    .iter()
-                    .rev()
-                    .take(2)
-                    .all(|&(dx, dt)| dx > (early.max(0.) + 1e-6) * dt)
-            {
-                speed += (0.5 * (recent - base)).min(0.20 * base);
-            }
-        }
-        // Use the unboosted speed for the long-draw multiplier, so the new
-        // acceleration bonus is capped at 20% even on the break cue.
-        let smooth = |x: f64| {
-            let t = x.clamp(0., 1.);
-            t * t * (3. - 2. * t)
-        };
-        let draw = smooth((self.drive_draw - 0.10) / 0.30);
-        let fast = smooth((base - 0.5) / 2.5);
-        let gain = 1. + draw * fast * if cue == CueKind::Break { 2.05 } else { 0.5 };
-        ((speed * gain) as f32).clamp(0.05_f32.min(speed_limit), speed_limit)
+        // A continuous time floor limits tiny flicks without treating all
+        // sub-window strokes of the same length as equally powerful.
+        let t = self.duration.min(window);
+        let effective = (SHORT * SHORT + (1. - (SHORT / window).powi(2)) * t * t).sqrt();
+        counts.max(0.) / effective
     }
 }
 
@@ -213,47 +308,202 @@ mod tests {
             let mut stroke = Stroke::default();
             let min = if cue == CueKind::Break { 5. } else { 6. };
             for dy in [-(min + 2.), min - 1., -(min - 1.)] {
-                assert_eq!(stroke.advance(dy, 0.010, cue, 12.), None);
+                assert!(stroke.advance(dy, 0.010, cue, 1.).is_none());
             }
             assert_eq!(stroke.gap(), ADDRESS_GAP_M);
-            assert!(stroke.advance(min, 0.010, cue, 12.).is_none());
+            assert!(stroke.advance(min, 0.010, cue, 1.).is_none());
             assert!((stroke.gap() - 0.018).abs() < 1e-6);
-            assert!(stroke.advance(-min, 0.010, cue, 12.).is_some());
+            assert!(stroke.advance(-min, 0.010, cue, 1.).is_some());
             assert_eq!(stroke.gap(), 0.);
-
             let mut stroke = Stroke::default();
-            stroke.advance(20., 0.010, cue, 12.);
-            let peak = stroke.gap();
+            stroke.advance(20., 0.010, cue, 1.);
+            let mut prev = stroke.gap();
             for i in 1..=20 {
-                let hit = stroke.advance(-1., 0.010, cue, 12.);
+                let hit = stroke.advance(-1., 0.010, cue, 1.);
                 assert_eq!(hit.is_some(), i == 20);
-                assert!((stroke.gap() - peak * (20 - i) as f32 / 20.).abs() < 1e-6);
+                assert!(stroke.gap() < prev);
+                prev = stroke.gap();
             }
+            assert_eq!(stroke.gap(), 0.);
         }
     }
 
     #[test]
-    fn only_sustained_acceleration_gets_the_capped_terminal_bonus() {
-        let push = |counts: [f32; 4]| {
+    fn splitting_the_same_motion_cannot_change_power() {
+        let push = |split: usize| {
             let mut stroke = Stroke::default();
-            stroke.advance(counts.iter().sum(), 0.009, CueKind::Chinese, 12.);
-            counts
+            let cue = CueKind::Chinese;
+            stroke.advance(36., 0.009, cue, 1.);
+            [6., 6., 6., 18.]
                 .into_iter()
-                .find_map(|n| stroke.advance(-n, 0.009, CueKind::Chinese, 12.))
+                .flat_map(|n| std::iter::repeat_n(n, split))
+                .find_map(|n| stroke.advance(-n / split as f32, 0.009 / split as f32, cue, 1.))
                 .unwrap()
+                .launch_speed(cue, 1000., 6.5)
         };
-        // 54 mm in 36 ms. A sustained 2 m/s finish adds half of 2 - 1.5.
-        for (counts, speed) in [
-            ([9., 9., 9., 9.], 1.5),
-            ([6., 6., 12., 12.], 1.75),
-            ([2., 2., 16., 16.], 1.8),
-            ([6., 6., 6., 18.], 1.5),
-            ([6., 6., 0., 24.], 1.5),
-            ([12., 12., 6., 6.], 1.5),
-            ([1., 1., 5., 5.], 0.5),
+        for split in [2, 3, 9, 18, 36] {
+            assert!((push(1) - push(split)).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn travel_gain_is_independent_of_power_and_the_tip_reaches_contact_at_hand_speed() {
+        let cue = CueKind::Snooker;
+        for gain in [0.25, 0.55, 1., 2.] {
+            let mut s = Stroke::default();
+            s.advance(100., 0.1, cue, gain);
+            let draw = 0.150 * gain;
+            assert!((s.withdrawal() - draw).abs() < 1e-6);
+            s.advance(-99.9, 0.0999, cue, gain);
+            assert!((s.gap() - 0.001 * draw).abs() < 1e-7);
+            let hit = s.advance(-1., 0.001, cue, gain).unwrap();
+            assert!((hit.launch_speed(cue, 1000., 6.5) - 1.2).abs() < 1e-5);
+            assert!((hit.shaft_mps - gain * 1.5).abs() < 1e-5);
+        }
+        let mut s = Stroke::default();
+        s.advance(50., 0.12, cue, 1.);
+        s.advance(-49., 0.02, cue, 1.);
+        assert!(s.advance(-1., 0.02, cue, 1.).unwrap().shaft_mps <= 0.07501);
+    }
+
+    #[test]
+    fn contact_fraction_splits_reports_without_charging_overshoot_or_release_to_the_shot() {
+        let frame = StrokeFrame {
+            packets: &[30., -20., -20., -12.],
+            start: 1,
+            count: 6,
+            released: true,
+            release_phase: 5. / 6.,
+        };
+        let hit = frame
+            .drive(
+                &mut Stroke::default(),
+                0.060,
+                CueKind::Chinese,
+                Aim::default(),
+            )
+            .unwrap();
+        assert!((hit.phase - 3.5 / 6.).abs() < 1e-6);
+        assert!((hit.drive_time - 0.015).abs() < 1e-6);
+        let mut rest = 0.;
+        frame.after(hit.phase, |lo, hi, dy| {
+            assert!(lo >= hit.phase && hi <= 5. / 6.);
+            rest += dy;
+        });
+        assert!((rest + 22_f32).abs() < 1e-5);
+    }
+
+    #[test]
+    fn natural_push_is_repeatable_across_integer_reports_and_render_frames() {
+        let cue = CueKind::Chinese;
+        let mut shots = vec![];
+        // A 120-count push, with arbitrary report phase and sub-count
+        // position. Stationary HID reports do not generate motion events.
+        for fps in [30., 60., 144., 240.] {
+            let frame_ms = 1000. / fps;
+            for hz in [125., 500., 1000.] {
+                for phase in 0..32 {
+                    for offset in [0., 0.25, 0.5, 0.75] {
+                        let mut s = Stroke::default();
+                        s.advance(120., 0.2, cue, 1.);
+                        let mut count = 0.;
+                        let interval = 1000. / hz;
+                        let mut next: f64 = interval * (phase as f64 + 0.5) / 32.;
+                        for frame in 1..=64 {
+                            let mut reports = vec![];
+                            while next < frame as f64 * frame_ms {
+                                let x = (next + offset).floor();
+                                if x > count {
+                                    reports.push((count - x) as f32);
+                                }
+                                count = x;
+                                next += interval;
+                            }
+                            if reports.is_empty() {
+                                reports.push(0.);
+                            }
+                            let dt = frame_ms as f32 * 0.001 / reports.len() as f32;
+                            if let Some(hit) = reports
+                                .into_iter()
+                                .find_map(|dy| s.advance(dy, dt, cue, 1.))
+                            {
+                                shots.push(hit.launch_speed(cue, 1000., 6.5));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        shots.sort_by(f32::total_cmp);
+        assert_eq!(shots.len(), 1536);
+        let n = shots.len() as f32;
+        let mean = shots.iter().sum::<f32>() / n;
+        let sigma = (shots.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / n).sqrt();
+        eprintln!(
+            "natural push  mean {mean:.5}  SD {sigma:.5}  range {:.5}..{:.5}",
+            shots[0],
+            shots.last().unwrap()
+        );
+        assert!(shots.iter().all(|v| (1.0..=1.4).contains(v)));
+        assert!((mean - 1.2).abs() < 0.01 && sigma < 0.05);
+    }
+
+    #[test]
+    fn short_strokes_keep_their_speed_resolution_and_a_pause_sheds_momentum() {
+        let cue = CueKind::Snooker;
+        let short = |ms: f32| {
+            let mut s = Stroke::default();
+            s.advance(20., 0.02, cue, 1.);
+            s.advance(-20., ms * 0.001, cue, 1.)
+                .unwrap()
+                .launch_speed(cue, 1000., 6.5)
+        };
+        for (time, expected) in [(40., 0.49), (20., 1.02), (10., 1.74)] {
+            assert!((short(time) - expected).abs() < 0.01);
+        }
+        let mut s = Stroke::default();
+        for n in [81., -80., 0., 0.] {
+            s.advance(n, 0.02, cue, 1.);
+        }
+        assert_eq!(
+            s.advance(-1., 0.005, cue, 1.)
+                .unwrap()
+                .launch_speed(cue, 1000., 6.5),
+            0.05
+        );
+    }
+
+    #[test]
+    fn power_is_monotone_through_each_anchor_and_smooth_limit() {
+        for (x, mps) in [
+            (0.25, 0.22),
+            (0.5, 0.5),
+            (1., 1.2),
+            (1.15, 1.41),
+            (1.5, 2.4),
+            (2., 4.5),
+            (3., 7.5),
         ] {
-            let actual = push(counts);
-            assert!((actual - speed).abs() < 1e-5, "{counts:?}: {actual}");
+            assert!((response(x) - mps).abs() < 1e-8);
+        }
+        for cue in CueKind::ALL {
+            for limit in [0.1, 1.2, 1.21, 3.5, 6.5, 12.] {
+                let mut prev = 0.;
+                for n in 0..=5000 {
+                    let hit = Contact {
+                        phase: 1.,
+                        counts_per_sec: n as f32,
+                        shaft_mps: 0.,
+                        drive_time: WINDOW,
+                        drive_draw: 0.42,
+                    };
+                    let v = hit.launch_speed(cue, 1000., limit);
+                    assert!(v >= prev && v <= limit);
+                    prev = v;
+                }
+                assert_eq!(prev, limit);
+            }
         }
     }
 }

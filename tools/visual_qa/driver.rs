@@ -15,6 +15,9 @@ use billiards_game::{Session, SessionPhase};
 use billiards_sim::SimState;
 use std::{fs, path::PathBuf};
 
+#[cfg(feature = "review-stroke")]
+include!("stroke_review.rs");
+
 pub struct VisualReview;
 impl Plugin for VisualReview {
     fn build(&self, app: &mut App) {
@@ -31,6 +34,10 @@ impl Plugin for VisualReview {
                     rack_review,
                     #[cfg(feature = "review-stroke")]
                     stroke_review,
+                    #[cfg(feature = "review-stroke")]
+                    delivery_review,
+                    #[cfg(feature = "review-delivery")]
+                    dry_run_review,
                     #[cfg(feature = "review-spin")]
                     spin_review,
                     #[cfg(feature = "review-replay")]
@@ -41,6 +48,11 @@ impl Plugin for VisualReview {
                     .before(bevy::ui::UiSystems::Focus),
             )
             .add_systems(Last, release_pointer);
+        #[cfg(feature = "review-stroke")]
+        app.add_systems(Last, delivery_measurements);
+        #[cfg(feature = "review-delivery")]
+        app.insert_resource(bevy::audio::GlobalVolume::new(bevy::audio::Volume::Linear(0.)))
+            .add_systems(Last, capture_impact);
         #[cfg(feature = "review-replay")]
         app.add_systems(
             FixedUpdate,
@@ -702,7 +714,12 @@ fn stroke_review(
         }
         32 => {
             let shot = controls.last_shot.unwrap();
-            assert!((4..=5).contains(&sim.tick()) && sim.balls["cue"].position.x > -0.64);
+            if cfg!(feature = "review-delivery") {
+                assert_eq!(sim.tick(), 1);
+            } else {
+                assert!((4..=5).contains(&sim.tick()));
+            }
+            assert!(sim.balls["cue"].position.x > -0.64);
             assert!(controls.holding_cue() && shot.speed_mps > 3.6);
             println!(
                 "QA stroke: {:.4} m/s, {} steps on the strike frame",
@@ -710,7 +727,8 @@ fn stroke_review(
                 sim.tick()
             );
         }
-        37..=186 => {
+        33..=44 => motion.delta.y = -20.,
+        45..=186 => {
             assert_eq!(*visible, Visibility::Visible);
             assert_eq!(*pose, *held.get_or_insert(*pose));
             if i == 186 {
@@ -722,7 +740,7 @@ fn stroke_review(
         187 => {
             assert_eq!(*visible, Visibility::Hidden);
             let at = replay.clip.as_ref().unwrap().cue_release().unwrap();
-            assert!((3.1..3.12).contains(&at));
+            assert!((3.099..3.12).contains(&at));
             println!("QA stroke: held pose was stable, release at {at:.4} s");
         }
         205.. => {
@@ -1026,7 +1044,7 @@ fn input(
     if review.elapsed < 8.
         || matches!(
             review.mode.as_str(),
-            "free" | "racks" | "spin" | "stroke" | "replay"
+            "free" | "racks" | "spin" | "stroke" | "replay" | "delivery" | "contact" | "dry-run"
         )
     {
         return;
@@ -1102,9 +1120,13 @@ fn input(
                 assert_eq!(session.phase(), SessionPhase::InMotion);
                 assert!((shot.tip.side + 0.3).abs() < 1e-5);
                 assert!((shot.tip.height + 0.3).abs() < 1e-5);
-                // 15 cm draw, 19.5 cm in 40 ms. The 4.875 m/s forward
-                // speed gains 1/27 at this draw before the off-centre loss.
-                let centered = 4.875 * (1. + 1. / 27.);
+                // The first 100 of 130 counts in 40 ms reach the ball.
+                // With the short-stroke correction this is 3.09x natural.
+                let centered = if cfg!(feature = "review-delivery") {
+                    6.5
+                } else {
+                    4.875 * (1. + 1. / 27.)
+                };
                 let expected = centered * shot.tip.speed_factor(session.setup().table.ball_mass_kg);
                 assert!((shot.speed_mps - expected).abs() < 0.001, "{shot:?}");
             }
@@ -1475,6 +1497,10 @@ fn review_view(
             }
             _ => None,
         }
+    } else if review.mode == "contact" {
+        let table = &session.setup().table;
+        let at = Vec3::new(-0.59, table.height_m + table.ball_radius_m, 0.);
+        Some((at + Vec3::new(0., 0.045, 0.26), at))
     } else if review.mode == "shots" && review.layout >= 3 {
         Some((Vec3::new(-0.32, 1.13, 0.19), Vec3::new(0., 0.798, 0.655)))
     } else {

@@ -12,16 +12,25 @@ use billiards_sim::{
 
 use crate::{
     controls::ADDRESS_GAP_M,
+    delivery::Delivery,
     settings::{CueKind, Settings},
 };
 
 pub const TEST_CUE_SECONDS: f64 = 0.4;
+
+/// Emitted on the first physical step or when playback crosses contact.
+#[derive(Message, Clone, Copy)]
+pub struct Impact {
+    pub shot: ShotCommand,
+    pub cue: CueKind,
+}
 
 pub struct ReplayPlugin;
 
 impl Plugin for ReplayPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Replay>()
+            .add_message::<Impact>()
             .add_systems(FixedUpdate, record.in_set(SimSet::Snapshot));
     }
 }
@@ -66,6 +75,7 @@ pub struct Pot {
 pub struct StrokeTrace {
     samples: VecDeque<(f64, f32)>,
     elapsed: f64,
+    pub delivery: Delivery,
     /// Seconds after contact, independent of the replay player's clock.
     released_at: Option<f64>,
 }
@@ -109,6 +119,10 @@ pub struct Clip {
 }
 
 impl Clip {
+    pub fn delivery(&self) -> Option<&Delivery> {
+        self.hand.as_ref().map(|hand| &hand.delivery)
+    }
+
     pub fn strike_time(&self) -> f64 {
         self.hand
             .as_ref()
@@ -165,6 +179,7 @@ fn record(
     sim: Res<SimState>,
     settings: Res<Settings>,
     mut replay: ResMut<Replay>,
+    mut impacts: MessageWriter<Impact>,
 ) {
     replay.sync(session.generation());
     let Some(shot) = session.active_command() else {
@@ -173,6 +188,10 @@ fn record(
     let tick = sim.tick();
     let setup = session.setup();
     if tick == 1 {
+        impacts.write(Impact {
+            shot,
+            cue: settings.cue(),
+        });
         let mut tracks = BTreeMap::new();
         for id in sim.balls.keys() {
             let mut track = Track::default();
@@ -210,13 +229,22 @@ fn record(
 }
 
 impl Replay {
-    pub fn release_hand(&mut self, elapsed: f64) {
-        // S can be released before the first fixed step has started recording.
-        let hand = self
-            .hand
+    pub fn delivery(&self) -> Option<&Delivery> {
+        self.hand
+            .as_ref()
+            .map(|hand| &hand.delivery)
+            .or_else(|| self.clip.as_ref()?.delivery())
+    }
+
+    // Motion and S-up can arrive before the first fixed step starts recording.
+    pub fn hand_mut(&mut self) -> Option<&mut StrokeTrace> {
+        self.hand
             .as_mut()
-            .or_else(|| self.clip.as_mut()?.hand.as_mut());
-        if let Some(hand) = hand {
+            .or_else(|| self.clip.as_mut()?.hand.as_mut())
+    }
+
+    pub fn release_hand(&mut self, elapsed: f64) {
+        if let Some(hand) = self.hand_mut() {
             hand.released_at = Some(elapsed);
         }
     }
@@ -286,9 +314,10 @@ impl Player {
         motion: Vec2,
         wheel: f32,
         dt: f32,
-    ) {
+    ) -> bool {
         use KeyCode::*;
         let end = clip.duration();
+        let before = self.time;
         if keys.just_pressed(Space) {
             if self.time >= end {
                 self.time = 0.;
@@ -322,7 +351,8 @@ impl Player {
             self.camera = FreeCamera::table(table);
             self.focus = None;
         }
-        if !clip.pots.is_empty() && keys.any_just_pressed([KeyF, KeyV]) {
+        let jump = !clip.pots.is_empty() && keys.any_just_pressed([KeyF, KeyV]);
+        if jump {
             let i = if keys.just_pressed(KeyF) {
                 self.external = false;
                 self.focus.map_or(0, |i| (i + 1) % clip.pots.len())
@@ -342,6 +372,11 @@ impl Player {
             self.paused = false;
         }
         self.camera.fly(keys, motion, wheel, dt);
+        !jump
+            && seek == 0
+            && !keys.just_pressed(Home)
+            && before < clip.strike_time()
+            && self.time >= clip.strike_time()
     }
 }
 

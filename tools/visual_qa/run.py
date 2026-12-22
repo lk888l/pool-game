@@ -31,6 +31,8 @@ CLIPS = {
     "follow": (("follow", 125, 40),),
     "spin-demo": (("tip", 125, 40),),
     "stroke": (("stroke", 205, 20),),
+    "delivery": tuple((f"delivery-{take}", 100, 20) for take in range(5)),
+    "contact": tuple((f"contact-{take}", 31, 20) for take in range(5)),
     "replay": tuple((name, 138, 40) for name in ("replay-side", "replay-corner")),
 }
 FREE_VIEWS = ("opening", "half", "zoom", "move", "pocket", "drag", "return", "shuffle")
@@ -111,6 +113,13 @@ def prepare(source, work, binary="billiards-visual-review", *, vsync=False):
         shutil.copy2(source / name, work / name)
     shutil.copytree(source / "crates", work / "crates", copy_function=shutil.copy)
     shutil.copytree(source / "assets", work / "assets", ignore=shutil.ignore_patterns("*.player.ron"))
+    # The review shares Bevy's expensive build cache with the game. Cargo
+    # otherwise gives the local libraries in these copied workspaces the
+    # same filenames as the real ones, even when their APIs differ. A
+    # marker on the common domain crate separates all three local rlibs.
+    domain = work / "crates/billiards-domain/Cargo.toml"
+    with domain.open("a", encoding="utf-8") as manifest:
+        manifest.write(f'\n[features]\ndefault=["{binary}"]\n{binary}=[]\n')
     desktop = work / "crates/billiards-desktop"
     entry = (desktop / "src/main.rs").read_text(encoding="utf-8")
     entry, plugin_count = re.subn(
@@ -123,16 +132,19 @@ def prepare(source, work, binary="billiards-visual-review", *, vsync=False):
     assert (plugin_count, window_count) == (1, 1), "check the desktop entry point"
     (desktop / "src/review.rs").write_text("mod visual_review;\n" + entry, encoding="utf-8")
     shutil.copy2(Path(__file__).with_name("driver.rs"), desktop / "src/visual_review.rs")
+    shutil.copy2(Path(__file__).with_name("stroke_review.rs"), desktop / "src/stroke_review.rs")
     with (desktop / "Cargo.toml").open("a", encoding="utf-8") as manifest:
         manifest.write(f'\n[[bin]]\nname="{binary}"\npath="src/review.rs"\n')
         # The comparative view and timing passes also build pre-spin versions.
-        manifest.write('\n[features]\nreview-spin=[]\nreview-replay=[]\nreview-racks=[]\nreview-stroke=[]\n')
+        manifest.write('\n[features]\nreview-spin=[]\nreview-replay=[]\nreview-racks=[]\nreview-stroke=[]\nreview-delivery=[]\n')
         features = []
         controls = (desktop / "src/controls.rs").read_text(encoding="utf-8")
         if 'fn adjusting_tip(' in controls:
             features.append("review-spin")
         if 'fn holding_cue(' in controls:
             features.append("review-stroke")
+        if (desktop / "src/strike_audio.rs").is_file():
+            features.append("review-delivery")
         if (desktop / "src/replay.rs").is_file():
             features.append("review-replay")
         if (desktop / "src/hud/racks.rs").is_file():
@@ -170,19 +182,20 @@ def export_frames(output, mode, keep_native=False):
                 duration=duration, loop=0, quality=88,
             )
             for index, raw in enumerate(sequence):
-                if (keep_native
+                if (keep_native or mode in ("delivery", "contact")
                         or (mode == "stroke" and index in (6, 25, 30, 31, 32, 35, 185, 186))
                         or (mode == "replay" and index in (0, 9, 28, 34, 39, 44, 51, 70, 81, 93, 115, 137))):
                     open_frame(raw).save(raw.with_suffix(".png"), compress_level=2)
             for raw in sequence:
                 raw.unlink()
         return
-    if mode in ("calibrate", "free", "spin", "racks"):
+    if mode in ("calibrate", "free", "spin", "racks", "dry-run"):
         names = {
             "calibrate": ("bank-default", "bank-softer"),
             "free": [f"free-{s}" for s in FREE_VIEWS],
             "racks": [f"racks-{s}" for s in RACK_VIEWS],
             "spin": [f"spin-{s}" for s in SPIN_VIEWS],
+            "dry-run": ["dry-run-panel", "dry-run-pull", "dry-run-hit", "dry-run-result"],
         }[mode]
         for key in names:
             raw = output / (key + ".rgba")
@@ -217,12 +230,14 @@ def clear_outputs(output, mode):
         names = [take + suffix for take, _, _ in CLIPS[mode] for suffix in ("-*.rgba", "-*.png", ".webp")]
     elif mode == "calibrate":
         names = ["bank-*.rgba", "bank-*.png"]
-    elif mode in ("free", "spin", "switch", "racks", "resize"):
+    elif mode in ("free", "spin", "switch", "racks", "resize", "dry-run"):
         names = [f"{mode}-*.rgba", f"{mode}-*.png"]
     else:
         raise ValueError(mode)
     if mode in ("opening", "repeat", "break", "power", "follow"):
         names.append(mode + ".bin")
+    if mode == "delivery":
+        names.extend(["delivery.csv", "impact-*.f32le"])
     for pattern in names:
         for path in output.glob(pattern):
             path.unlink()
@@ -273,10 +288,10 @@ def summarize(output, log, full_table, *, vsync=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("label", choices=["before", "after", "review", "control", "feel", "physics", "free", "spin", "racks", "stroke", "studio-before", "studio-after", "studio-test", "pockets", "pockets-test"])
+    parser.add_argument("label", choices=["before", "after", "review", "control", "feel", "physics", "free", "spin", "racks", "stroke", "studio-before", "studio-after", "studio-test", "pockets", "pockets-test", "stroke-before", "stroke-after"])
     parser.add_argument(
         "--modes", nargs="+", default=MODES,
-        choices=(*MODES, "bench16", "break", "power", "follow", "opening", "repeat", "calibrate", "free", "racks", "spin", "spin-demo", "stroke", "switch", "replay", "resize"),
+        choices=(*MODES, "bench16", "break", "power", "follow", "opening", "repeat", "calibrate", "free", "racks", "spin", "spin-demo", "stroke", "switch", "replay", "resize", "delivery", "contact", "dry-run"),
     )
     parser.add_argument("--keep-native", action="store_true", help="save unscaled, lossless PNG motion sequences")
     parser.add_argument("--quick-views", action="store_true", help="shorten pauses between stills during material development")
@@ -351,7 +366,7 @@ def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=Fal
     if quick_views and mode == "views":
         env["BILLIARDS_QA_QUICK"] = "1"
     log_path = output / (mode + ".log")
-    native_layout = mode in ("free", "racks", "spin", "spin-demo", "stroke", "switch", "opening", "repeat", "power", "follow")
+    native_layout = mode in ("free", "racks", "spin", "spin-demo", "stroke", "switch", "opening", "repeat", "power", "follow", "delivery", "contact", "dry-run")
     catalog = "catalog.ron" if native_layout else "qa-catalog.ron"
     with log_path.open("w", encoding="utf-8") as log, subprocess.Popen(
         [str(exe), str(work / "assets" / catalog)], cwd=work,

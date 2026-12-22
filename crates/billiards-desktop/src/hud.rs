@@ -482,10 +482,10 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
                 "O 俯视  ·  拖动桌上球或已落袋的球  ·  点选摆法或按 8 / 9 / 6 / 4 重摆\n",
                 "按住 V 自由观察  ·  鼠标转向  ·  WASD 移动  ·  Q / E 升降  ·  松开返回\n",
                 "按住 E 移动鼠标调打点  ·  Shift 微调  ·  右键回中  ·  松开 E 确认\n",
-                "按住 S 后拉再前推，触球前松开取消，触球后按住停杆、松开隐藏\n",
+                "按住 S 后拉再前推，触球前松开取消，触球后可继续前推送杆，松开隐藏\n",
                 "仅剩原地侧旋时，按空格跳过余转。下一杆打点自动回中\n",
-                "B 单次开球，打完自动换回  ·  C 换杆  ·  F2 设置\n",
-                "T 试杆 2 m/s  ·  Shift + T 大力试杆 4.5 m/s，开球杆 11 m/s  ·  均受杆速上限限制\n",
+                "B 单次开球，打完自动换回  ·  C 换杆  ·  F2 设置音量与球杆  ·  F2 后按 K 三杆校准\n",
+                "T 试杆 2 m/s  ·  Shift + T 大力试杆 4.5 m/s，开球杆 11 m/s  ·  均受出球上限限制\n",
                 "F3 打乱全部号码球，母球不动  ·  R 回放上一杆  ·  F11 全屏  ·  Esc 释放鼠标"
             ),
             concat!(
@@ -494,9 +494,9 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
                 "O  Overview. Drag balls from table or tray. Click a rack or press 8 / 9 / 6 / 4.\n",
                 "Hold V to look around. Mouse to turn, WASD to move, Q / E for height. Release to return.\n",
                 "Hold E and move to set spin. Shift for precision, RMB to center. Release E to confirm.\n",
-                "Hold S, pull back and push. Release before contact to cancel or after to hide the cue.\n",
+                "Hold S to stroke and follow through. Release early to cancel or after contact to hide.\n",
                 "Space skips spin in place. Each new shot starts at center.\n",
-                "B  Break cue for one shot     C  Cycle cue     F2  Settings     Shift / RMB  Fine aim\n",
+                "B  Single break     C  Cycle cue     F2  Cue & volume     F2 then K  Calibrate\n",
                 "T  Test 2 m/s     Shift+T  Hard 4.5 m/s or 11 m/s with break cue. Speed limits apply.\n",
                 "F3  Shuffle all object balls     R  Replay     F11  Fullscreen     Esc  Release mouse"
             ),
@@ -534,8 +534,8 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
     }
     if controls.withdrawal().is_some() {
         return lang.text(
-            "前推越快力度越大     提前松开 S 取消     击球后按住 S 停杆",
-            "Push faster to hit harder. Release S early to cancel. Hold S after contact to keep the cue in place.",
+            "前推越快力度越大     提前松开 S 取消     触球后继续前推送杆，手停收杆",
+            "Push faster for power. Release S early to cancel. Keep pushing after contact to follow through.",
         );
     }
     lang.text(
@@ -756,6 +756,28 @@ pub fn refresh(
                 settings.cue().tip_mm(),
                 readout(&lang, &controls, &session, &settings)
             ),
+            Label::Hint if let Some(cal) = &settings.calibration => {
+                let instruction = if cal.retry {
+                    lang.text(
+                        "这杆未计入。松开 S，再多后拉一些，平顺推到底",
+                        "Try again. Release S, pull farther back and push through smoothly.",
+                    )
+                } else if cal.waiting_for_release {
+                    lang.text("已记录，松开 S", "Recorded. Release S.")
+                } else {
+                    lang.text(
+                        "按住 S 后拉，自然前推到球，再松开 S",
+                        "Hold S, draw back, push naturally to the ball and release S.",
+                    )
+                };
+                format!("{}   {} / 3     ·     {}\n{instruction}",
+                    lang.text("空杆校准", "Dry strokes"), cal.count,
+                    lang.text("Esc  取消校准", "Esc  Cancel calibration"))
+            }
+            Label::Hint if settings.draft.as_ref().is_some_and(|d| d.calibrated) => lang.text(
+                "三杆校准完成     F2 保存     K 重新校准     Esc 放弃本次设置",
+                "Calibration complete     F2  Save     K  Calibrate again     Esc  Discard changes",
+            ).to_owned(),
             Label::Hint if settings.draft.is_some() => {
                 let hint = lang.text(
                     "保存后按 T 试杆，Shift + T 大力试杆，R 回放上一杆",
