@@ -3,34 +3,23 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use bevy::prelude::*;
-use billiards_domain::{BallId, FactKind, ShotCommand, TableSpec};
+use billiards_domain::{BallId, FactKind, TableSpec};
 use billiards_game::{Session, SessionPhase};
 use billiards_sim::{
     HZ, SimSet, SimState,
     pocket::{BallPose, PocketPath},
 };
 
-use crate::{
-    controls::ADDRESS_GAP_M,
-    delivery::Delivery,
-    settings::{CueKind, Settings},
-};
+use crate::{controls::ADDRESS_GAP_M, delivery::Delivery, impact::CueImpact, settings::Settings};
 
 pub const TEST_CUE_SECONDS: f64 = 0.4;
-
-/// Emitted on the first physical step or when playback crosses contact.
-#[derive(Message, Clone, Copy)]
-pub struct Impact {
-    pub shot: ShotCommand,
-    pub cue: CueKind,
-}
 
 pub struct ReplayPlugin;
 
 impl Plugin for ReplayPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Replay>()
-            .add_message::<Impact>()
+            .add_message::<CueImpact>()
             .add_systems(FixedUpdate, record.in_set(SimSet::Snapshot));
     }
 }
@@ -109,8 +98,7 @@ impl StrokeTrace {
 }
 
 pub struct Clip {
-    pub shot: ShotCommand,
-    pub cue: CueKind,
+    pub impact: CueImpact,
     pub anchor: Vec3,
     pub pots: Vec<Pot>,
     hand: Option<StrokeTrace>,
@@ -136,7 +124,7 @@ impl Clip {
         }
         // The fixed-power T shortcut has no hand movement to record.
         const TURN: f32 = 0.65;
-        let pull = (self.shot.speed_mps * 0.044).clamp(0.035, self.cue.backswing_m());
+        let pull = (self.impact.shot.speed_mps * 0.044).clamp(0.035, self.impact.cue.backswing_m());
         let u = (time / lead).clamp(0., 1.) as f32;
         if u < TURN {
             let t = u / TURN;
@@ -164,13 +152,18 @@ impl Clip {
     }
 }
 
+struct PendingStroke {
+    impact: CueImpact,
+    hand: Option<StrokeTrace>,
+}
+
 #[derive(Resource, Default)]
 pub struct Replay {
     pub clip: Option<Clip>,
     pub player: Option<Player>,
     pub queued: bool,
     pub notice: f32,
-    pub hand: Option<StrokeTrace>,
+    pending: Option<PendingStroke>,
     generation: Option<u64>,
 }
 
@@ -179,7 +172,7 @@ fn record(
     sim: Res<SimState>,
     settings: Res<Settings>,
     mut replay: ResMut<Replay>,
-    mut impacts: MessageWriter<Impact>,
+    mut impacts: MessageWriter<CueImpact>,
 ) {
     replay.sync(session.generation());
     let Some(shot) = session.active_command() else {
@@ -188,10 +181,29 @@ fn record(
     let tick = sim.tick();
     let setup = session.setup();
     if tick == 1 {
-        impacts.write(Impact {
-            shot,
-            cue: settings.cue(),
-        });
+        let (impact, hand) = if let Some(pending) = replay.pending.take() {
+            // Session normalizes the direction when accepting the command.
+            (
+                CueImpact {
+                    shot,
+                    ..pending.impact
+                },
+                pending.hand,
+            )
+        } else {
+            // Direct Session::shoot commands already specify ball speed.
+            (
+                CueImpact::new(
+                    shot,
+                    settings.cue(),
+                    settings.profile(),
+                    setup.table.ball_mass_kg,
+                    1.,
+                ),
+                None,
+            )
+        };
+        impacts.write(impact);
         let mut tracks = BTreeMap::new();
         for id in sim.balls.keys() {
             let mut track = Track::default();
@@ -202,9 +214,8 @@ fn record(
         let anchor =
             sim.poses(&cue.id).expect("cue at strike")[0].position + Vec3::Y * setup.table.height_m;
         replay.clip = Some(Clip {
-            hand: replay.hand.take(),
-            shot,
-            cue: settings.cue(),
+            hand,
+            impact,
             anchor,
             tracks,
             pots: Vec::new(),
@@ -229,18 +240,29 @@ fn record(
 }
 
 impl Replay {
-    pub fn delivery(&self) -> Option<&Delivery> {
-        self.hand
+    pub fn prepare(&mut self, impact: CueImpact, hand: Option<StrokeTrace>) {
+        self.pending = Some(PendingStroke { impact, hand });
+    }
+
+    pub fn latest(&self) -> Option<(CueImpact, Option<&Delivery>)> {
+        if let Some(pending) = &self.pending {
+            return Some((
+                pending.impact,
+                pending.hand.as_ref().map(|hand| &hand.delivery),
+            ));
+        }
+        self.clip
             .as_ref()
-            .map(|hand| &hand.delivery)
-            .or_else(|| self.clip.as_ref()?.delivery())
+            .map(|clip| (clip.impact, clip.delivery()))
     }
 
     // Motion and S-up can arrive before the first fixed step starts recording.
     pub fn hand_mut(&mut self) -> Option<&mut StrokeTrace> {
-        self.hand
-            .as_mut()
-            .or_else(|| self.clip.as_mut()?.hand.as_mut())
+        if let Some(pending) = &mut self.pending {
+            pending.hand.as_mut()
+        } else {
+            self.clip.as_mut()?.hand.as_mut()
+        }
     }
 
     pub fn release_hand(&mut self, elapsed: f64) {
@@ -468,8 +490,13 @@ impl FreeCamera {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::surface::rail_height;
-    use billiards_domain::Point;
+    use crate::{settings::CueKind, surface::rail_height};
+    use billiards_domain::{Point, ShotCommand};
+
+    fn test_impact(cue: CueKind, speed: f32) -> CueImpact {
+        let shot = ShotCommand::centered(Point::new(1., 0.), speed);
+        CueImpact::new(shot, cue, cue.default_profile(), table().ball_mass_kg, 1.)
+    }
 
     fn table() -> TableSpec {
         ron::from_str(include_str!("../../../assets/tables/chinese-nine-foot.ron")).unwrap()
@@ -557,8 +584,7 @@ mod tests {
             (CueKind::Break, 11.),
         ] {
             let clip = Clip {
-                shot: ShotCommand::centered(Point::new(1., 0.), speed),
-                cue,
+                impact: test_impact(cue, speed),
                 anchor: Vec3::ZERO,
                 pots: Vec::new(),
                 tracks: BTreeMap::new(),
@@ -592,8 +618,7 @@ mod tests {
             })
             .collect();
         let clip = Clip {
-            shot: ShotCommand::centered(Point::new(1., 0.), 2.),
-            cue: CueKind::default(),
+            impact: test_impact(CueKind::default(), 2.),
             anchor: Vec3::ZERO,
             pots,
             tracks: BTreeMap::new(),

@@ -272,12 +272,19 @@ pub fn spawn(
 
 pub fn select(
     settings: Res<crate::settings::Settings>,
+    controls: Res<crate::controls::Controls>,
     replay: Res<crate::replay::Replay>,
     mut cues: Query<(&CueKind, &mut Visibility)>,
 ) {
-    let selected = replay
-        .active()
-        .map_or_else(|| settings.cue(), |(clip, _)| clip.cue);
+    let selected = if let Some((clip, _)) = replay.active() {
+        clip.impact.cue
+    } else if controls.finish.is_some()
+        && let Some((impact, _)) = replay.latest()
+    {
+        impact.cue
+    } else {
+        settings.cue()
+    };
     for (kind, mut visible) in &mut cues {
         visible.set_if_neq(if selected == *kind {
             Visibility::Inherited

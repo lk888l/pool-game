@@ -8,10 +8,7 @@ use bevy::{
 };
 use billiards_domain::CueTipOffset;
 
-use crate::{
-    replay::Impact,
-    settings::{CueKind, Settings},
-};
+use crate::{impact::CueImpact, settings::Settings};
 
 pub struct StrikeAudioPlugin;
 
@@ -46,7 +43,7 @@ impl Default for StrikeBank {
             low += 0.09 * (noise - low);
 
             // Leather compression, the ferrule's click, off-axis vibration
-            // and chalk, and the harder tip of a break cue respectively.
+            // and chalk, and the hard tip transient respectively.
             let body = 0.37 * mode(335., 5.4)
                 + 0.26 * mode(704., 6.7)
                 + 0.21 * mode(1031., 3.7)
@@ -80,23 +77,25 @@ impl Default for StrikeBank {
 }
 
 impl StrikeBank {
-    pub(crate) fn sound(&self, impact: Impact) -> StrikeSound {
+    pub(crate) fn sound(&self, impact: CueImpact) -> StrikeSound {
         let speed = impact.shot.speed_mps;
         let tip = impact.shot.tip;
         let offset = (tip.side.hypot(tip.height) / CueTipOffset::MAX_RADIUS).min(1.);
         let power = (speed / (speed + 3.)).sqrt();
-        let brightness = speed / (speed + 2.);
-        let hard = if impact.cue == CueKind::Break {
-            0.35 + 0.55 * brightness
-        } else {
-            0.
-        };
+        let force = impact.mean_force_n();
+        let brightness = force / (force + 220.);
+        let stiffness = impact.profile.stiffness();
+        let hardness = (1.9 - impact.profile.tip.contact_time_ms()) / 0.8;
+        // At a given ball speed a short contact brings out the high transient.
+        // A springier shaft leaves more of the lower, longer wood modes.
+        // Reserve peak headroom when click and hard-tip transients coincide.
+        let gain = 0.74 * power * (1. - 0.14 * hardness * stiffness);
         let mix = Vec4::new(
-            1. - 0.16 * offset,
-            0.14 + brightness * 1.10,
-            offset * (0.50 + 0.45 * power),
-            hard,
-        ) * (0.78 * power);
+            1.12 - 0.16 * offset - 0.18 * stiffness - 0.10 * hardness,
+            (0.14 + brightness * 1.10) * (0.52 + 0.56 * stiffness + 0.40 * hardness),
+            offset * (0.50 + 0.45 * power) + 0.14 * impact.vibration_strength(),
+            hardness.powi(2) * (0.35 + 0.55 * brightness),
+        ) * gain;
         StrikeSound {
             samples: self.0.clone(),
             mix,
@@ -158,7 +157,7 @@ impl Source for Samples {
 
 fn play(
     mut commands: Commands,
-    mut impacts: MessageReader<Impact>,
+    mut impacts: MessageReader<CueImpact>,
     bank: Res<StrikeBank>,
     settings: Res<Settings>,
     mut sounds: ResMut<Assets<StrikeSound>>,
@@ -183,12 +182,13 @@ fn play(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::{CueKind, CueProfile, TipHardness};
     use billiards_domain::{Point, ShotCommand};
 
-    fn impact(speed: f32, side: f32, cue: CueKind) -> Impact {
+    fn impact(speed: f32, side: f32, cue: CueKind) -> CueImpact {
         let mut shot = ShotCommand::centered(Point::new(1., 0.), speed);
         shot.tip.side = side;
-        Impact { shot, cue }
+        CueImpact::new(shot, cue, cue.default_profile(), 0.165, 1.)
     }
 
     #[test]
@@ -222,11 +222,46 @@ mod tests {
     }
 
     #[test]
+    fn shaft_and_tip_change_the_spectrum_at_fixed_speed_and_keep_peak_headroom() {
+        let bank = StrikeBank::default();
+        let mut previous = [0.; 3];
+        for hardness in CueProfile::MIN..=CueProfile::MAX {
+            let mut softer_tip = 0.;
+            for (i, tip) in TipHardness::ALL.into_iter().enumerate() {
+                let profile = CueProfile { hardness, tip };
+                let render = |speed, side| {
+                    let shot = impact(speed, side, CueKind::Chinese);
+                    bank.sound(CueImpact { profile, ..shot }).decoder()
+                };
+                let pcm: Vec<_> = render(2., 0.).collect();
+                // Normalized first-difference energy tracks high-frequency
+                // content independently of overall volume.
+                let energy: f32 = pcm.iter().map(|x| x * x).sum();
+                let bright = pcm.windows(2).map(|x| (x[1] - x[0]).powi(2)).sum::<f32>() / energy;
+                assert!(
+                    bright > previous[i] && bright > softer_tip,
+                    "{profile:?} {bright}"
+                );
+                previous[i] = bright;
+                softer_tip = bright;
+                for side in [0., 0.5] {
+                    for speed in [0.05, 2., 12., 1000.] {
+                        assert!(
+                            render(speed, side).all(|s| s.abs() < 1.),
+                            "{profile:?} {speed} {side}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn no_output_device_does_not_leave_players_queued_and_zero_volume_is_silent() {
         let path = std::env::temp_dir().join(format!("pool-audio-{}.ron", std::process::id()));
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
-            .add_message::<Impact>()
+            .add_message::<CueImpact>()
             .init_resource::<StrikeBank>()
             .init_resource::<Assets<StrikeSound>>()
             .insert_resource(Settings::load(&path))

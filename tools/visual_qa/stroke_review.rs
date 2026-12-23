@@ -78,7 +78,12 @@ fn delivery_review(
                 );
                 if cfg!(feature = "review-delivery") {
                     assert_eq!(sim.tick(), 1);
-                    let expected = [0.5, 1.2, 4.5, 2.4, 10.991667][take]
+                    let break_speed = if cfg!(feature = "review-profiles") {
+                        11.18325
+                    } else {
+                        10.991667
+                    };
+                    let expected = [0.5, 1.2, 4.5, 2.4, break_speed][take]
                         * shot.tip.speed_factor(session.setup().table.ball_mass_kg);
                     assert!((shot.speed_mps - expected).abs() < 0.001);
                 }
@@ -158,12 +163,17 @@ fn capture_impact(
 ) {
     for (source, settings) in &players {
         assert_ne!(review.mode, "dry-run");
-        if review.mode == "delivery" {
+        if matches!(review.mode.as_str(), "delivery" | "profiles") {
             let idx = review.snapshots - 1;
-            assert_eq!(idx % TAKE_FRAMES, 33);
+            let (prefix, frames) = if review.mode == "profiles" {
+                ("profiles", PROFILE_FRAMES)
+            } else {
+                ("impact", TAKE_FRAMES)
+            };
+            assert_eq!(idx % frames, 33);
             let path = review
                 .output
-                .join(format!("impact-{}.f32le", idx / TAKE_FRAMES));
+                .join(format!("{prefix}-{}.f32le", idx / frames));
             assert!(!path.exists(), "duplicate impact");
             let pcm: Vec<u8> = sounds
                 .get(&source.0)
@@ -174,6 +184,154 @@ fn capture_impact(
             fs::write(path, pcm).unwrap();
         }
     }
+}
+
+// Drive the real F2 editor, then repeat a 499 ct/s stroke from the same mark.
+// Capture the rendered contact, the mixed audio and the physical stopping point.
+#[cfg(feature = "review-profiles")]
+fn profile_review(
+    mut review: ResMut<Review>,
+    mut window: Single<&mut Window, With<PrimaryWindow>>,
+    actions: Query<(&crate::panel::Action, &UiGlobalTransform, &ComputedNode)>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut buttons: ResMut<ButtonInput<MouseButton>>,
+    mut motion: ResMut<AccumulatedMouseMotion>,
+    mut session: ResMut<Session>,
+    settings: Res<crate::settings::Settings>,
+    replay: Res<crate::replay::Replay>,
+    sim: Res<SimState>,
+    cue: Single<&Transform, With<scene::Cue>>,
+    mut rows: Local<String>,
+    mut commands: Commands,
+    mut exit: MessageWriter<AppExit>,
+) {
+    use crate::{
+        panel::Action,
+        settings::{CueKind, CueProfile, TipHardness},
+    };
+    use KeyCode::*;
+    if review.mode != "profiles" || !review.full_size || review.elapsed < 8. {
+        return;
+    }
+    let take = review.snapshots / PROFILE_FRAMES;
+    let i = review.snapshots % PROFILE_FRAMES;
+    if take == 9 {
+        if review.output.join("profiles-stop-8.rgba").exists() {
+            fs::write(review.output.join("profiles.csv"), rows.as_bytes()).unwrap();
+            exit.write(AppExit::Success);
+        }
+        return;
+    }
+    let profile = CueProfile {
+        hardness: 5 + (take / 3) as u8,
+        tip: TipHardness::ALL[take % 3],
+    };
+    if !(21..=43).contains(&i) {
+        keys.reset_all();
+    }
+    buttons.reset_all();
+    let mut click = |action: Action, offset: f32| {
+        let (_, at, node) = actions.iter().find(|(a, _, _)| **a == action).unwrap();
+        assert!(node.size().x > 0.);
+        window.set_cursor_position(Some(at.translation + Vec2::X * offset * node.size().x));
+        buttons.press(MouseButton::Left);
+    };
+    let step =
+        |ms| bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_millis(ms));
+    match i {
+        0 => {
+            commands.insert_resource(step(20));
+            session.reset();
+            keys.press(F2);
+        }
+        1 if take % 2 == 0 => click(Action::Page(4), 0.),
+        1..=4 if take % 2 == 1 => keys.press(Tab),
+        5..=7 if take == 0 => {
+            keys.press(KeyC);
+            if i != 6 {
+                let name = if i == 5 { "snooker" } else { "break" };
+                frame(&mut commands, &review, format!("profiles-{name}"));
+            }
+        }
+        9 => keys.press(Home),
+        10 if take % 2 == 0 => click(Action::Slide(0), (profile.hardness as f32 - 6.) / 6.),
+        10 if profile.hardness != 6 => keys.press(if profile.hardness < 6 {
+            ArrowLeft
+        } else {
+            ArrowRight
+        }),
+        11 if take % 2 == 1 => keys.press(ArrowDown),
+        12 if take % 2 == 0 => click(Action::Tip(profile.tip), 0.),
+        12 if profile.tip != TipHardness::Medium => {
+            keys.press(if profile.tip == TipHardness::Soft {
+                ArrowLeft
+            } else {
+                ArrowRight
+            })
+        }
+        14 => {
+            assert_eq!(settings.profile(), profile);
+            frame(&mut commands, &review, format!("profiles-panel-{take}"));
+        }
+        15 if take % 2 == 0 => click(Action::Apply, 0.),
+        15 => keys.press(F2),
+        18 => {
+            assert_eq!(settings.cue(), CueKind::Chinese);
+            assert_eq!(settings.profile(), profile);
+            if take == 4 {
+                frame(&mut commands, &review, "profiles-hud".into());
+            }
+        }
+        20..=24 => {
+            keys.press(KeyS);
+            motion.delta.y = 9.98;
+        }
+        29..=33 => motion.delta.y = -9.98,
+        34 => assert_eq!(sim.tick(), 1),
+        43 => {
+            let impact = replay.clip.as_ref().unwrap().impact;
+            assert_eq!(impact.profile, profile);
+            let setup = session.setup();
+            let start = setup.practice.cue_ball().position.x;
+            let r = setup.table.ball_radius_m;
+            let cos = 1. / billiards_domain::CUE_SLOPE.hypot(1.);
+            let follow_mm = ((cue.translation.x - start) / cos + r) * 1000.;
+            let speeds = controls::preview_speeds(
+                impact.cue,
+                profile,
+                settings.speed_limit(setup.cloth.max_speed_mps),
+            );
+            if rows.is_empty() {
+                rows.push_str("hardness,flex,tip,light_500_mps,natural_1000_mps,firm_2000_mps,actual_499_mps,follow_mm,stop_cm\n");
+            }
+            rows.push_str(&format!(
+                "{},{},{:?},{:.6},{:.6},{:.6},{:.6},{follow_mm:.3},",
+                profile.hardness,
+                10 - profile.hardness,
+                profile.tip,
+                speeds[0],
+                speeds[1],
+                speeds[2],
+                impact.shot.speed_mps
+            ));
+            keys.release(KeyS);
+        }
+        // Run to rest without capturing hundreds of frames of slow roll.
+        46 => commands.insert_resource(step(160)),
+        79 => {
+            let report = session.last_report().expect("profile stroke settled");
+            let distance =
+                sim.balls["cue"].position.x - session.setup().practice.cue_ball().position.x;
+            assert!((report.cue_path_m - distance).abs() < 1e-5);
+            rows.push_str(&format!("{:.3}\n", distance * 100.));
+            frame(&mut commands, &review, format!("profiles-stop-{take}"));
+        }
+        _ => {}
+    }
+    if (24..=44).contains(&i) {
+        frame(&mut commands, &review, format!("profiles-{take}-{i:02}"));
+    }
+    review.snapshots += 1;
 }
 
 #[cfg(feature = "review-delivery")]

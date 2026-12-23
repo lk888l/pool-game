@@ -4,6 +4,7 @@ mod cue;
 mod delivery;
 mod gt7;
 mod hud;
+mod impact;
 mod mesh;
 mod occlusion;
 mod panel;

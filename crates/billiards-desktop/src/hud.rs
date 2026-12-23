@@ -455,7 +455,8 @@ fn readout(lang: &Language, controls: &Controls, session: &Session, settings: &S
             .filter(|f| matches!(f.kind, FactKind::RailContact { .. }))
             .count();
         return format!(
-            "{:.2} m/s   ·   {} {}   ·   {} {}\n{}",
+            "{} {:.3} m/s   ·   {} {}   ·   {} {}\n{}",
+            lang.text("上一杆", "Last shot"),
             report.command.speed_mps,
             lang.text("碰球", "Ball"),
             balls,
@@ -465,7 +466,7 @@ fn readout(lang: &Language, controls: &Controls, session: &Session, settings: &S
         );
     }
     if let Some(shot) = controls.last_shot {
-        return format!("{}  {:.2} m/s", lang.text("出球", "Launch"), shot.speed_mps);
+        return format!("{}  {:.3} m/s", lang.text("出球", "Launch"), shot.speed_mps);
     }
     lang.text("中心击球", "Centre-ball strike").to_owned()
 }
@@ -484,7 +485,7 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
                 "按住 E 移动鼠标调打点  ·  Shift 微调  ·  右键回中  ·  松开 E 确认\n",
                 "按住 S 后拉再前推，触球前松开取消，触球后可继续前推送杆，松开隐藏\n",
                 "仅剩原地侧旋时，按空格跳过余转。下一杆打点自动回中\n",
-                "B 单次开球，打完自动换回  ·  C 换杆  ·  F2 设置音量与球杆  ·  F2 后按 K 三杆校准\n",
+                "B 单次开球，打完自动换回  ·  C 换杆  ·  F2 调硬弹、皮头与音量  ·  F2 后按 K 三杆校准\n",
                 "T 试杆 2 m/s  ·  Shift + T 大力试杆 4.5 m/s，开球杆 11 m/s  ·  均受出球上限限制\n",
                 "F3 打乱全部号码球，母球不动  ·  R 回放上一杆  ·  F11 全屏  ·  Esc 释放鼠标"
             ),
@@ -496,7 +497,7 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
                 "Hold E and move to set spin. Shift for precision, RMB to center. Release E to confirm.\n",
                 "Hold S to stroke and follow through. Release early to cancel or after contact to hide.\n",
                 "Space skips spin in place. Each new shot starts at center.\n",
-                "B  Single break     C  Cycle cue     F2  Cue & volume     F2 then K  Calibrate\n",
+                "B  Single break     C  Cycle cue     F2  Cue feel, tip & volume     F2 then K  Calibrate\n",
                 "T  Test 2 m/s     Shift+T  Hard 4.5 m/s or 11 m/s with break cue. Speed limits apply.\n",
                 "F3  Shuffle all object balls     R  Replay     F11  Fullscreen     Esc  Release mouse"
             ),
@@ -571,7 +572,11 @@ fn replay_text(
             };
             format!("{state}    {}×", player.speed)
         }
-        Label::Readout => format!("{:05.2}  /  {:05.2} s", player.time, end),
+        Label::Readout => format!(
+            "{}\n{:.3} m/s   ·   {:05.2}  /  {:05.2} s",
+            clip.impact.profile.description(clip.impact.cue, lang.chinese),
+            clip.impact.shot.speed_mps, player.time, end
+        ),
         Label::Hint if !controls.engaged => lang.text("点击球桌恢复操作，按空格继续回放", "Click to recapture, then press Space to resume").to_owned(),
         Label::Hint if controls.help => lang.text(
             concat!(
@@ -670,6 +675,15 @@ pub fn refresh(
             border.set_if_neq(BorderColor::all(tint));
         }
     }
+    let cue_label = || {
+        if (controls.finish.is_some() || session.phase() == SessionPhase::InMotion)
+            && let Some((impact, _)) = replay.latest()
+        {
+            impact.profile.description(impact.cue, lang.chinese)
+        } else {
+            settings.profile().description(settings.cue(), lang.chinese)
+        }
+    };
     for (label, mut text) in &mut labels {
         let value = match label {
             _ if let Some((clip, player)) = replay.active() => {
@@ -734,8 +748,8 @@ pub fn refresh(
                     format!("{} {:.1} m/s", lang.text("母球", "Cue ball"), cue.velocity.length())
                 };
                 format!(
-                    "{}   ·   {} {:.2} m/s   ·   {current}",
-                    settings.cue().name(lang.chinese),
+                    "{}\n{} {:.3} m/s   ·   {current}",
+                    cue_label(),
                     lang.text("出球", "Launch"),
                     shot.speed_mps
                 )
@@ -743,17 +757,16 @@ pub fn refresh(
             Label::Readout if controls.overhead() => {
                 let table = &session.setup().table;
                 format!(
-                    "{}   ·   {:.0} × {:.0} mm   ·   Ø{:.2} mm",
-                    settings.cue().name(lang.chinese),
+                    "{}\n{:.0} × {:.0} mm   ·   Ø{:.2} mm",
+                    cue_label(),
                     table.length_m * 1000.,
                     table.width_m * 1000.,
                     table.ball_radius_m * 2000.
                 )
             }
             Label::Readout => format!(
-                "{}  {:.1} mm   ·   {}",
-                settings.cue().name(lang.chinese),
-                settings.cue().tip_mm(),
+                "{}\n{}",
+                cue_label(),
                 readout(&lang, &controls, &session, &settings)
             ),
             Label::Hint if let Some(cal) = &settings.calibration => {
@@ -780,12 +793,12 @@ pub fn refresh(
             ).to_owned(),
             Label::Hint if settings.draft.is_some() => {
                 let hint = lang.text(
-                    "保存后按 T 试杆，Shift + T 大力试杆，R 回放上一杆",
-                    "Save, test with T or Shift + T, replay with R",
+                    "保存后用 S 比较同手速出球    ·    T / Shift + T 定速试杆    ·    R 回放",
+                    "Save and stroke with S to compare power. T / Shift + T use fixed speeds. R replays.",
                 );
                 if let Some(report) = session.last_report() {
                     format!(
-                        "{} {:.2} m/s   ·   {}\n{hint}",
+                        "{} {:.3} m/s   ·   {}\n{hint}",
                         lang.text("上一杆", "Last shot"),
                         report.command.speed_mps,
                         measured_path(&lang, report)

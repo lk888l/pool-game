@@ -10,7 +10,7 @@ use bevy::{
 
 use crate::{
     replay::StrokeTrace,
-    settings::{Aim, CueKind},
+    settings::{Aim, CueKind, CueProfile},
 };
 
 pub(crate) const ADDRESS_GAP_M: f32 = 0.009;
@@ -172,23 +172,54 @@ fn response(x: f64) -> f64 {
         + width(i) * t * (1. - t) * ((1. - t) * tangent(i) - t * tangent(i + 1))
 }
 
+pub(super) struct CenterLaunch {
+    pub speed_mps: f32,
+    pub transfer_ratio: f32,
+}
+
+fn center_launch(
+    cue: CueKind,
+    profile: CueProfile,
+    ratio: f64,
+    drive_draw: f64,
+    limit: f32,
+) -> CenterLaunch {
+    let mut speed = response(ratio);
+    if cue == CueKind::Break {
+        speed += 6.5 * smooth((ratio - 1.1) / 0.9) * smooth((drive_draw - 0.10) / 0.30);
+    }
+    let transfer = profile.transfer_ratio(cue, ratio);
+    speed *= transfer;
+    // Blend the identity into a flat ceiling over +/-10%. The neutral
+    // 1.2 m/s reference stays linear unless the actual limit is lower.
+    let cap = limit as f64;
+    let knee = (0.10 * cap).min((cap - 1.2).max(0.));
+    if speed >= cap + knee {
+        speed = cap;
+    } else if speed > cap - knee {
+        speed -= (speed - cap + knee).powi(2) / (4. * knee);
+    }
+    CenterLaunch {
+        speed_mps: (speed as f32).clamp(0.05_f32.min(limit), limit),
+        transfer_ratio: transfer as f32,
+    }
+}
+
+/// Same calibrated stroke as S. The break preview assumes a full drive.
+pub(crate) fn preview_speeds(cue: CueKind, profile: CueProfile, limit: f32) -> [f32; 3] {
+    [0.5, 1., 2.].map(|ratio| center_launch(cue, profile, ratio, 0.40, limit).speed_mps)
+}
+
 impl Contact {
-    pub fn launch_speed(self, cue: CueKind, natural_cps: f32, limit: f32) -> f32 {
+    pub fn launch(
+        self,
+        cue: CueKind,
+        profile: CueProfile,
+        natural_cps: f32,
+        limit: f32,
+    ) -> CenterLaunch {
         let ratio = self.counts_per_sec as f64 / natural_cps as f64;
-        let mut speed = response(ratio);
-        if cue == CueKind::Break {
-            speed += 6.5 * smooth((ratio - 1.1) / 0.9) * smooth((self.drive_draw - 0.10) / 0.30);
-        }
-        // Blend the identity into a flat ceiling over +/-10%. Do not bend
-        // the calibrated 1.2 m/s point unless the actual limit is lower.
-        let cap = limit as f64;
-        let knee = (0.10 * cap).min((cap - 1.2).max(0.));
-        if speed >= cap + knee {
-            speed = cap;
-        } else if speed > cap - knee {
-            speed -= (speed - cap + knee).powi(2) / (4. * knee);
-        }
-        (speed as f32).clamp(0.05_f32.min(limit), limit)
+        center_launch(cue, profile, ratio, self.drive_draw, limit)
     }
 }
 
@@ -301,6 +332,40 @@ impl Stroke {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::TipHardness;
+
+    #[test]
+    fn previews_match_full_strokes_for_all_profiles_and_stock_tips_are_counted_once() {
+        use TipHardness::*;
+        for (cue, expected) in [
+            (CueKind::Chinese, [0.5, 1.2, 4.5]),
+            (CueKind::Snooker, [0.495, 1.194, 4.545]),
+            (CueKind::American, [0.5, 1.2, 4.5]),
+            (CueKind::Break, [0.485, 1.182, 11.18325]),
+        ] {
+            let limit = crate::settings::CueSpeeds::default().limit(cue, 12.);
+            let stock = preview_speeds(cue, cue.default_profile(), limit);
+            for (actual, expected) in stock.into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-6, "{cue:?} {actual}");
+            }
+            for hardness in CueProfile::MIN..=CueProfile::MAX {
+                let mut previous = [0.; 3];
+                for tip in [Soft, Medium, Hard] {
+                    let profile = CueProfile { hardness, tip };
+                    let speeds = preview_speeds(cue, profile, limit);
+                    for (i, cps) in [500., 1000., 2000.].into_iter().enumerate() {
+                        let mut stroke = Stroke::default();
+                        stroke.advance(280., 0.2, cue, 1.);
+                        let contact = stroke.advance(-280., 280. / cps, cue, 1.).unwrap();
+                        let launch = contact.launch(cue, profile, 1000., limit);
+                        assert!((launch.speed_mps - speeds[i]).abs() < 2e-6);
+                        assert!(speeds[i] > previous[i]);
+                    }
+                    previous = speeds;
+                }
+            }
+        }
+    }
 
     #[test]
     fn small_draws_are_safe_and_the_tip_can_reach_contact_in_single_counts() {
@@ -339,7 +404,8 @@ mod tests {
                 .flat_map(|n| std::iter::repeat_n(n, split))
                 .find_map(|n| stroke.advance(-n / split as f32, 0.009 / split as f32, cue, 1.))
                 .unwrap()
-                .launch_speed(cue, 1000., 6.5)
+                .launch(cue, cue.default_profile(), 1000., 6.5)
+                .speed_mps
         };
         for split in [2, 3, 9, 18, 36] {
             assert!((push(1) - push(split)).abs() < 1e-5);
@@ -357,7 +423,9 @@ mod tests {
             s.advance(-99.9, 0.0999, cue, gain);
             assert!((s.gap() - 0.001 * draw).abs() < 1e-7);
             let hit = s.advance(-1., 0.001, cue, gain).unwrap();
-            assert!((hit.launch_speed(cue, 1000., 6.5) - 1.2).abs() < 1e-5);
+            assert!(
+                (hit.launch(cue, cue.default_profile(), 1000., 6.5).speed_mps - 1.194).abs() < 1e-5
+            );
             assert!((hit.shaft_mps - gain * 1.5).abs() < 1e-5);
         }
         let mut s = Stroke::default();
@@ -396,7 +464,7 @@ mod tests {
     #[test]
     fn natural_push_is_repeatable_across_integer_reports_and_render_frames() {
         let cue = CueKind::Chinese;
-        let mut shots = vec![];
+        let mut contacts = vec![];
         // A 120-count push, with arbitrary report phase and sub-count
         // position. Stationary HID reports do not generate motion events.
         for fps in [30., 60., 144., 240.] {
@@ -427,7 +495,7 @@ mod tests {
                                 .into_iter()
                                 .find_map(|dy| s.advance(dy, dt, cue, 1.))
                             {
-                                shots.push(hit.launch_speed(cue, 1000., 6.5));
+                                contacts.push(hit);
                                 break;
                             }
                         }
@@ -435,18 +503,41 @@ mod tests {
                 }
             }
         }
-        shots.sort_by(f32::total_cmp);
-        assert_eq!(shots.len(), 1536);
-        let n = shots.len() as f32;
-        let mean = shots.iter().sum::<f32>() / n;
-        let sigma = (shots.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / n).sqrt();
-        eprintln!(
-            "natural push  mean {mean:.5}  SD {sigma:.5}  range {:.5}..{:.5}",
-            shots[0],
-            shots.last().unwrap()
-        );
-        assert!(shots.iter().all(|v| (1.0..=1.4).contains(v)));
-        assert!((mean - 1.2).abs() < 0.01 && sigma < 0.05);
+        assert_eq!(contacts.len(), 1536);
+        let n = contacts.len() as f32;
+        for cue in CueKind::ALL {
+            for profile in CueProfile::all() {
+                let target = preview_speeds(cue, profile, 12.)[1];
+                let mut speeds: Vec<_> = contacts
+                    .iter()
+                    .map(|&hit| {
+                        // The reporting and timing are identical for each cue.
+                        let draw = 120. * metres_per_count(cue, 1.);
+                        Contact {
+                            drive_draw: draw,
+                            ..hit
+                        }
+                        .launch(cue, profile, 1000., 12.)
+                        .speed_mps
+                    })
+                    .collect();
+                speeds.sort_by(f32::total_cmp);
+                let mean = speeds.iter().sum::<f32>() / n;
+                let sigma = (speeds.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / n).sqrt();
+                if profile == cue.default_profile() {
+                    eprintln!(
+                        "{cue:?}  mean {mean:.5}  SD {sigma:.5}  range {:.5}..{:.5}",
+                        speeds[0],
+                        speeds.last().unwrap()
+                    );
+                }
+                assert!(speeds.iter().all(|v| (v - target).abs() <= 0.20));
+                assert!(
+                    (mean - target).abs() < 0.01 && sigma < 0.05,
+                    "{cue:?} {profile:?} {mean} {sigma}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -457,7 +548,8 @@ mod tests {
             s.advance(20., 0.02, cue, 1.);
             s.advance(-20., ms * 0.001, cue, 1.)
                 .unwrap()
-                .launch_speed(cue, 1000., 6.5)
+                .launch(cue, cue.default_profile(), 1000., 6.5)
+                .speed_mps
         };
         for (time, expected) in [(40., 0.49), (20., 1.02), (10., 1.74)] {
             assert!((short(time) - expected).abs() < 0.01);
@@ -469,7 +561,8 @@ mod tests {
         assert_eq!(
             s.advance(-1., 0.005, cue, 1.)
                 .unwrap()
-                .launch_speed(cue, 1000., 6.5),
+                .launch(cue, cue.default_profile(), 1000., 6.5)
+                .speed_mps,
             0.05
         );
     }
@@ -488,21 +581,19 @@ mod tests {
             assert!((response(x) - mps).abs() < 1e-8);
         }
         for cue in CueKind::ALL {
-            for limit in [0.1, 1.2, 1.21, 3.5, 6.5, 12.] {
-                let mut prev = 0.;
-                for n in 0..=5000 {
-                    let hit = Contact {
-                        phase: 1.,
-                        counts_per_sec: n as f32,
-                        shaft_mps: 0.,
-                        drive_time: WINDOW,
-                        drive_draw: 0.42,
-                    };
-                    let v = hit.launch_speed(cue, 1000., limit);
-                    assert!(v >= prev && v <= limit);
-                    prev = v;
+            for profile in CueProfile::all() {
+                for limit in [0.03, 0.1, 1.2, 1.21, 3.5, 6.5, 12.] {
+                    let mut prev = 0.;
+                    // Reach the flat part above 110% of the highest limit
+                    // even with the least efficient shaft/tip pair.
+                    for n in 0..=6000 {
+                        let v =
+                            center_launch(cue, profile, n as f64 / 1000., 0.42, limit).speed_mps;
+                        assert!(v >= prev && v <= limit, "{cue:?} {profile:?} {n} {limit}");
+                        prev = v;
+                    }
+                    assert_eq!(prev, limit);
                 }
-                assert_eq!(prev, limit);
             }
         }
     }

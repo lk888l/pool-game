@@ -1,9 +1,9 @@
 //! Visual response after the single physical strike. Live view and replay
 //! evaluate the same function of time, including partial mouse reports.
-use billiards_domain::{CUE_MASS_KG, ShotCommand};
+use crate::impact::CueImpact;
 
-const CUE_RESTITUTION: f32 = 0.73;
 const FOLLOW_SECONDS: f32 = 0.135;
+const VIBRATION_SECONDS: f64 = 0.120;
 const INPUT_SECONDS: f64 = 0.120;
 const DAMPING_SECONDS: f64 = 0.020;
 const DEAD_ZONE_M: f64 = 0.002;
@@ -87,35 +87,36 @@ impl Delivery {
     }
 }
 
-/// Infer incident cue speed from the same offset factor that went into the
-/// shot. Momentum transferred to the ball then gives the residual cue speed.
-/// The user's actual incoming motion can only lower the displayed speed.
-fn residual(shot: ShotCommand, mass: f32, hand: Option<&Delivery>) -> f32 {
-    let ratio = mass / CUE_MASS_KG;
-    let incident =
-        shot.speed_mps / shot.tip.speed_factor(mass) * (1. + ratio) / (1. + CUE_RESTITUTION);
-    let speed = (incident - ratio * shot.speed_mps).max(0.);
-    hand.map_or(speed, |hand| speed.min(0.80 * hand.shaft_mps))
+/// A small damped rotation about the tip, in radians. Evaluate from the shot
+/// clock so seeking and slow playback show exactly the same oscillation.
+pub fn vibration(elapsed: f64, impact: CueImpact) -> f32 {
+    if !(0.0..VIBRATION_SECONDS).contains(&elapsed) {
+        return 0.;
+    }
+    let t = elapsed as f32;
+    let stiffness = impact.profile.stiffness();
+    let phase = std::f32::consts::TAU * (8. + 5. * stiffness) * t;
+    let fade = (1. - (elapsed / VIBRATION_SECONDS).powi(2)).powi(2) as f32;
+    0.0008 * impact.vibration_strength() * phase.sin() * (-t * (10. + 8. * stiffness)).exp() * fade
 }
 
-pub fn travel(
-    elapsed: f64,
-    shot: ShotCommand,
-    mass: f32,
-    clearance: f32,
-    hand: Option<&Delivery>,
-) -> f32 {
-    let speed = residual(shot, mass, hand);
+pub fn travel(elapsed: f64, impact: CueImpact, clearance: f32, hand: Option<&Delivery>) -> f32 {
+    let residual = impact.residual_cue_mps;
+    let speed = hand.map_or(residual, |hand| residual.min(0.80 * hand.shaft_mps));
     let available = clearance.clamp(0., 0.125);
     if elapsed <= 0. || speed <= 0. || available <= 0. {
         return 0.;
     }
     // Preserve initial velocity but brake sooner for a fast or low stroke.
     // Reserve some of the available height for a deliberate extension.
+    let duration = FOLLOW_SECONDS
+        * (1.
+            + 0.36 * (0.5 - impact.profile.stiffness())
+            + 0.10 * (impact.profile.tip.contact_time_ms() - 1.5));
     let room = available * 0.80;
-    let reach = room * (speed * FOLLOW_SECONDS / (3. * room)).tanh();
-    let t = (elapsed as f32 / FOLLOW_SECONDS).min(1.);
-    let base = reach * (1. - (1. - t).powf(speed * FOLLOW_SECONDS / reach));
+    let reach = room * (speed * duration / (3. * room)).tanh();
+    let t = (elapsed as f32 / duration).min(1.);
+    let base = reach * (1. - (1. - t).powf(speed * duration / reach));
     let Some(hand) = hand else { return base };
     // Open the extension gradually, so even a very large overshoot in a
     // single packet cannot erase the slowdown at contact.
@@ -131,30 +132,58 @@ pub fn travel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use billiards_domain::Point;
+    use crate::settings::{CueKind, CueProfile, TipHardness};
+    use billiards_domain::{CUE_MASS_KG, Point, ShotCommand};
 
     #[test]
     fn momentum_and_incoming_motion_both_constrain_the_first_millisecond() {
         let shot = ShotCommand::centered(Point::new(1., 0.), 1.2);
         for mass in [0.145, 0.165, 0.175] {
             let incoming = shot.speed_mps * (1. + mass / CUE_MASS_KG) / 1.73;
-            let out = residual(shot, mass, None);
+            let cue = CueKind::Chinese;
+            let impact = CueImpact::new(shot, cue, cue.default_profile(), mass, 1.);
+            let out = impact.residual_cue_mps;
             assert!(
                 (incoming * CUE_MASS_KG - out * CUE_MASS_KG - mass * shot.speed_mps).abs() < 1e-6
             );
-            assert!((shot.speed_mps - out - CUE_RESTITUTION * incoming).abs() < 1e-6);
+            assert!((shot.speed_mps - out - 0.73 * incoming).abs() < 1e-6);
             for shaft in [0.1, 0.5, 1.5] {
                 let mut hand = Delivery {
                     shaft_mps: shaft,
                     ..Default::default()
                 };
                 hand.push(0., 0.001, 1.);
-                let first = travel(0.001, shot, mass, 0.15, Some(&hand)) * 1000.;
+                let first = travel(0.001, impact, 0.15, Some(&hand)) * 1000.;
                 let limit = out.min(shaft * 0.80);
                 assert!(
                     (first - limit).abs() < 0.01 && first < shaft,
                     "{first} / {limit}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn equal_speed_shots_change_force_and_follow_through_but_keep_the_same_impulse() {
+        let cue = CueKind::Chinese;
+        let shot = ShotCommand::centered(Point::new(1., 0.), 2.);
+        for hardness in CueProfile::MIN..=CueProfile::MAX {
+            let mut previous = f32::INFINITY;
+            for (tip, force) in TipHardness::ALL.into_iter().zip([173.6842, 220., 300.]) {
+                let impact = CueImpact::new(shot, cue, CueProfile { hardness, tip }, 0.165, 1.);
+                assert!((impact.impulse_ns - 0.330).abs() < 1e-6);
+                assert!((impact.mean_force_n() - force).abs() < 0.001);
+                let reach = travel(0.25, impact, 0.15, None);
+                assert!(reach > 0. && reach < previous);
+                previous = reach;
+                assert_eq!(vibration(-0.001, impact), 0.);
+                assert_eq!(vibration(0., impact), 0.);
+                assert!(vibration(0.02, impact) > 0.);
+                assert_eq!(vibration(0.12, impact), 0.);
+                assert_eq!(vibration(10., impact), 0.);
+                for ms in 1..120 {
+                    assert!(vibration(ms as f64 * 0.001, impact).abs() <= 0.0008);
+                }
             }
         }
     }

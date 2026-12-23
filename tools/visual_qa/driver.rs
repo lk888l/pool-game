@@ -18,6 +18,8 @@ use std::{fs, path::PathBuf};
 #[cfg(feature = "review-stroke")]
 include!("stroke_review.rs");
 
+const PROFILE_FRAMES: usize = 84;
+
 pub struct VisualReview;
 impl Plugin for VisualReview {
     fn build(&self, app: &mut App) {
@@ -38,6 +40,8 @@ impl Plugin for VisualReview {
                     delivery_review,
                     #[cfg(feature = "review-delivery")]
                     dry_run_review,
+                    #[cfg(feature = "review-profiles")]
+                    profile_review,
                     #[cfg(feature = "review-spin")]
                     spin_review,
                     #[cfg(feature = "review-replay")]
@@ -51,8 +55,10 @@ impl Plugin for VisualReview {
         #[cfg(feature = "review-stroke")]
         app.add_systems(Last, delivery_measurements);
         #[cfg(feature = "review-delivery")]
-        app.insert_resource(bevy::audio::GlobalVolume::new(bevy::audio::Volume::Linear(0.)))
-            .add_systems(Last, capture_impact);
+        app.insert_resource(bevy::audio::GlobalVolume::new(bevy::audio::Volume::Linear(
+            0.,
+        )))
+        .add_systems(Last, capture_impact);
         #[cfg(feature = "review-replay")]
         app.add_systems(
             FixedUpdate,
@@ -99,6 +105,9 @@ fn verify_replay_poses(
         .clip
         .as_ref()
         .expect("recording from the first physics step");
+    #[cfg(feature = "review-profiles")]
+    assert_eq!(shot, clip.impact.shot);
+    #[cfg(not(feature = "review-profiles"))]
     assert_eq!(shot, clip.shot);
     let tick = sim.tick();
     let now = clip.strike_time() + tick as f64 / billiards_sim::HZ;
@@ -1044,7 +1053,15 @@ fn input(
     if review.elapsed < 8.
         || matches!(
             review.mode.as_str(),
-            "free" | "racks" | "spin" | "stroke" | "replay" | "delivery" | "contact" | "dry-run"
+            "free"
+                | "racks"
+                | "spin"
+                | "stroke"
+                | "replay"
+                | "delivery"
+                | "contact"
+                | "dry-run"
+                | "profiles"
         )
     {
         return;
@@ -1497,7 +1514,9 @@ fn review_view(
             }
             _ => None,
         }
-    } else if review.mode == "contact" {
+    } else if review.mode == "contact"
+        || (review.mode == "profiles" && (22..=46).contains(&(review.snapshots % PROFILE_FRAMES)))
+    {
         let table = &session.setup().table;
         let at = Vec3::new(-0.59, table.height_m + table.ball_radius_m, 0.);
         Some((at + Vec3::new(0., 0.045, 0.26), at))

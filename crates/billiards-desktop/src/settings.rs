@@ -63,10 +63,114 @@ impl CueKind {
         if self == Self::Break { 11.0 } else { 4.5 }
     }
 
+    pub const fn default_profile(self) -> CueProfile {
+        match self {
+            Self::Chinese | Self::American => CueProfile {
+                hardness: 6,
+                tip: TipHardness::Medium,
+            },
+            Self::Snooker => CueProfile {
+                hardness: 7,
+                tip: TipHardness::Medium,
+            },
+            Self::Break => CueProfile {
+                hardness: 9,
+                tip: TipHardness::Hard,
+            },
+        }
+    }
+
     /// The rounded chalked face is a spherical cap. The edge subtends just
     /// over 30 degrees, enough for the full permitted contact circle.
     pub fn crown_radius(self) -> f32 {
         1.8 * self.tip_mm() * 0.0005
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TipHardness {
+    Soft,
+    Medium,
+    Hard,
+}
+
+impl TipHardness {
+    pub const ALL: [Self; 3] = [Self::Soft, Self::Medium, Self::Hard];
+
+    pub fn label(self, chinese: bool) -> &'static str {
+        match (self, chinese) {
+            (Self::Soft, true) => "软 S",
+            (Self::Medium, true) => "中 M",
+            (Self::Hard, true) => "硬 H",
+            (Self::Soft, false) => "Soft S",
+            (Self::Medium, false) => "Medium M",
+            (Self::Hard, false) => "Hard H",
+        }
+    }
+}
+
+/// One ten-part feel scale. Flex is always the complement of stiffness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CueProfile {
+    pub hardness: u8,
+    pub tip: TipHardness,
+}
+
+impl CueProfile {
+    pub const MIN: u8 = 3;
+    pub const MAX: u8 = 9;
+
+    #[cfg(test)]
+    pub fn all() -> impl Iterator<Item = Self> {
+        (Self::MIN..=Self::MAX)
+            .flat_map(|hardness| TipHardness::ALL.map(|tip| Self { hardness, tip }))
+    }
+
+    pub fn ratio_label(self, chinese: bool) -> String {
+        let hard = self.hardness;
+        let flex = 10 - hard;
+        if chinese {
+            format!("{hard}硬{flex}弹")
+        } else {
+            format!("{hard} / {flex}")
+        }
+    }
+
+    pub fn description(self, cue: CueKind, chinese: bool) -> String {
+        let kind = cue.name(chinese);
+        let mm = cue.tip_mm();
+        let ratio = self.ratio_label(chinese);
+        let tip = self.tip.label(chinese);
+        if chinese {
+            format!("{kind}  {mm:.1} mm   ·   {ratio}   ·   皮头 {tip}")
+        } else {
+            format!("{kind}  {mm:.1} mm   ·   {ratio} stiff/flex   ·   {tip} tip")
+        }
+    }
+}
+
+/// Missing entries, including pre-profile saves, inherit the cue's own defaults.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CueProfiles(BTreeMap<CueKind, CueProfile>);
+
+impl CueProfiles {
+    pub fn get(&self, cue: CueKind) -> CueProfile {
+        self.0
+            .get(&cue)
+            .copied()
+            .unwrap_or_else(|| cue.default_profile())
+    }
+
+    pub fn edit(&mut self, cue: CueKind) -> &mut CueProfile {
+        self.0.entry(cue).or_insert_with(|| cue.default_profile())
+    }
+
+    fn valid(&self) -> bool {
+        self.0
+            .values()
+            .all(|p| (CueProfile::MIN..=CueProfile::MAX).contains(&p.hardness))
     }
 }
 
@@ -129,6 +233,7 @@ impl Default for Aim {
 struct Preferences {
     cue: CueKind,
     cue_speeds_mps: CueSpeeds,
+    cue_profiles: CueProfiles,
     aim: Aim,
     cloths: BTreeMap<String, ClothSpec>,
 }
@@ -146,6 +251,7 @@ impl Preferences {
             && (0.0..=1.0).contains(&a.strike_volume)
             && (0.0..=ShotCommand::MAX_SQUIRT_SCALE).contains(&a.squirt_scale)
             && self.cue_speeds_mps.valid()
+            && self.cue_profiles.valid()
             && self
                 .cloths
                 .iter()
@@ -186,6 +292,7 @@ impl Preferences {
 pub struct Draft {
     pub cue: CueKind,
     pub cue_speeds_mps: CueSpeeds,
+    pub cue_profiles: CueProfiles,
     pub aim: Aim,
     pub cloth: ClothSpec,
     pub page: usize,
@@ -291,6 +398,13 @@ impl Settings {
         self.saved.aim
     }
 
+    pub fn profile(&self) -> CueProfile {
+        self.draft
+            .as_ref()
+            .map_or(&self.saved.cue_profiles, |d| &d.cue_profiles)
+            .get(self.cue())
+    }
+
     pub fn speed_limit(&self, cloth_limit: f32) -> f32 {
         self.saved.cue_speeds_mps.limit(self.cue(), cloth_limit)
     }
@@ -315,6 +429,7 @@ impl Settings {
         self.draft = Some(Draft {
             cue: self.saved.cue,
             cue_speeds_mps: self.saved.cue_speeds_mps.clone(),
+            cue_profiles: self.saved.cue_profiles.clone(),
             aim: self.saved.aim,
             cloth: session.setup().cloth.clone(),
             page: 0,
@@ -334,6 +449,7 @@ impl Settings {
         }
         self.saved.cue = draft.cue;
         self.saved.cue_speeds_mps = draft.cue_speeds_mps;
+        self.saved.cue_profiles = draft.cue_profiles;
         self.quick_break = QuickBreak::Off;
         self.saved.aim = draft.aim;
         if draft.cloth == session.original_cloth() {
@@ -403,7 +519,13 @@ mod tests {
         assert_eq!(legacy.aim.squirt_scale, 1.);
         assert_eq!(legacy.aim.stroke_scale, 1.4);
         assert_eq!(legacy.cue, CueKind::Snooker);
-        for cue in CueKind::ALL {
+        for (cue, hardness, tip) in [
+            (CueKind::Chinese, 6, TipHardness::Medium),
+            (CueKind::Snooker, 7, TipHardness::Medium),
+            (CueKind::American, 6, TipHardness::Medium),
+            (CueKind::Break, 9, TipHardness::Hard),
+        ] {
+            assert_eq!(legacy.cue_profiles.get(cue), CueProfile { hardness, tip });
             let expected = if cue == CueKind::Break { 12. } else { 6.5 };
             assert_eq!(legacy.cue_speeds_mps.limit(cue, 15.), expected);
         }
@@ -415,6 +537,11 @@ mod tests {
         prefs.aim.natural_cps = 1712.;
         prefs.aim.strike_volume = 0.;
         prefs.aim.squirt_scale = 1.25;
+        *prefs.cue_profiles.edit(CueKind::Snooker) = CueProfile {
+            hardness: 5,
+            tip: TipHardness::Soft,
+        };
+        prefs.cue_profiles.edit(CueKind::Break).tip = TipHardness::Medium;
         prefs.write(&path).unwrap();
         assert_eq!(Preferences::read(&path).unwrap(), prefs);
         fs::write(&path, "(aim: (squirt_scale: 2.5))").unwrap();
@@ -432,6 +559,14 @@ mod tests {
         }
         for invalid in ["0.0", "-1.0", "NaN", "inf"] {
             fs::write(&path, format!("(cue_speeds_mps: {{Break: {invalid}}})")).unwrap();
+            assert!(Preferences::read(&path).is_err());
+        }
+        for invalid in ["0", "2", "10", "100"] {
+            fs::write(
+                &path,
+                format!("(cue_profiles: {{Break: (hardness: {invalid}, tip: Hard)}})"),
+            )
+            .unwrap();
             assert!(Preferences::read(&path).is_err());
         }
         fs::remove_file(&path).unwrap();

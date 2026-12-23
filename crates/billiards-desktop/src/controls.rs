@@ -2,10 +2,11 @@ mod placement;
 mod stroke;
 
 pub use placement::{Placement, TableInput};
-pub(crate) use stroke::ADDRESS_GAP_M;
+pub(crate) use stroke::{ADDRESS_GAP_M, preview_speeds};
 use stroke::{Stroke, StrokeEvents, StrokeFrame};
 
-use crate::replay::{FreeCamera, Impact, Replay, TEST_CUE_SECONDS};
+use crate::impact::CueImpact;
+use crate::replay::{FreeCamera, Replay, TEST_CUE_SECONDS};
 use crate::settings::{Aim, QuickBreak, Settings};
 use bevy::{
     app::{RunFixedMainLoop, RunFixedMainLoopSystems},
@@ -119,7 +120,7 @@ impl TipEdit {
 pub struct FollowThrough {
     pub anchor: Vec3,
     start: f64,
-    manual: bool,
+    metres_per_count: Option<f64>,
 }
 
 impl FollowThrough {
@@ -127,18 +128,10 @@ impl FollowThrough {
         (now - self.start).max(0.)
     }
 
-    fn track(
-        self,
-        frame: &StrokeFrame,
-        phase: f64,
-        clock: &Time<Virtual>,
-        settings: &Settings,
-        replay: &mut Replay,
-    ) {
-        let Some(hand) = replay.hand_mut() else {
+    fn track(self, frame: &StrokeFrame, phase: f64, clock: &Time<Virtual>, replay: &mut Replay) {
+        let (Some(hand), Some(gain)) = (replay.hand_mut(), self.metres_per_count) else {
             return;
         };
-        let gain = stroke::metres_per_count(settings.cue(), settings.aim().stroke_scale);
         let dt = clock.delta_secs_f64();
         let start = clock.elapsed_secs_f64() - dt - self.start;
         frame.after(phase, |lo, hi, dy| {
@@ -231,12 +224,13 @@ impl Controls {
     }
 
     pub fn holding_cue(&self) -> bool {
-        self.finish.is_some_and(|finish| finish.manual)
+        self.finish
+            .is_some_and(|finish| finish.metres_per_count.is_some())
     }
 
     fn release_cue(&mut self, replay: &mut Replay, now: f64) {
         if let Some(finish) = self.finish.take()
-            && finish.manual
+            && finish.metres_per_count.is_some()
         {
             replay.release_hand(finish.elapsed(now));
         }
@@ -363,7 +357,7 @@ fn read_input(
     (mut session, mut replay, mut impacts): (
         ResMut<Session>,
         ResMut<Replay>,
-        MessageWriter<Impact>,
+        MessageWriter<CueImpact>,
     ),
 ) {
     let (window, mut cursor) = window.into_inner();
@@ -424,7 +418,7 @@ fn read_input(
     }
     let released = controls.holding_cue() && stroke_frame.released;
     if let Some(finish) = controls.finish
-        && finish.manual
+        && finish.metres_per_count.is_some()
         && controls.engaged
         && !configuring
         && !replaying
@@ -433,14 +427,14 @@ fn read_input(
         && !was_observing
         && !input.keys.pressed(KeyCode::KeyV)
     {
-        finish.track(&stroke_frame, 0., &clock, &settings, replay);
+        finish.track(&stroke_frame, 0., &clock, replay);
     }
     if let Some(finish) = controls.finish
         && (released
             || !controls.engaged
             || configuring
             || replaying
-            || (!finish.manual
+            || (finish.metres_per_count.is_none()
                 && (finish.elapsed(now) >= TEST_CUE_SECONDS
                     || session.phase() != SessionPhase::InMotion)))
     {
@@ -499,10 +493,7 @@ fn read_input(
                     dt,
                 )
             {
-                impacts.write(Impact {
-                    shot: clip.shot,
-                    cue: clip.cue,
-                });
+                impacts.write(clip.impact);
             }
         }
         return;
@@ -663,14 +654,20 @@ fn read_input(
             stroke_frame.drive(stroke, time.delta_secs(), cue, aim)
         }
     });
-    let speed = if let Some(hit) = hit {
-        Some(
-            hit.launch_speed(cue, aim.natural_cps, speed_limit)
-                * tip.speed_factor(session.setup().table.ball_mass_kg),
-        )
+    let mass = session.setup().table.ball_mass_kg;
+    let profile = settings.profile();
+    let launch = if let Some(hit) = hit {
+        let center = hit.launch(cue, profile, aim.natural_cps, speed_limit);
+        Some((
+            center.speed_mps * tip.speed_factor(mass),
+            center.transfer_ratio,
+        ))
     } else if !stroking && test_stroke {
-        // Repeatable reference strokes for comparing settings after a reset.
-        Some(speed_limit.min(if shift { cue.hard_test_mps() } else { 2.0 }))
+        // Fixed actual ball speeds isolate feedback and table behaviour.
+        Some((
+            speed_limit.min(if shift { cue.hard_test_mps() } else { 2.0 }),
+            1.,
+        ))
     } else if !stroking {
         let angles = controls.filter.advance(delta, time.delta_secs(), aim, fine);
         controls.yaw += angles.x;
@@ -684,7 +681,7 @@ fn read_input(
     } else {
         None
     };
-    if let Some(speed) = speed {
+    if let Some((speed, transfer)) = launch {
         let dir = controls.direction();
         let shot = ShotCommand {
             direction: Point { x: dir.x, z: dir.z },
@@ -697,29 +694,34 @@ fn read_input(
             if settings.quick_break == QuickBreak::Armed {
                 settings.quick_break = QuickBreak::InPlay;
             }
-            replay.hand = controls.stroke.take().zip(hit).map(|(mut stroke, hit)| {
+            let impact = CueImpact::new(shot, cue, profile, mass, transfer);
+            let hand = controls.stroke.take().zip(hit).map(|(mut stroke, hit)| {
                 stroke.trace.delivery.shaft_mps = hit.shaft_mps;
                 stroke.trace
             });
+            replay.prepare(impact, hand);
             controls.last_shot = Some(shot);
             // Ball rendering interpolates from the previous fixed snapshot.
             // Tick one's starting pose is displayed one fixed interval later.
             let finish = FollowThrough {
                 anchor: controls.cue_origin(&session, &table.sim),
                 start,
-                manual: replay.hand.is_some(),
+                metres_per_count: hit.map(|_| stroke::metres_per_count(cue, aim.stroke_scale)),
             };
             controls.finish = Some(finish);
             if let Some(hit) = hit {
-                finish.track(&stroke_frame, hit.phase, &clock, &settings, replay);
+                finish.track(&stroke_frame, hit.phase, &clock, replay);
             }
             if controls.holding_cue() && stroke_frame.released {
                 controls.release_cue(replay, release_time);
             }
             controls.tip = CueTipOffset::CENTER;
             info!(
-                "Strike practice={} speed_mps={speed:.2} x={:.3} z={:.3} tip=({:.3},{:.3})",
+                "Strike practice={} cue={cue:?} hardness={} tip_hardness={:?} gain={:.5} speed_mps={speed:.4} x={:.3} z={:.3} tip=({:.3},{:.3})",
                 session.setup().practice.id,
+                impact.profile.hardness,
+                impact.profile.tip,
+                impact.transfer_ratio,
                 dir.x,
                 dir.z,
                 tip.side,
@@ -728,7 +730,7 @@ fn read_input(
         }
         controls.filter = AimFilter::default();
     }
-    if speed.is_some() || stroke_frame.released {
+    if launch.is_some() || stroke_frame.released {
         controls.stroke = None;
     }
 }
@@ -737,7 +739,7 @@ fn read_input(
 mod tests {
     use super::*;
 
-    use crate::settings::{CueKind, CueSpeeds};
+    use crate::settings::{CueKind, CueProfile, CueSpeeds, TipHardness};
 
     struct Player {
         app: App,
@@ -853,6 +855,22 @@ mod tests {
             }
         }
 
+        fn equip(&mut self, cue: CueKind, hardness: u8, tip: TipHardness) {
+            let path = std::env::temp_dir().join(format!(
+                "pool-profile-{}-{:?}.ron",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let file = path.with_extension("player.ron");
+            std::fs::write(&file, format!(
+                "(cue: {cue:?}, cue_profiles: {{{cue:?}: (hardness: {hardness}, tip: {tip:?})}}, aim: (strike_volume: 0.))"
+            )).unwrap();
+            let settings = Settings::load(&path);
+            std::fs::remove_file(file).unwrap();
+            assert_eq!(settings.profile(), CueProfile { hardness, tip });
+            self.app.insert_resource(settings);
+        }
+
         // Use the smallest standard rack for free rolls. The cue ball and
         // cloth are identical and no object ball is in reach of these shots.
         fn position_play() -> Self {
@@ -922,13 +940,105 @@ mod tests {
             let distance = stop.x - start.x;
             eprintln!(
                 "push {cps} ct/s  {:.4} m/s  {distance:.4} m",
-                player.clip().shot.speed_mps
+                player.clip().impact.shot.speed_mps
             );
             assert!(
                 (distance - target).abs() < 0.008,
                 "expected {target} m, got {distance}"
             );
             assert!((stop.z - start.z).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn identical_manual_strokes_change_real_stops_without_audio_or_rendering() {
+        let mut player = Player::position_play();
+        let mut previous_row = [f32::INFINITY; 3];
+        for hardness in 5..=7 {
+            let mut previous = 0.;
+            for (index, tip) in TipHardness::ALL.into_iter().enumerate() {
+                player.equip(CueKind::Chinese, hardness, tip);
+                player.reset_layout();
+                let start = player.ball("cue");
+                player.push(499.);
+                player.settle();
+                let report = player
+                    .app
+                    .world()
+                    .resource::<Session>()
+                    .last_report()
+                    .unwrap();
+                let distance = player.ball("cue").x - start.x;
+                let speed = report.command.speed_mps;
+                eprintln!(
+                    "{hardness} / {}  {tip:?}  {speed:.6} m/s  {:.3} cm",
+                    10 - hardness,
+                    distance * 100.
+                );
+                assert_eq!(report.command, player.clip().impact.shot);
+                assert!((distance - report.cue_path_m).abs() < 1e-5);
+                assert!((0.70..0.80).contains(&distance));
+                assert!(distance > previous && distance < previous_row[index]);
+                previous = distance;
+                previous_row[index] = distance;
+            }
+        }
+    }
+
+    #[test]
+    fn profiles_change_offset_shots_once_and_fixed_speed_keeps_the_same_ball_motion() {
+        use TipHardness::*;
+        let mut a = Player::position_play();
+        let mut b = Player::position_play();
+        a.equip(CueKind::Chinese, 5, Soft);
+        b.equip(CueKind::Chinese, 7, Hard);
+        let state = |p: &Player| p.app.world().resource::<SimState>().balls["cue"].clone();
+        for (side, height) in [(0., 0.45), (0., -0.45), (-0.5, 0.), (0.3, -0.4)] {
+            let tip = CueTipOffset { side, height };
+            for p in [&mut a, &mut b] {
+                p.reset_layout();
+                p.app.world_mut().resource_mut::<Controls>().tip = tip;
+                p.push(2000.);
+                let impact = p.clip().impact;
+                let factor = tip.speed_factor(
+                    p.app
+                        .world()
+                        .resource::<Session>()
+                        .setup()
+                        .table
+                        .ball_mass_kg,
+                );
+                let center = if impact.profile.tip == Soft {
+                    4.455 * 0.985
+                } else {
+                    4.545 * 1.015
+                };
+                assert!((impact.shot.speed_mps - center * factor).abs() < 2e-6);
+                assert_eq!(impact.shot.tip, tip);
+                assert_eq!(impact.shot.squirt_scale, 1.);
+            }
+            assert!(state(&a).velocity.length() < state(&b).velocity.length());
+            assert!(
+                Vec3::from(state(&a).angular_velocity).length()
+                    < Vec3::from(state(&b).angular_velocity).length()
+            );
+            for p in [&mut a, &mut b] {
+                p.reset_layout();
+                p.app.world_mut().resource_mut::<Controls>().tip = tip;
+                p.key(KeyCode::KeyT);
+                assert_eq!(p.clip().impact.shot.speed_mps, 2.);
+                assert_eq!(p.clip().impact.transfer_ratio, 1.);
+            }
+            assert_ne!(a.cue_pose(), b.cue_pose());
+            for _ in 0..12 {
+                let (left, right) = (state(&a), state(&b));
+                assert_eq!(left.position, right.position);
+                assert_eq!(left.velocity, right.velocity);
+                assert_eq!(left.angular_velocity, right.angular_velocity);
+                assert_eq!(left.rotation, right.rotation);
+                a.frame(&[], false, Vec2::ZERO);
+                b.frame(&[], false, Vec2::ZERO);
+            }
         }
     }
 
@@ -947,7 +1057,7 @@ mod tests {
         p.frame(&[], false, Vec2::ZERO);
         let tip = p.controls().tip();
         let pos = p.ball("cue");
-        let shot = p.clip().shot;
+        let shot = p.clip().impact.shot;
         let duration = p.clip().duration();
         let generation = p.app.world().resource::<Session>().generation();
         p.overview();
@@ -991,7 +1101,7 @@ mod tests {
         assert!((settings.draft.as_ref().unwrap().aim.natural_cps - 1200.).abs() < 0.001);
         assert_eq!(settings.aim().natural_cps, 1000. / 0.55);
         assert_eq!(p.ball("cue"), pos);
-        assert_eq!(p.clip().shot, shot);
+        assert_eq!(p.clip().impact.shot, shot);
         assert_eq!(p.clip().duration(), duration);
         assert_eq!(p.controls().tip(), tip);
         assert_eq!(p.app.world().resource::<Session>().generation(), generation);
@@ -1004,7 +1114,7 @@ mod tests {
         p.key(KeyO);
         p.reset_layout();
         p.push(1200.);
-        assert!((p.clip().shot.speed_mps - 1.2).abs() < 1e-5);
+        assert!((p.clip().impact.shot.speed_mps - 1.194).abs() < 1e-5);
     }
 
     #[test]
@@ -1052,7 +1162,7 @@ mod tests {
         let sounds = |p: &mut Player| {
             p.app
                 .world_mut()
-                .resource_mut::<Messages<Impact>>()
+                .resource_mut::<Messages<CueImpact>>()
                 .drain()
                 .count()
         };
@@ -1088,6 +1198,87 @@ mod tests {
             p.frame(&[], false, Vec2::ZERO);
         }
         assert_eq!(sounds(&mut p), 1);
+    }
+
+    #[test]
+    fn pending_and_replayed_impacts_keep_the_original_cue_tip_and_pose() {
+        use bevy::time::TimeUpdateStrategy::ManualDuration;
+        use std::time::Duration;
+        let mut p = Player::position_play();
+        let drain = |player: &mut Player| {
+            player
+                .app
+                .world_mut()
+                .resource_mut::<Messages<CueImpact>>()
+                .drain()
+                .collect::<Vec<_>>()
+        };
+        p.equip(CueKind::Snooker, 5, TipHardness::Soft);
+        p.frame(&[KeyCode::KeyS], false, Vec2::Y * 20.);
+        p.held_motion(Vec2::NEG_Y * 10.);
+        p.held_motion(Vec2::NEG_Y * 9.);
+        p.app.insert_resource(ManualDuration(Duration::ZERO));
+        p.held_motion(Vec2::NEG_Y);
+        let pending = p.app.world().resource::<Replay>().latest().unwrap().0;
+        assert!(drain(&mut p).is_empty());
+        assert_eq!(pending.cue, CueKind::Snooker);
+        assert_eq!(
+            pending.profile,
+            CueProfile {
+                hardness: 5,
+                tip: TipHardness::Soft
+            }
+        );
+        // Force a settings change in the gap before the first fixed step.
+        p.equip(CueKind::Break, 9, TipHardness::Hard);
+        p.app
+            .insert_resource(ManualDuration(Duration::from_millis(20)));
+        p.held_motion(Vec2::ZERO);
+        assert_eq!(drain(&mut p), [pending]);
+        assert_eq!(p.clip().impact, pending);
+        let now = p.app.world().resource::<Time<Virtual>>().elapsed_secs_f64();
+        let at = p.controls().finish.unwrap().elapsed(now);
+        let pose = p.cue_pose().unwrap();
+        p.frame(&[], false, Vec2::ZERO);
+        p.settle();
+        p.key(KeyCode::KeyR);
+        let strike = p.clip().strike_time();
+        p.app
+            .world_mut()
+            .resource_mut::<Replay>()
+            .player
+            .as_mut()
+            .unwrap()
+            .time = strike + at - 0.020;
+        p.frame(&[], false, Vec2::ZERO);
+        assert_eq!(drain(&mut p), [pending]);
+        let played = p.cue_pose().unwrap();
+        assert!(pose.translation.abs_diff_eq(played.translation, 1e-6));
+        assert!(pose.rotation.abs_diff_eq(played.rotation, 1e-6));
+    }
+
+    #[test]
+    fn resetting_a_reserved_shot_discards_its_profile_before_a_direct_command() {
+        use bevy::time::TimeUpdateStrategy::ManualDuration;
+        use std::time::Duration;
+        let mut p = Player::new();
+        p.app.insert_resource(ManualDuration(Duration::ZERO));
+        p.key(KeyCode::KeyT);
+        assert!(p.app.world().resource::<Replay>().latest().is_some());
+        p.equip(CueKind::Snooker, 7, TipHardness::Hard);
+        p.app
+            .insert_resource(ManualDuration(Duration::from_millis(20)));
+        p.reset_layout();
+        assert!(p.app.world().resource::<Replay>().latest().is_none());
+        let mut command = ShotCommand::centered(Point::new(1., 0.), 2.25);
+        command.tip.side = 0.4;
+        assert!(p.app.world_mut().resource_mut::<Session>().shoot(command));
+        p.frame(&[], false, Vec2::ZERO);
+        let impact = p.clip().impact;
+        assert_eq!(impact.shot, command);
+        assert_eq!(impact.cue, CueKind::Snooker);
+        assert_eq!(impact.profile.hardness, 7);
+        assert_eq!(impact.transfer_ratio, 1.);
     }
 
     #[test]
@@ -1234,7 +1425,7 @@ mod tests {
             assert!(player.controls().withdrawal().is_none() && !player.controls().holding_cue());
             assert_eq!(player.controls().elevation, DEFAULT_ELEVATION);
             if hit_first {
-                assert!((player.clip().shot.speed_mps - 0.764693).abs() < 1e-5);
+                assert!((player.clip().impact.shot.speed_mps - 0.764693).abs() < 1e-5);
                 assert!(player.clip().cue_release().unwrap() < 0.020);
                 assert!(player.cue_pose().is_none());
             } else {
@@ -1315,7 +1506,10 @@ mod tests {
             .insert_resource(ManualDuration(Duration::from_millis(20)));
         player.frame(&[], false, Vec2::ZERO);
         assert_eq!(player.clip().cue_release(), Some(0.));
-        assert_eq!(player.clip().shot, player.controls().last_shot.unwrap());
+        assert_eq!(
+            player.clip().impact.shot,
+            player.controls().last_shot.unwrap()
+        );
         assert!(player.cue_pose().is_none());
     }
 
@@ -2038,7 +2232,7 @@ mod tests {
         let path = std::mem::take(&mut world.resource_mut::<Observed>().0);
         let clip = world.resource::<Replay>().clip.as_ref().unwrap();
         assert_eq!(clip.pots.len(), 1);
-        assert_eq!(clip.shot, shot);
+        assert_eq!(clip.impact.shot, shot);
         let hit = clip.strike_time();
         // Only 30 of the final 35 counts were needed to reach the ball.
         let last = hit - 0.020 * 30. / 35.;
@@ -2073,7 +2267,7 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(fresh.pose("cue", 0.).unwrap().position.z, -0.5);
-        assert!(fresh.pots.is_empty() && fresh.shot != shot);
+        assert!(fresh.pots.is_empty() && fresh.impact.shot != shot);
         player.reset_layout();
         assert!(player.app.world().resource::<Replay>().clip.is_none());
     }
@@ -2308,9 +2502,15 @@ mod tests {
     fn contact_requires_a_backswing_and_is_emitted_once() {
         let mut stroke = Stroke::default();
         let mut push = |dy| {
-            stroke
-                .advance(dy, 0.01, CueKind::Chinese, 1.0)
-                .map(|hit| hit.launch_speed(CueKind::Chinese, 1000., 6.5))
+            stroke.advance(dy, 0.01, CueKind::Chinese, 1.0).map(|hit| {
+                hit.launch(
+                    CueKind::Chinese,
+                    CueKind::Chinese.default_profile(),
+                    1000.,
+                    6.5,
+                )
+                .speed_mps
+            })
         };
         assert_eq!(push(-15.0), None);
         assert_eq!(push(32.0), None);
@@ -2329,7 +2529,13 @@ mod tests {
                 .iter()
                 .find_map(|&y| stroke.advance(y, 0.009, CueKind::Chinese, 1.))
                 .unwrap()
-                .launch_speed(CueKind::Chinese, 1000., 6.5)
+                .launch(
+                    CueKind::Chinese,
+                    CueKind::Chinese.default_profile(),
+                    1000.,
+                    6.5,
+                )
+                .speed_mps
         };
         let even = contact(&[-10., -10., -10., -10., -10.]);
         // Same movement over 36 ms, with one empty packet before the last.
@@ -2352,7 +2558,8 @@ mod tests {
             let speed = (0..500)
                 .find_map(|_| stroke.advance(-hand_speed * dt, dt, cue, 1.))
                 .unwrap()
-                .launch_speed(cue, 1000., limit);
+                .launch(cue, cue.default_profile(), 1000., limit)
+                .speed_mps;
             (distance, speed)
         };
         for fps in [30., 60., 144., 240.] {
@@ -2362,18 +2569,25 @@ mod tests {
                 assert!((short - long).abs() < 0.0001);
             }
             for cue in [CueKind::Chinese, CueKind::Snooker, CueKind::American] {
+                // The 40-count push lasts only 50 ms, so its filtered rate
+                // is 795.37 ct/s. Longer test gestures use the full window.
+                let [light, natural, firm] = if cue == CueKind::Snooker {
+                    [0.898889, 1.194, 4.545]
+                } else {
+                    [0.905068, 1.2, 4.5]
+                };
                 let (_, soft) = strike(cue, 40., 800., fps, 12.);
-                assert!((soft - 0.905068).abs() < 1e-5);
-                assert!((strike(cue, 120., 1000., fps, 12.).1 - 1.2).abs() < 1e-5);
-                assert!((strike(cue, 120., 2000., fps, 12.).1 - 4.5).abs() < 1e-5);
+                assert!((soft - light).abs() < 1e-5, "{cue:?} {fps} fps: {soft}");
+                assert!((strike(cue, 120., 1000., fps, 12.).1 - natural).abs() < 1e-5);
+                assert!((strike(cue, 120., 2000., fps, 12.).1 - firm).abs() < 1e-5);
                 let (draw, hard) = strike(cue, 400., 2000., fps, 12.);
                 assert_eq!(draw, 0.45);
-                assert!((hard - 4.5).abs() < 1e-5);
+                assert!((hard - firm).abs() < 1e-5);
                 assert_eq!(strike(cue, 400., 4000., fps, 12.).1, 6.5);
             }
             let (draw, hard) = strike(CueKind::Break, 400., 2000., fps, 12.);
             assert_eq!(draw, 0.55);
-            assert!((hard - 10.991667).abs() < 1e-5);
+            assert!((hard - 11.18325).abs() < 1e-5);
             assert_eq!(strike(CueKind::Break, 400., 4000., fps, 12.).1, 12.);
             assert_eq!(strike(CueKind::Break, 400., 4000., fps, 3.5).1, 3.5);
         }
@@ -2430,8 +2644,8 @@ mod tests {
         assert_eq!(cue(&player), CueKind::Break);
         assert!(player.controls().holding_cue());
         let clip = player.clip();
-        assert_eq!(clip.cue, CueKind::Break);
-        assert_eq!(clip.shot.speed_mps, 12.);
+        assert_eq!(clip.impact.cue, CueKind::Break);
+        assert_eq!(clip.impact.shot.speed_mps, 12.);
         let push_time = 0.55 / (80. * 0.0018 / 0.020);
         assert!((clip.cue_gap(clip.strike_time() - push_time) - 0.559).abs() < 1e-5);
         player.frame(&[KeyT, ShiftLeft], false, Vec2::ZERO);
@@ -2450,7 +2664,13 @@ mod tests {
             (0..20)
                 .find_map(|_| stroke.advance(-900.0 * dt, dt, CueKind::Chinese, 1.0))
                 .unwrap()
-                .launch_speed(CueKind::Chinese, 1000., 6.5)
+                .launch(
+                    CueKind::Chinese,
+                    CueKind::Chinese.default_profile(),
+                    1000.,
+                    6.5,
+                )
+                .speed_mps
         };
         assert!((strike(1.0 / 144.0) - strike(1.0 / 45.0)).abs() < 0.0001);
     }

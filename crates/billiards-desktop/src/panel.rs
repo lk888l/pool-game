@@ -4,14 +4,16 @@ use billiards_domain::{BallFriction, ShotCommand};
 use billiards_game::{Session, SessionPhase};
 
 use crate::{
+    controls::preview_speeds,
     hud::Language,
-    settings::{CueKind, Draft, Settings},
+    settings::{CueKind, CueProfile, Draft, Settings, TipHardness},
 };
 
 enum Field {
     Scalar(fn(&mut Draft) -> &mut f32),
     BallGrip,
     CueSpeed(CueKind),
+    Shaft,
     Volume,
 }
 
@@ -30,6 +32,7 @@ impl Slider {
             Field::BallGrip if d.cloth.ball_friction == BallFriction::Frictionless => 0.0,
             Field::BallGrip => d.cloth.ball_friction_scale,
             Field::CueSpeed(cue) => d.cue_speeds_mps.limit(cue, d.cloth.max_speed_mps),
+            Field::Shaft => d.cue_profiles.get(d.cue).hardness as f32,
             Field::Volume => d.aim.strike_volume,
         }
     }
@@ -48,6 +51,10 @@ impl Slider {
             }
             Field::CueSpeed(cue) => {
                 d.cue_speeds_mps.set(cue, rounded);
+                return;
+            }
+            Field::Shaft => {
+                d.cue_profiles.edit(d.cue).hardness = rounded as u8;
                 return;
             }
             Field::Volume => {
@@ -208,6 +215,22 @@ const PAGES: [&[Slider]; 3] = [
 ];
 
 const CUE_PAGE: usize = PAGES.len();
+const FEEL_PAGE: usize = CUE_PAGE + 1;
+const FEEL_SLIDERS: &[Slider] = &[Slider {
+    label: ["杆身硬弹", "Stiff / flex"],
+    min: CueProfile::MIN as f32,
+    max: CueProfile::MAX as f32,
+    step: 1.,
+    field: Field::Shaft,
+}];
+
+fn sliders(page: usize, cues: &[Slider]) -> &[Slider] {
+    match page {
+        CUE_PAGE => cues,
+        FEEL_PAGE => FEEL_SLIDERS,
+        _ => PAGES[page],
+    }
+}
 
 fn cue_sliders(cloth_limit: f32) -> [Slider; CueKind::ALL.len() + 1] {
     std::array::from_fn(|i| match CueKind::ALL.get(i) {
@@ -232,6 +255,8 @@ fn cue_sliders(cloth_limit: f32) -> [Slider; CueKind::ALL.len() + 1] {
 pub enum Action {
     Page(usize),
     Cue(CueKind),
+    Tip(TipHardness),
+    ResetCue,
     Slide(usize),
     Calibrate,
     Reset,
@@ -243,6 +268,7 @@ pub enum Action {
 pub enum Part {
     Root,
     Row(usize),
+    Feel,
     Calibration,
     Fill(usize),
 }
@@ -252,6 +278,9 @@ pub enum Caption {
     Label(usize),
     Value(usize),
     Reference,
+    Tip,
+    Preview(usize),
+    PreviewNote,
     Summary,
 }
 
@@ -333,9 +362,10 @@ pub fn spawn(commands: &mut Commands, lang: &Language, font: impl Fn(f32, FontWe
             p.spawn(line(33.)).with_children(|p| {
                 for (i, label) in [
                     lang.text("碰撞", "Impact"),
-                    lang.text("台面与球速", "Cloth & speed"),
-                    lang.text("鼠标与出杆", "Mouse & cue"),
+                    lang.text("台面与球速", "Cloth"),
+                    lang.text("鼠标与出杆", "Mouse"),
                     lang.text("球杆参数", "Cues"),
+                    lang.text("球杆打感", "Cue feel"),
                 ]
                 .into_iter()
                 .enumerate()
@@ -420,6 +450,93 @@ pub fn spawn(commands: &mut Commands, lang: &Language, font: impl Fn(f32, FontWe
                     ));
                 });
             }
+            p.spawn((
+                Part::Feel,
+                Node {
+                    display: Display::None,
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(10),
+                    ..default()
+                },
+            ))
+            .with_children(|p| {
+                p.spawn(line(34.)).with_children(|p| {
+                    p.spawn((
+                        Caption::Tip,
+                        Node {
+                            width: px(114),
+                            ..default()
+                        },
+                        Text::new(lang.text("皮头硬度", "Tip hardness")),
+                        font(14., FontWeight::MEDIUM),
+                        TextColor(PAPER),
+                    ));
+                    for tip in TipHardness::ALL {
+                        p.spawn(button(Action::Tip(tip), tip.label(lang.chinese).to_owned()));
+                    }
+                });
+                p.spawn(line(30.)).with_children(|p| {
+                    p.spawn((
+                        Node {
+                            width: px(295),
+                            ..default()
+                        },
+                        Text::new(
+                            lang.text("中杆出球初速预览  (m/s)", "Centre-ball launch speed  (m/s)"),
+                        ),
+                        font(14., FontWeight::MEDIUM),
+                        TextColor(PAPER),
+                    ));
+                    p.spawn(button(
+                        Action::ResetCue,
+                        lang.text("恢复此杆打感", "Reset cue feel").to_owned(),
+                    ));
+                });
+                p.spawn(line(72.)).with_children(|p| {
+                    for (i, label) in [
+                        lang.text("轻推  0.5×", "Light  0.5×"),
+                        lang.text("自然  1×", "Natural  1×"),
+                        lang.text("重击  2×", "Firm  2×"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        p.spawn((
+                            Node {
+                                flex_grow: 1.,
+                                flex_basis: px(0),
+                                height: percent(100),
+                                flex_direction: FlexDirection::Column,
+                                align_items: AlignItems::Center,
+                                justify_content: JustifyContent::Center,
+                                row_gap: px(3),
+                                border_radius: BorderRadius::all(px(5)),
+                                ..default()
+                            },
+                            BackgroundColor(BASE),
+                            children![
+                                (
+                                    Text::new(label),
+                                    font(13., FontWeight::MEDIUM),
+                                    TextColor(MUTED)
+                                ),
+                                (
+                                    Caption::Preview(i),
+                                    Text::default(),
+                                    font(20., FontWeight::SEMIBOLD),
+                                    TextColor(MINT)
+                                ),
+                            ],
+                        ));
+                    }
+                });
+                p.spawn((
+                    Caption::PreviewNote,
+                    Text::default(),
+                    font(13., FontWeight::NORMAL),
+                    TextColor(MUTED),
+                ));
+            });
             p.spawn((Part::Calibration, line(32.))).with_children(|p| {
                 p.spawn(button(
                     Action::Calibrate,
@@ -447,7 +564,7 @@ pub fn spawn(commands: &mut Commands, lang: &Language, font: impl Fn(f32, FontWe
             ));
             p.spawn(line(38.)).with_children(|p| {
                 for (action, name) in [
-                    (Action::Reset, lang.text("恢复默认", "Defaults")),
+                    (Action::Reset, lang.text("恢复全部默认", "Reset all")),
                     (Action::Cancel, lang.text("取消  Esc", "Cancel  Esc")),
                     (Action::Apply, lang.text("保存  F2", "Save  F2")),
                 ] {
@@ -521,6 +638,8 @@ pub fn input(
         d.calibrated = false;
         d.cue = default();
         d.cue_speeds_mps = default();
+        d.cue_profiles = default();
+        d.dragging = None;
     }
     if let Some(Action::Cue(kind)) = clicked {
         d.cue = kind;
@@ -529,7 +648,7 @@ pub fn input(
     }
     let next_page = match clicked {
         Some(Action::Page(page)) => Some(page),
-        _ if keys.just_pressed(KeyCode::Tab) => Some((d.page + 1) % (CUE_PAGE + 1)),
+        _ if keys.just_pressed(KeyCode::Tab) => Some((d.page + 1) % (FEEL_PAGE + 1)),
         _ => None,
     };
     if let Some(page) = next_page {
@@ -537,23 +656,45 @@ pub fn input(
         d.row = 0;
         d.dragging = None;
     }
-    if d.page == CUE_PAGE && (next_page.is_some() || d.cue != previous_cue) {
-        d.row = CueKind::ALL.iter().position(|&cue| cue == d.cue).unwrap();
+    if d.cue != previous_cue {
         d.dragging = None;
     }
-    let cues = cue_sliders(d.cloth.max_speed_mps);
-    let page = PAGES.get(d.page).copied().unwrap_or(&cues);
-    if keys.just_pressed(KeyCode::ArrowDown) {
-        d.row = (d.row + 1) % page.len();
-    } else if keys.just_pressed(KeyCode::ArrowUp) {
-        d.row = (d.row + page.len() - 1) % page.len();
+    if d.page == CUE_PAGE && (next_page.is_some() || d.cue != previous_cue) {
+        d.row = CueKind::ALL.iter().position(|&cue| cue == d.cue).unwrap();
     }
-    let change = (keys.just_pressed(KeyCode::ArrowRight) as i32
-        - keys.just_pressed(KeyCode::ArrowLeft) as i32) as f32;
-    if change != 0. {
-        let slider = &page[d.row];
-        let next = slider.value(d) + change * slider.step;
-        slider.change(d, next);
+    if d.page == FEEL_PAGE {
+        match clicked {
+            Some(Action::Tip(tip)) => {
+                d.row = 1;
+                d.dragging = None;
+                d.cue_profiles.edit(d.cue).tip = tip;
+            }
+            Some(Action::ResetCue) => {
+                d.dragging = None;
+                *d.cue_profiles.edit(d.cue) = d.cue.default_profile();
+            }
+            _ => {}
+        }
+    }
+    let cues = cue_sliders(d.cloth.max_speed_mps);
+    let page = sliders(d.page, &cues);
+    let rows = page.len() + usize::from(d.page == FEEL_PAGE);
+    if keys.just_pressed(KeyCode::ArrowDown) {
+        d.row = (d.row + 1) % rows;
+    } else if keys.just_pressed(KeyCode::ArrowUp) {
+        d.row = (d.row + rows - 1) % rows;
+    }
+    let change = keys.just_pressed(KeyCode::ArrowRight) as i32
+        - keys.just_pressed(KeyCode::ArrowLeft) as i32;
+    if change != 0 {
+        if let Some(slider) = page.get(d.row) {
+            let next = slider.value(d) + change as f32 * slider.step;
+            slider.change(d, next);
+        } else {
+            let profile = d.cue_profiles.edit(d.cue);
+            let index = (profile.tip as i32 + change).clamp(0, TipHardness::ALL.len() as i32 - 1);
+            profile.tip = TipHardness::ALL[index as usize];
+        }
     }
     if let Some(Action::Slide(i)) = clicked
         && i < page.len()
@@ -599,7 +740,10 @@ pub fn refresh(
         return;
     };
     let cues = cue_sliders(d.cloth.max_speed_mps);
-    let page = PAGES.get(d.page).copied().unwrap_or(&cues);
+    let page = sliders(d.page, &cues);
+    let profile = d.cue_profiles.get(d.cue);
+    let limit = d.cue_speeds_mps.limit(d.cue, d.cloth.max_speed_mps);
+    let speeds = preview_speeds(d.cue, profile, limit);
     for (part, mut node) in &mut parts {
         match *part {
             Part::Root => {
@@ -615,6 +759,13 @@ pub fn refresh(
                 } else {
                     Display::None
                 }
+            }
+            Part::Feel => {
+                node.display = if d.page == FEEL_PAGE {
+                    Display::Flex
+                } else {
+                    Display::None
+                };
             }
             Part::Row(i) => {
                 node.display = if i < page.len() {
@@ -636,6 +787,7 @@ pub fn refresh(
         let active = match *action {
             Action::Page(i) => d.page == i,
             Action::Cue(kind) => d.cue == kind,
+            Action::Tip(tip) => profile.tip == tip,
             Action::Apply => true,
             _ => false,
         };
@@ -656,6 +808,9 @@ pub fn refresh(
             Caption::Value(i) if i < page.len() && matches!(page[i].field, Field::Volume) => {
                 format!("{:.0}%", 100. * d.aim.strike_volume)
             }
+            Caption::Value(i) if i < page.len() && matches!(page[i].field, Field::Shaft) => {
+                profile.ratio_label(lang.chinese)
+            }
             Caption::Value(i) if i < page.len() => {
                 let precision = if page[i].step < 0.001 {
                     4
@@ -666,15 +821,35 @@ pub fn refresh(
                 };
                 format!("{:.*}", precision, page[i].value(d))
             }
-            Caption::Reference if d.page == CUE_PAGE => {
-                let natural = d
-                    .cue_speeds_mps
-                    .limit(d.cue, d.cloth.max_speed_mps)
-                    .min(1.20);
+            Caption::Reference if d.page == CUE_PAGE => format!(
+                "{}  {:.0} ct/s  =  {:.3} m/s",
+                lang.text("自然前推", "Natural push"),
+                d.aim.natural_cps,
+                speeds[1]
+            ),
+            Caption::Summary if d.page == FEEL_PAGE => profile.description(d.cue, lang.chinese),
+            Caption::Tip if d.page == FEEL_PAGE => {
+                color.0 = if d.row == 1 { MINT } else { PAPER };
+                continue;
+            }
+            Caption::Preview(i) if d.page == FEEL_PAGE => format!("{:.3}", speeds[i]),
+            Caption::PreviewNote if d.page == FEEL_PAGE => {
+                let note = if d.cue == CueKind::Break {
+                    lang.text(
+                        "开球杆按后拉至少 40 cm 计算。",
+                        "Break preview assumes a draw of at least 40 cm.",
+                    )
+                } else {
+                    lang.text(
+                        "按住 S 用相同手速试打。T 为定速试杆。",
+                        "Use S to compare strokes at the same hand speed. T is fixed.",
+                    )
+                };
                 format!(
-                    "{}  {:.0} ct/s  =  {natural:.2} m/s",
-                    lang.text("自然前推", "Natural push"),
-                    d.aim.natural_cps
+                    "{}  {:.0} ct/s    ·    {}  {limit:.2} m/s\n{note}",
+                    lang.text("自然手速", "Natural push"),
+                    d.aim.natural_cps,
+                    lang.text("中杆上限", "Speed limit")
                 )
             }
             Caption::Summary if d.page == CUE_PAGE => format!(
@@ -736,12 +911,34 @@ mod tests {
     use billiards_domain::Catalog;
     use billiards_game::GamePlugin;
 
+    fn click(app: &mut App, action: Action, x: f32) {
+        let target = app
+            .world_mut()
+            .spawn((
+                action,
+                RelativeCursorPosition {
+                    cursor_over: true,
+                    normalized: Some(Vec2::new(x, 0.0)),
+                },
+            ))
+            .id();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .reset_all();
+        app.world_mut().despawn(target);
+    }
+
     #[test]
     fn slider_limits_remain_valid_for_saved_settings_and_old_frictionless_tables() {
         let mut draft = Draft {
             calibrated: false,
             cue: CueKind::Chinese,
             cue_speeds_mps: default(),
+            cue_profiles: default(),
             cloth: ron::from_str(include_str!("../../../assets/cloths/chinese-cloth.ron")).unwrap(),
             aim: default(),
             page: 0,
@@ -777,6 +974,7 @@ mod tests {
             calibrated: false,
             cue: CueKind::American,
             cue_speeds_mps: default(),
+            cue_profiles: default(),
             cloth: ron::from_str(include_str!("../../../assets/cloths/chinese-cloth.ron")).unwrap(),
             aim: default(),
             page: CUE_PAGE,
@@ -848,20 +1046,7 @@ mod tests {
         assert_eq!(app.world().resource::<Settings>().cue(), CueKind::Chinese);
         assert!(app.world().resource::<Controls>().engaged);
         key(&mut app, KeyCode::F2);
-        app.world_mut().spawn((
-            Action::Slide(0),
-            RelativeCursorPosition {
-                cursor_over: true,
-                normalized: Some(Vec2::new(-0.1, 0.0)),
-            },
-        ));
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .press(MouseButton::Left);
-        app.update();
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .reset_all();
+        click(&mut app, Action::Slide(0), -0.1);
         assert_eq!(read(&app), original);
         key(&mut app, KeyCode::ArrowRight);
         key(&mut app, KeyCode::KeyC);
@@ -884,15 +1069,51 @@ mod tests {
         key(&mut app, KeyCode::ArrowLeft); // Volume
         key(&mut app, KeyCode::ArrowUp);
         key(&mut app, KeyCode::ArrowLeft); // Break cue
+        key(&mut app, KeyCode::Tab); // Cue feel
+        let profile = |app: &App| app.world().resource::<Settings>().profile();
+        assert_eq!(profile(&app), CueKind::Snooker.default_profile());
+        click(&mut app, Action::Slide(0), -0.17);
+        click(&mut app, Action::Tip(TipHardness::Soft), 0.);
+        let custom = CueProfile {
+            hardness: 5,
+            tip: TipHardness::Soft,
+        };
+        assert_eq!(profile(&app), custom);
+        key(&mut app, KeyCode::KeyC);
+        assert_eq!(profile(&app), CueKind::American.default_profile());
+        key(&mut app, KeyCode::KeyC);
+        assert_eq!(profile(&app), CueKind::Break.default_profile());
+        key(&mut app, KeyCode::ArrowLeft);
+        assert_eq!(profile(&app).tip, TipHardness::Medium);
+        key(&mut app, KeyCode::ArrowUp);
+        key(&mut app, KeyCode::ArrowLeft);
+        assert_eq!(profile(&app).hardness, 8);
+        click(&mut app, Action::ResetCue, 0.);
+        assert_eq!(profile(&app), CueKind::Break.default_profile());
+        click(&mut app, Action::Cue(CueKind::Snooker), 0.);
+        assert_eq!(profile(&app), custom);
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(
+            app.world()
+                .resource::<Settings>()
+                .draft
+                .as_ref()
+                .unwrap()
+                .page,
+            0
+        );
         key(&mut app, KeyCode::F2);
         assert!((read(&app) - 0.625).abs() < 1e-6);
         let mut saved = Settings::load(&path);
         assert_eq!(saved.cue(), CueKind::Snooker);
+        assert_eq!(saved.profile(), custom);
         assert!((saved.aim().strike_volume - 0.60).abs() < 1e-6);
         assert!((saved.speed_limit(12.) - 6.4).abs() < 1e-6);
         saved.toggle_break();
+        assert_eq!(saved.profile(), CueKind::Break.default_profile());
         assert!((saved.speed_limit(12.) - 11.9).abs() < 1e-6);
         saved.toggle_break();
+        assert_eq!(saved.profile(), custom);
         assert!((saved.aim().squirt_scale - 1.05).abs() < 1e-6);
         app.insert_resource(saved);
         app.world_mut().resource_mut::<Session>().reset();
@@ -905,6 +1126,7 @@ mod tests {
         key(&mut app, KeyCode::Home);
         key(&mut app, KeyCode::Escape);
         assert!((app.world().resource::<Settings>().speed_limit(12.) - 6.4).abs() < 1e-6);
+        assert_eq!(profile(&app), custom);
         key(&mut app, KeyCode::F2);
         key(&mut app, KeyCode::Home);
         key(&mut app, KeyCode::Enter);
@@ -916,6 +1138,8 @@ mod tests {
         assert_eq!(reset.aim().squirt_scale, 1.);
         reset.toggle_break();
         assert_eq!(reset.speed_limit(12.), 12.);
+        reset.cycle_cue();
+        assert_eq!(reset.profile(), CueKind::Snooker.default_profile());
         std::fs::remove_file(path.with_extension("player.ron")).unwrap();
     }
 }
