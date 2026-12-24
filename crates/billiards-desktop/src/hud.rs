@@ -2,7 +2,7 @@ mod racks;
 mod tip;
 pub mod warmup;
 pub use racks::{RackButton, update_racks};
-pub use tip::update_tip;
+pub use tip::{update_elevation, update_tip};
 
 use crate::{
     ball_set,
@@ -367,7 +367,7 @@ fn phase_label(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'s
         return lang.text("自由观察", "Free camera");
     }
     match phase {
-        SessionPhase::AwaitReset => lang.text("已落袋", "Pocketed"),
+        SessionPhase::AwaitReset => lang.text("等待重置", "Reset needed"),
         SessionPhase::InMotion => lang.text("球在运动", "Balls in motion"),
         SessionPhase::Ready if controls.holding_cue() => lang.text("停杆", "Holding cue"),
         SessionPhase::Ready if controls.placement.as_ref().is_some_and(|p| p.moving_cue()) => {
@@ -377,6 +377,9 @@ fn phase_label(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'s
             lang.text("自由摆球", "Placing ball")
         }
         SessionPhase::Ready if controls.overview => lang.text("全台浏览", "Table overview"),
+        SessionPhase::Ready if controls.adjusting_angle() => {
+            lang.text("调整杆尾高度", "Cue elevation")
+        }
         SessionPhase::Ready if controls.adjusting_tip() => {
             lang.text("调整打点", "Cue tip position")
         }
@@ -404,6 +407,15 @@ fn measured_path(lang: &Language, report: &ShotReport) -> String {
 }
 
 fn readout(lang: &Language, controls: &Controls, session: &Session, settings: &Settings) -> String {
+    if controls.adjusting_angle() {
+        return format!(
+            "{}  {:.1}°   ·   {:.1}° – {:.0}°",
+            lang.text("抬杆角度", "Elevation"),
+            controls.cue_angle().to_degrees(),
+            billiards_domain::DEFAULT_ELEVATION_RAD.to_degrees(),
+            billiards_domain::MAX_ELEVATION_RAD.to_degrees()
+        );
+    }
     if let Some(distance) = controls.withdrawal() {
         return format!(
             "{}  {:.0} / {:.0} cm",
@@ -454,19 +466,62 @@ fn readout(lang: &Language, controls: &Controls, session: &Session, settings: &S
             .iter()
             .filter(|f| matches!(f.kind, FactKind::RailContact { .. }))
             .count();
-        return format!(
+        let mut result = format!(
             "{} {:.3} m/s   ·   {} {}   ·   {} {}\n{}",
             lang.text("上一杆", "Last shot"),
-            report.command.speed_mps,
+            report.launch_speed_mps,
             lang.text("碰球", "Ball"),
             balls,
             lang.text("碰库", "Rail"),
             rails,
             measured_path(lang, report)
         );
+        let cue = &session.setup().practice.cue_ball().id;
+        let off: Vec<_> = report
+            .facts
+            .iter()
+            .filter_map(|event| match &event.kind {
+                FactKind::OutOfBounds { ball } => Some(if ball == cue {
+                    lang.text("母球", "Cue")
+                } else {
+                    ball.as_str()
+                }),
+                _ => None,
+            })
+            .collect();
+        if report.cue_peak_m > 0. || !off.is_empty() {
+            result.push('\n');
+            if report.cue_peak_m > 0. {
+                result.push_str(&format!(
+                    "{} {:.2} mm",
+                    lang.text("母球最高离台", "Cue clearance"),
+                    report.cue_peak_m * 1000.
+                ));
+                if !off.is_empty() {
+                    result.push_str("   ·   ");
+                }
+            }
+            if !off.is_empty() {
+                result.push_str(&format!(
+                    "{} {}",
+                    lang.text("出界", "Off table"),
+                    off.join(", ")
+                ));
+            }
+        }
+        return result;
     }
     if let Some(shot) = controls.last_shot {
-        return format!("{}  {:.3} m/s", lang.text("出球", "Launch"), shot.speed_mps);
+        let setup = session.setup();
+        if let Some(v) =
+            billiards_sim::launch_velocity(shot, setup.table.ball_radius_m, &setup.cloth)
+        {
+            return format!(
+                "{}  {:.3} m/s",
+                lang.text("出球", "Launch"),
+                v.linear.length()
+            );
+        }
     }
     lang.text("中心击球", "Centre-ball strike").to_owned()
 }
@@ -480,13 +535,14 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
             concat!(
                 "横移瞄准  ·  纵移调整视角  ·  滚轮调视距  ·  Shift 或右键精瞄\n",
                 "按住左键前推放大、后拉缩小  ·  按住 M 移母球，松开放下  ·  右键取消\n",
-                "O 俯视  ·  拖动桌上球或已落袋的球  ·  点选摆法或按 8 / 9 / 6 / 4 重摆\n",
+                "O 俯视  ·  拖动桌上球或球盘里的球  ·  点选摆法或按 8 / 9 / 6 / 4 重摆\n",
                 "按住 V 自由观察  ·  鼠标转向  ·  WASD 移动  ·  Q / E 升降  ·  松开返回\n",
                 "按住 E 移动鼠标调打点  ·  Shift 微调  ·  右键回中  ·  松开 E 确认\n",
                 "按住 S 后拉再前推，触球前松开取消，触球后可继续前推送杆，松开隐藏\n",
-                "仅剩原地侧旋时，按空格跳过余转。下一杆打点自动回中\n",
-                "B 单次开球，打完自动换回  ·  C 换杆  ·  F2 调硬弹、皮头与音量  ·  F2 后按 K 三杆校准\n",
-                "T 试杆 2 m/s  ·  Shift + T 大力试杆 4.5 m/s，开球杆 11 m/s  ·  均受出球上限限制\n",
+                "避障优先保留打点，抬到 7° 仍受阻时上移打点  ·  仅剩原地侧旋时，按空格跳过余转\n",
+                "按住 B 向上抬杆、向下降杆  ·  Shift 微调  ·  右键复位  ·  松开 B 确认  ·  Esc 取消\n",
+                "轻点 B 单次开球，打完自动换回  ·  C 换杆  ·  F2 调硬弹、皮头与音量  ·  F2 后按 K 三杆校准\n",
+                "T 试杆 2 m/s  ·  Shift + T 大力试杆 4.5 m/s，开球杆 11 m/s  ·  均为输入速度\n",
                 "F3 打乱全部号码球，母球不动  ·  R 回放上一杆  ·  F11 全屏  ·  Esc 释放鼠标"
             ),
             concat!(
@@ -496,15 +552,22 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
                 "Hold V to look around. Mouse to turn, WASD to move, Q / E for height. Release to return.\n",
                 "Hold E and move to set spin. Shift for precision, RMB to center. Release E to confirm.\n",
                 "Hold S to stroke and follow through. Release early to cancel or after contact to hide.\n",
-                "Space skips spin in place. Each new shot starts at center.\n",
-                "B  Single break     C  Cycle cue     F2  Cue feel, tip & volume     F2 then K  Calibrate\n",
-                "T  Test 2 m/s     Shift+T  Hard 4.5 m/s or 11 m/s with break cue. Speed limits apply.\n",
+                "Auto clearance raises the cue to 7° before raising the tip. Space skips spin in place.\n",
+                "Hold B and move up or down to elevate. Shift for precision, RMB resets. Release to confirm.\n",
+                "Tap B  Single break     C  Cycle cue     F2  Cue feel, tip & volume     F2 then K  Calibrate\n",
+                "T  Test 2 m/s     Shift+T  Hard 4.5 m/s or 11 m/s with break cue. Input speeds.\n",
                 "F3  Shuffle all object balls     R  Replay     F11  Fullscreen     Esc  Release mouse"
             ),
         );
     }
     if phase == SessionPhase::AwaitReset {
         return lang.text("R  回放上一杆", "R  Replay");
+    }
+    if controls.adjusting_angle() {
+        return lang.text(
+            "向上抬杆  ·  向下降杆     Shift  微调     右键  复位     松开 B  确认     Esc  取消",
+            "Move up or down to elevate     Shift  Fine     RMB  Reset     Release B  Confirm     Esc  Cancel",
+        );
     }
     if controls.adjusting_tip() {
         return lang.text(
@@ -540,8 +603,8 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
         );
     }
     lang.text(
-        "按住 S  后拉前推     B  单次开球杆     E  打点     Shift  精瞄     按住 M  移母球     按住 V  观察     O  摆球菜单     C  换杆     F2  设置     R  回放     H  帮助",
-        "Hold S  Stroke     B  Break cue     E  Spin     Shift  Fine aim     Hold M  Move cue ball     Hold V  Look     O  Racks     C  Cue     F2  Settings     R  Replay     H  Help",
+        "按住 S  后拉前推     按住 B  抬杆     轻点 B  开球杆     E  打点     按住 M  移母球     按住 V  观察     O  摆球菜单     C  换杆     F2  设置     R  回放     H  帮助",
+        "Hold S  Stroke     Hold B  Elevate     Tap B  Break     E  Spin     Hold M  Move cue ball     Hold V  Look     O  Racks     C  Cue     F2  Settings     R  Replay     H  Help",
     )
 }
 
@@ -573,9 +636,9 @@ fn replay_text(
             format!("{state}    {}×", player.speed)
         }
         Label::Readout => format!(
-            "{}\n{:.3} m/s   ·   {:05.2}  /  {:05.2} s",
+            "{}\n{:.1}°   ·   {:.3} m/s   ·   {:05.2}  /  {:05.2} s",
             clip.impact.profile.description(clip.impact.cue, lang.chinese),
-            clip.impact.shot.speed_mps, player.time, end
+            clip.impact.shot.elevation_rad.to_degrees(), clip.launch_speed_mps, player.time, end
         ),
         Label::Hint if !controls.engaged => lang.text("点击球桌恢复操作，按空格继续回放", "Click to recapture, then press Space to resume").to_owned(),
         Label::Hint if controls.help => lang.text(
@@ -650,11 +713,12 @@ pub fn refresh(
         Visibility::Inherited
     });
     let mut pocketed = 0;
+    let mut out = 0;
     for (ball, cursor, mut node, mut border) in &mut slots {
         let visible = replay.player.is_none()
             && controls.overhead()
             && !session.reset_pending()
-            && sim.balls.get(&ball.0).is_some_and(|b| b.pocketed);
+            && sim.balls.get(&ball.0).is_some_and(|b| b.removed());
         let display = if visible {
             Display::Flex
         } else {
@@ -664,11 +728,17 @@ pub fn refresh(
             node.display = display;
         }
         if visible {
-            pocketed += 1;
+            if sim.balls[&ball.0].out_of_bounds {
+                out += 1;
+            } else {
+                pocketed += 1;
+            }
             let tint = if controls.placement.as_ref().is_some_and(|p| p.id == ball.0) {
                 ink(245, 198, 108)
             } else if cursor.cursor_over() && session.phase() == SessionPhase::Ready {
                 ink(122, 218, 168)
+            } else if sim.balls[&ball.0].out_of_bounds {
+                ink(239, 153, 97)
             } else {
                 Color::NONE
             };
@@ -679,9 +749,17 @@ pub fn refresh(
         if (controls.finish.is_some() || session.phase() == SessionPhase::InMotion)
             && let Some((impact, _)) = replay.latest()
         {
-            impact.profile.description(impact.cue, lang.chinese)
+            format!(
+                "{}   ·   {:.1}°",
+                impact.profile.description(impact.cue, lang.chinese),
+                impact.shot.elevation_rad.to_degrees()
+            )
         } else {
-            settings.profile().description(settings.cue(), lang.chinese)
+            format!(
+                "{}   ·   {:.1}°",
+                settings.profile().description(settings.cue(), lang.chinese),
+                controls.cue_angle().to_degrees()
+            )
         }
     };
     for (label, mut text) in &mut labels {
@@ -710,6 +788,9 @@ pub fn refresh(
                 )
                 .to_owned()
             }
+            Label::Mode if controls.overhead() && out > 0 => {
+                format!("{} {pocketed}  ·  {} {out}", lang.text("落袋", "Potted"), lang.text("出界", "Out"))
+            }
             Label::Mode if controls.overhead() => {
                 format!("{}  {pocketed}", lang.text("已落袋", "Pocketed"))
             }
@@ -717,6 +798,13 @@ pub fn refresh(
             Label::Phase if controls.engaged && controls.observer.is_none() && sim.only_spinning() => {
                 lang.text("原地旋转", "Spinning in place").to_owned()
             }
+            Label::Phase if session.phase() == SessionPhase::Ready
+                && controls.engaged && controls.placement.is_none() && controls.observer.is_none()
+                && controls.finish.is_none() && controls.auto_adjusted() => format!(
+                    "{}   ·   {}",
+                    phase_label(&lang, &controls, session.phase()),
+                    lang.text("自动避障", "Auto clearance")
+                ),
             Label::Phase => phase_label(&lang, &controls, session.phase()).to_owned(),
             Label::Readout if settings.save_failed => lang
                 .text(
@@ -739,22 +827,32 @@ pub fn refresh(
                 };
                 format!("{name}   ·   {state}")
             }
-            Label::Readout if controls.overhead() && let Some(shot) = session.active_command() => {
+            Label::Readout if let Some(report) = session.active_report() => {
                 let id = &session.setup().practice.cue_ball().id;
                 let cue = &sim.balls[id];
-                let current = if cue.pocketed {
+                let current = if cue.out_of_bounds {
+                    lang.text("母球出界", "Cue ball off table").to_owned()
+                } else if cue.pocketed {
                     lang.text("母球落袋", "Scratch").to_owned()
                 } else {
-                    format!("{} {:.1} m/s", lang.text("母球", "Cue ball"), cue.velocity.length())
+                    let mut status = format!("{} {:.1} m/s", lang.text("母球", "Cue ball"), cue.speed());
+                    if cue.height > 0.0005 {
+                        status.push_str(&format!("   ↑ {:.1} mm", cue.height * 1000.));
+                    }
+                    status
                 };
                 format!(
                     "{}\n{} {:.3} m/s   ·   {current}",
                     cue_label(),
                     lang.text("出球", "Launch"),
-                    shot.speed_mps
+                    report.launch_speed_mps,
                 )
             }
-            Label::Readout if controls.overhead() => {
+            Label::Readout if controls.blocked() => lang.text(
+                "球杆受阻，请调整方向或打点",
+                "Cue blocked. Change aim or tip position.",
+            ).to_owned(),
+            Label::Readout if controls.overhead() && !controls.auto_adjusted() => {
                 let table = &session.setup().table;
                 format!(
                     "{}\n{:.0} × {:.0} mm   ·   Ø{:.2} mm",
@@ -800,7 +898,7 @@ pub fn refresh(
                     format!(
                         "{} {:.3} m/s   ·   {}\n{hint}",
                         lang.text("上一杆", "Last shot"),
-                        report.command.speed_mps,
+                        report.launch_speed_mps,
                         measured_path(&lang, report)
                     )
                 } else {
@@ -808,7 +906,7 @@ pub fn refresh(
                 }
             }
             Label::Hint if controls.engaged && !controls.help && !controls.overview
-                && controls.placement.is_none() && !controls.adjusting_tip() && controls.withdrawal().is_none()
+                && controls.placement.is_none() && !controls.adjusting_tip() && !controls.adjusting_angle() && controls.withdrawal().is_none()
                 && settings.quick_break == QuickBreak::Armed => lang.text(
                     "开球杆仅用于这一杆     按住 S 后拉再快速前推     Shift + T  大力试杆     B  换回常用杆",
                     "Break cue for one shot     Hold S, pull back and push quickly     Shift + T  Hard shot     B  Cancel",

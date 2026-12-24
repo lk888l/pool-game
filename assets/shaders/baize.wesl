@@ -118,7 +118,9 @@ fn sphere_visibility(p: vec3<f32>, light: vec3<f32>, rect: vec4<f32>, mask: u32,
         let ball = scene.balls[index].sphere;
         let d = (ball.xyz-p)/ball.w;
         let d2 = dot(d,d);
-        if d2 > 20. || dot(d,light) <= 0. || ball.y < scene.bed.z { continue; }
+        // Use the actual elevation for the penumbra reach. The CPU tile
+        // bins expand with height, while contact AO stays local.
+        if d2 > 20.*max(1.,d.y*d.y) || dot(d,light) <= 0. || ball.y < scene.bed.z || ball.y > scene.bed.z + light.y { continue; }
         let blur = clamp(pixel + min(rect.z,rect.w)*sqrt(d2)/light.y, 0.093,0.33);
         visibility *= 1.-hidden(d,side,ends,blur);
     }

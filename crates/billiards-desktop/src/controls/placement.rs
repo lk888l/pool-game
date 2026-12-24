@@ -72,7 +72,7 @@ impl TableInput<'_, '_> {
 
     fn pick(&self, start: Vec2, radius: f32) -> Option<Placement> {
         let picked = self.tray.iter().find(|(item, pos)| {
-            pos.cursor_over() && self.sim.balls.get(&item.0).is_some_and(|b| b.pocketed)
+            pos.cursor_over() && self.sim.balls.get(&item.0).is_some_and(|b| b.removed())
         });
         let (id, offset, preview) = if let Some((item, _)) = picked {
             (item.0.clone(), Point::default(), None)
@@ -82,7 +82,7 @@ impl TableInput<'_, '_> {
                 .sim
                 .balls
                 .iter()
-                .filter(|(_, b)| !b.pocketed && (b.position - at).length() <= radius)
+                .filter(|(_, b)| !b.removed() && (b.position - at).length() <= radius)
                 .min_by(|(_, a), (_, b)| {
                     (a.position - at)
                         .length()
@@ -122,7 +122,7 @@ impl TableInput<'_, '_> {
             && !current.as_ref().is_some_and(Placement::moving_cue);
         let mut placement = if start_cue {
             let id = &setup.practice.cue_ball().id;
-            let Some(ball) = self.sim.balls.get(id).filter(|b| !b.pocketed) else {
+            let Some(ball) = self.sim.balls.get(id).filter(|b| !b.removed()) else {
                 return;
             };
             Placement {

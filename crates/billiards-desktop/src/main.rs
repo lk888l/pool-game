@@ -113,6 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 scene::update_view,
                 surface::flex_nets,
                 cue::select,
+                cue::clip_near_eye,
                 table_light::upload,
                 studio::finish_gallery,
                 studio::fixture_visibility,
@@ -120,6 +121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 hud::update_racks,
                 hud::timeline,
                 hud::update_tip,
+                hud::update_elevation,
                 panel::refresh,
                 hud::drop_ring,
             )

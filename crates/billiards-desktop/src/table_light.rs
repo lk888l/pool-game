@@ -60,7 +60,7 @@ impl TableLight {
     }
 }
 
-fn bin(tiles: &mut [[f32; 4]], half: Vec2, center: Vec2, radius: f32, index: usize) {
+fn bin(tiles: &mut [[f32; 4]], half: Vec2, center: Vec2, height: f32, index: usize) {
     if index >= 32 {
         return;
     } // The shader also evaluates overflow casters.
@@ -70,7 +70,7 @@ fn bin(tiles: &mut [[f32; 4]], half: Vec2, center: Vec2, radius: f32, index: usi
             .min(GRID - UVec2::ONE)
     };
     // Include the furthest possible penumbra at the end of the long strips.
-    let margin = Vec2::splat(4.5 * radius);
+    let margin = Vec2::splat(4.5 * height);
     let lo = cell(center - margin);
     let hi = cell(center + margin);
     for z in lo.y..=hi.y {
@@ -141,7 +141,7 @@ pub fn upload(
             &mut rows[TILE_START..CUE_START],
             half,
             p.xz(),
-            radius,
+            (p.y - table.height_m).max(radius),
             count,
         );
         count += 1;

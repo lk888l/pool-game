@@ -326,17 +326,28 @@ pub fn finish_gallery(
     }
 }
 
+type BelowFixture = (Without<Ceiling>, Without<Fixture>);
+
 pub fn fixture_visibility(
     controls: Res<Controls>,
     replay: Res<crate::replay::Replay>,
     camera: Single<&Transform, With<Camera3d>>,
+    cue: Single<(&Transform, &Visibility), (With<crate::scene::Cue>, BelowFixture)>,
+    profiles: Query<(&crate::cue::CueSections, &Visibility), BelowFixture>,
     fixture: Single<&mut Visibility, (With<Fixture>, Without<Ceiling>)>,
     mut ceilings: Query<&mut Visibility, (With<Ceiling>, Without<Fixture>)>,
 ) {
     // Overhead observation can put the lens above the hanging lamp or ceiling.
     // The lights are siblings, so the same illumination is retained in all views.
     let overhead = controls.overhead() && replay.player.is_none();
-    let fixture_vis = if overhead || camera.translation.y > CANOPY.height - 0.10 {
+    let (shaft, visible) = cue.into_inner();
+    let high_cue = *visible != Visibility::Hidden
+        && profiles.iter().any(|(profile, vis)| {
+            let length = profile.pieces.last().unwrap()[0][1];
+            *vis != Visibility::Hidden
+                && (shaft.translation - shaft.rotation * Vec3::Y * length).y > CANOPY.height - 0.025
+        });
+    let fixture_vis = if high_cue || overhead || camera.translation.y > CANOPY.height - 0.10 {
         Visibility::Hidden
     } else {
         Visibility::Inherited

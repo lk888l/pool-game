@@ -158,6 +158,10 @@ impl ClothSpec {
         if !(0.0..=self.rail_restitution).contains(&self.rail_restitution_drop) {
             return Err("rail restitution drop must lie between zero and rail restitution");
         }
+        if !(0.0..1.0).contains(&self.bed_restitution) || !(0.0..=1.0).contains(&self.bed_friction)
+        {
+            return Err("bed restitution must be in [0, 1) and bed friction in [0, 1]");
+        }
         if !(0.0..=self.ball_restitution).contains(&self.ball_restitution_drop) {
             return Err("ball restitution drop must lie between zero and ball restitution");
         }

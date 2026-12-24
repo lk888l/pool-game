@@ -18,6 +18,12 @@ use std::{fs, path::PathBuf};
 #[cfg(feature = "review-stroke")]
 include!("stroke_review.rs");
 
+#[cfg(feature = "review-flight")]
+include!("flight_review.rs");
+
+#[cfg(feature = "review-clearance")]
+include!("clearance_review.rs");
+
 const PROFILE_FRAMES: usize = 84;
 
 pub struct VisualReview;
@@ -31,6 +37,10 @@ impl Plugin for VisualReview {
                 PreUpdate,
                 (
                     input,
+                    #[cfg(feature = "review-clearance")]
+                    clearance_review,
+                    #[cfg(feature = "review-flight")]
+                    flight_review,
                     free_play,
                     #[cfg(feature = "review-racks")]
                     rack_review,
@@ -54,6 +64,21 @@ impl Plugin for VisualReview {
             .add_systems(Last, release_pointer);
         #[cfg(feature = "review-stroke")]
         app.add_systems(Last, delivery_measurements);
+        // Keep recorded mouse inputs comparable across changes to the default calibration.
+        #[cfg(feature = "review-delivery")]
+        if matches!(
+            app.world().resource::<Review>().mode.as_str(),
+            "delivery" | "contact" | "spin-demo" | "stroke" | "motion" | "shots" | "bench"
+        ) {
+            app.add_systems(
+                Startup,
+                |mut settings: ResMut<crate::settings::Settings>, mut session: ResMut<Session>| {
+                    settings.open(&session);
+                    settings.draft.as_mut().unwrap().aim.natural_cps = 1000.;
+                    settings.accept(&mut session);
+                },
+            );
+        }
         #[cfg(feature = "review-delivery")]
         app.insert_resource(bevy::audio::GlobalVolume::new(bevy::audio::Volume::Linear(
             0.,
@@ -75,6 +100,14 @@ impl Plugin for VisualReview {
         );
         #[cfg(not(feature = "review-replay"))]
         app.add_systems(Update, review_view.after(scene::update_view));
+        #[cfg(feature = "review-flight")]
+        if app.world().resource::<Review>().mode == "flight" {
+            app.add_systems(Update,flight_camera.after(crate::hud::refresh));
+        }
+        #[cfg(feature = "review-clearance")]
+        if app.world().resource::<Review>().mode == "clearance" {
+            app.add_systems(Update, clearance_camera.after(review_view).before(crate::cue::clip_near_eye));
+        }
         if app.world().resource::<Review>().mode == "views" {
             app.sub_app_mut(RenderApp)
                 .add_systems(ExtractSchedule, advance_view_clock);
@@ -188,12 +221,17 @@ impl Review {
 }
 
 // Compare physics independently of GPU sampling. Ball IDs are in BTreeMap
-// order. Each record has eleven little-endian f32 values and a pocket flag.
+// order. Keep the legacy planar bytes first. The spatial build appends
+// clearance, vertical velocity, support and an independent off-table flag.
 fn record_break_pose(mut review: ResMut<Review>, sim: Res<SimState>) {
     if !matches!(review.stage, Stage::Observe) || (!sim.moving && sim.facts.is_empty()) {
         return;
     }
     assert_eq!(sim.balls.len(), 16);
+    #[cfg(feature = "review-flight")]
+    if review.trajectory.is_empty() {
+        println!("QA spatial trajectory");
+    }
     for b in sim.balls.values() {
         for value in [b.position.x, b.position.z, b.velocity.x, b.velocity.z]
             .into_iter()
@@ -204,6 +242,14 @@ fn record_break_pose(mut review: ResMut<Review>, sim: Res<SimState>) {
             review.trajectory.extend_from_slice(&value.to_le_bytes());
         }
         review.trajectory.push(u8::from(b.pocketed));
+        #[cfg(feature = "review-flight")]
+        {
+            for value in [b.height, b.vertical_speed] {
+                assert!(value.is_finite());
+                review.trajectory.extend_from_slice(&value.to_le_bytes());
+            }
+            review.trajectory.extend_from_slice(&[b.support as u8, u8::from(b.out_of_bounds)]);
+        }
     }
 }
 
@@ -480,6 +526,7 @@ fn rack_review(
         16 => keys.press(Escape),
         17 => {
             keys.press(KeyB);
+            keys.release(KeyB);
             capture("cue");
         }
         18 => {
@@ -1054,6 +1101,7 @@ fn input(
         || matches!(
             review.mode.as_str(),
             "free"
+                | "clearance"
                 | "racks"
                 | "spin"
                 | "stroke"
@@ -1062,6 +1110,7 @@ fn input(
                 | "contact"
                 | "dry-run"
                 | "profiles"
+                | "flight"
         )
     {
         return;
@@ -1285,7 +1334,8 @@ fn input(
                         .count();
                     assert!(hits >= 12, "incomplete break: {report:?}");
                     let ticks = report.facts.last().unwrap().tick as usize;
-                    assert_eq!(review.trajectory.len(), ticks * 16 * (11 * 4 + 1));
+                    let stride = if cfg!(feature = "review-flight") {55} else {45};
+                    assert_eq!(review.trajectory.len(), ticks * 16 * stride);
                     fs::write(
                         review.output.join(format!("{}.bin", review.mode)),
                         &review.trajectory,

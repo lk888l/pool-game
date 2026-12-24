@@ -9,7 +9,7 @@ use bevy::prelude::*;
 use billiards_domain::{
     Catalog, ClothSpec, FactKind, Point, Setup, ShotCommand, ShotFact, TableSpec,
 };
-use billiards_sim::{SimControl, SimSet, SimState, SimulationPlugin};
+use billiards_sim::{Impact, ImpactKind, SimControl, SimSet, SimState, SimulationPlugin};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionPhase {
@@ -23,7 +23,12 @@ pub struct ShotReport {
     pub command: ShotCommand,
     /// In fixed-step order. Ticks are relative to this shot.
     pub facts: Vec<ShotFact>,
-    /// Sum of tick-to-tick displacements on the cloth, excluding pocket descent.
+    pub impacts: Vec<Impact>,
+    /// Translational speed immediately after the first slate reaction.
+    pub launch_speed_mps: f32,
+    /// Maximum sampled clearance under the cue ball, in metres.
+    pub cue_peak_m: f32,
+    /// Sum of 3D tick-to-tick displacements, excluding pocket descent.
     pub cue_path_m: f32,
     /// Total speeds bracketing the cue ball's first cushion contact. Includes
     /// motion along the rail, so their ratio is not the normal restitution.
@@ -154,9 +159,15 @@ impl Session {
         self.last_report.as_ref()
     }
 
+    /// The report under construction, including the actual launch speed.
+    /// Complete facts for the current step are available after SimSet::Output.
+    pub fn active_report(&self) -> Option<&ShotReport> {
+        self.active_shot.as_ref()
+    }
+
     /// The normalized strike consumed at the start of this fixed step.
     pub fn active_command(&self) -> Option<ShotCommand> {
-        self.active_shot.as_ref().map(|report| report.command)
+        self.active_report().map(|report| report.command)
     }
 
     /// Edits are only allowed between strokes on the currently published table.
@@ -291,6 +302,16 @@ fn submit<R: RuleSet>(
         session.active_shot = Some(ShotReport {
             command,
             facts: Vec::new(),
+            impacts: Vec::new(),
+            launch_speed_mps: billiards_sim::launch_velocity(
+                command,
+                session.setup.table.ball_radius_m,
+                &session.setup.cloth,
+            )
+            .expect("accepted shot")
+            .linear
+            .length(),
+            cue_peak_m: 0.,
             cue_path_m: 0.,
             first_cue_rail_mps: None,
         });
@@ -330,29 +351,25 @@ fn collect<R: RuleSet>(
     };
     let cue = session.setup.practice.cue_ball();
     if let Some(pose) = sim.balls.get(&cue.id) {
+        report.cue_peak_m = report.cue_peak_m.max(pose.height);
         if report.first_cue_rail_mps.is_none()
-            && !pose.pocketed
-            && let Some(impact) = sim.facts.iter().find(|event|
-                matches!(&event.kind, FactKind::RailContact { ball, .. } if *ball == cue.id))
+            && let Some(hit) = sim.impacts.iter().find(|hit| {
+                hit.ball == cue.id && matches!(hit.kind, ImpactKind::Cushion | ImpactKind::Jaw)
+            })
         {
-            // A strike against a frozen rail can rebound in the very first
-            // tick. The preceding snapshot then still shows the ball at rest.
-            let incoming = if impact.tick == 1 {
-                report.command.speed_mps
-            } else {
-                pose.previous_velocity.length()
-            };
-            report.first_cue_rail_mps = Some([incoming, pose.velocity.length()]);
+            report.first_cue_rail_mps = Some([hit.incoming.length(), hit.outgoing.length()]);
         }
-        if !pose.pocketed
-            || sim.facts.iter().any(
-                |event| matches!(&event.kind, FactKind::Pocketed { ball, .. } if *ball == cue.id),
-            )
-        {
-            report.cue_path_m += (pose.position - pose.previous_position).length();
+        let just_removed = sim.facts.iter().any(|event| {
+            matches!(&event.kind, FactKind::Pocketed { ball, .. } | FactKind::OutOfBounds { ball }
+                if *ball == cue.id)
+        });
+        if !pose.removed() || just_removed {
+            let ground = (pose.position - pose.previous_position).length();
+            report.cue_path_m += ground.hypot(pose.height - pose.previous_height);
         }
     }
     report.facts.extend_from_slice(&sim.facts);
+    report.impacts.extend_from_slice(&sim.impacts);
     if sim
         .facts
         .iter()
@@ -362,7 +379,8 @@ fn collect<R: RuleSet>(
         let ruling = rules.0.adjudicate(&session.setup, &report);
         // Record the actual pocket first. Re-spotting is outside the measured shot.
         session.phase = if ruling == Ruling::Continue
-            && (!sim.balls[&cue.id].pocketed || respot_cue(&mut sim, &session.setup.table, &cue.id))
+            && (!sim.balls[&cue.id].removed()
+                || respot_cue(&mut sim, &session.setup.table, &cue.id))
         {
             SessionPhase::Ready
         } else {

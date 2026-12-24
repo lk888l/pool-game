@@ -1,6 +1,38 @@
 use crate::{PocketId, Point, RailId, TableSpec};
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, SQRT_2};
 
+// Plan dimensions from the straight cushion nose, measured towards the timber.
+pub const END_RAIL_RUN: f32 = 0.140;
+pub const SIDE_RAIL_RUN: f32 = 0.135;
+
+/// Model the Q8 at 38 mm above the cloth for a 57.15 mm ball.
+/// Keep that proportion when a table uses a different ball size.
+pub fn rail_height(ball_radius: f32) -> f32 {
+    ball_radius * (38.0 / 28.575)
+}
+
+// (Inset, height above slate) from the pocket binding to the flat deck.
+// Turn away from the collision line within a few millimetres on both sides
+// of the ball's equator. Finish the bevel with a separate, tight roundover.
+// Two coplanar rows keep its smoothed normals off the flat deck.
+pub fn nose_rows(radius: f32) -> [(f32, f32); 9] {
+    // Fit the upper roll between the tangent and the crown without
+    // moving the tangent or stretching the raked face below the ball.
+    let crown = rail_height(radius);
+    let above = |t: f32| radius + (crown - radius) * t;
+    [
+        (0.0054, radius - 0.010),
+        (0.00045, radius - 0.002),
+        (0.0, radius),
+        (0.00022, above(0.265)),
+        (0.00036, above(0.425)),
+        (0.00085, above(0.70)),
+        (0.0022, above(0.925)),
+        (0.0043, crown),
+        (0.0080, crown),
+    ]
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TableGeometry {
     pub rails: Vec<RailProfile>,
@@ -78,6 +110,15 @@ impl Pocket {
 pub(crate) const PLACEMENT_TOLERANCE: f32 = 1e-6;
 
 impl TableGeometry {
+    pub fn over_cushion(&self, at: Point) -> bool {
+        self.rails.iter().any(|rail| contains(&rail.outline, at))
+    }
+
+    /// True where the slate supports the vertical projection of a centre.
+    pub fn on_slate(&self, at: Point) -> bool {
+        contains(&self.bed_outline, at)
+    }
+
     /// The same bed cutouts and cushion faces constrain initial and in-game placement.
     pub fn supports_ball(&self, center: Point, radius: f32) -> bool {
         self.clears_cushions(center, radius) && contains(&self.bed_outline, center)

@@ -21,6 +21,8 @@ fn free_play_starts_with_a_complete_set() {
     assert_eq!((t.ball_radius_m * 2.0, t.ball_mass_kg), (0.05715, 0.165));
     assert_eq!((t.corner_mouth_m, t.side_mouth_m), (0.084, 0.087));
     assert_eq!(setup.cloth.rail_restitution, 0.81);
+    assert_eq!(setup.cloth.bed_restitution, 0.60);
+    assert_eq!(setup.cloth.bed_friction, 0.20);
     assert_eq!(setup.cloth.rail_restitution_drop, 0.15);
     assert_eq!(setup.cloth.rail_friction, 0.30);
     assert_eq!(setup.cloth.rail_roll_loss_scale, 1.0);
@@ -228,6 +230,8 @@ fn ordered_practices_resolve_their_own_equipment_and_allow_single_cue() {
     fixture.replace("c2", "chinese-cloth", "second-cloth");
     fixture.replace("c2", "rail_restitution: 0.81", "rail_restitution: 0.75");
     fixture.replace("c2", "rail_restitution_drop: 0.15,", "");
+    fixture.replace("c2", "bed_restitution: 0.60,", "");
+    fixture.replace("c2", "bed_friction: 0.20,", "");
     fixture.replace("c2", "rail_friction: 0.30,", "");
     fixture.replace("c2", "rail_roll_loss_scale: 1.0,", "");
     fixture.replace("c2", "ball_friction: Alciatore,", "");
@@ -251,6 +255,8 @@ fn ordered_practices_resolve_their_own_equipment_and_allow_single_cue() {
     let one = catalog.setup(0).unwrap();
     assert_eq!(one.practice.balls.len(), 1);
     assert_eq!(one.cloth.rail_restitution_drop, 0.0);
+    assert_eq!(one.cloth.bed_restitution, 0.60);
+    assert_eq!(one.cloth.bed_friction, 0.20);
     assert_eq!(one.cloth.rail_friction, 0.0);
     assert_eq!(one.cloth.rail_roll_loss_scale, 1.0);
     assert_eq!(one.cloth.ball_friction_scale, 1.0);
@@ -296,6 +302,18 @@ fn rejects_ambiguous_or_missing_content_with_context() {
         ("t", "0.084", "0.05", "pocket mouths"),
         ("c", "0.81", "1.2", "restitution"),
         ("c", "0.15", "0.82", "rail restitution drop"),
+        (
+            "c",
+            "bed_restitution: 0.60",
+            "bed_restitution: 1.",
+            "bed restitution",
+        ),
+        (
+            "c",
+            "bed_friction: 0.20",
+            "bed_friction: -0.1",
+            "bed friction",
+        ),
         ("c", "0.30", "-0.1", "rail friction"),
         ("c", "0.020", "0.99", "ball restitution drop"),
         ("c", "0.92", "-0.1", "ball friction scale"),

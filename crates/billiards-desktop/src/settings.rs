@@ -19,17 +19,25 @@ pub enum CueKind {
     Snooker,
     American,
     Break,
+    Jump,
 }
 
 impl CueKind {
-    pub const ALL: [Self; 4] = [Self::Chinese, Self::Snooker, Self::American, Self::Break];
+    pub const ALL: [Self; 5] = [
+        Self::Chinese,
+        Self::Snooker,
+        Self::American,
+        Self::Break,
+        Self::Jump,
+    ];
 
     pub fn next(self) -> Self {
         match self {
             Self::Chinese => Self::Snooker,
             Self::Snooker => Self::American,
             Self::American => Self::Break,
-            Self::Break => Self::Chinese,
+            Self::Break => Self::Jump,
+            Self::Jump => Self::Chinese,
         }
     }
 
@@ -39,10 +47,12 @@ impl CueKind {
             (Self::Snooker, true) => "斯诺克小头",
             (Self::American, true) => "美式大头",
             (Self::Break, true) => "开球杆",
+            (Self::Jump, true) => "跳杆",
             (Self::Chinese, false) => "Chinese",
             (Self::Snooker, false) => "Snooker",
             (Self::American, false) => "American",
             (Self::Break, false) => "Break",
+            (Self::Jump, false) => "Jump",
         }
     }
 
@@ -51,12 +61,24 @@ impl CueKind {
             Self::Chinese => 10.5,
             Self::Snooker => 9.5,
             Self::American => 12.5,
-            Self::Break => 13.0,
+            Self::Break | Self::Jump => 13.0,
         }
     }
 
     pub fn backswing_m(self) -> f32 {
-        if self == Self::Break { 0.55 } else { 0.45 }
+        match self {
+            Self::Break => 0.55,
+            Self::Jump => 0.28,
+            _ => 0.45,
+        }
+    }
+
+    pub fn mass_kg(self) -> f32 {
+        if self == Self::Jump {
+            0.30
+        } else {
+            billiards_domain::CUE_MASS_KG
+        }
     }
 
     pub fn hard_test_mps(self) -> f32 {
@@ -73,7 +95,7 @@ impl CueKind {
                 hardness: 7,
                 tip: TipHardness::Medium,
             },
-            Self::Break => CueProfile {
+            Self::Break | Self::Jump => CueProfile {
                 hardness: 9,
                 tip: TipHardness::Hard,
             },
@@ -221,7 +243,7 @@ impl Default for Aim {
             fine_scale: 0.16,
             smoothing_ms: 12.0,
             stroke_scale: 1.0,
-            natural_cps: 1000.,
+            natural_cps: 1085.089,
             strike_volume: 0.65,
             squirt_scale: 1.0,
         }
@@ -499,6 +521,7 @@ mod tests {
             CueKind::Snooker,
             CueKind::American,
             CueKind::Break,
+            CueKind::Jump,
             CueKind::Chinese,
         ] {
             settings.cycle_cue();
@@ -524,6 +547,7 @@ mod tests {
             (CueKind::Snooker, 7, TipHardness::Medium),
             (CueKind::American, 6, TipHardness::Medium),
             (CueKind::Break, 9, TipHardness::Hard),
+            (CueKind::Jump, 9, TipHardness::Hard),
         ] {
             assert_eq!(legacy.cue_profiles.get(cue), CueProfile { hardness, tip });
             let expected = if cue == CueKind::Break { 12. } else { 6.5 };

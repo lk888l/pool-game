@@ -1,13 +1,14 @@
 use std::{collections::BTreeMap, io, path::Path};
 
 use bevy::{camera::ScalingMode, ecs::system::SystemParam, light::NotShadowCaster, prelude::*};
-use billiards_domain::{BallRole, CUE_SLOPE, CueTipOffset, ShotCommand, TableSpec};
+use billiards_domain::{BallRole, CueTipOffset, ShotCommand, TableSpec};
 use billiards_game::{Session, SessionPhase};
 use billiards_sim::SimState;
 use serde::Deserialize;
 
 use crate::{
     controls::Controls,
+    cue::CueLine,
     delivery,
     impact::CueImpact,
     occlusion::ContactPatches,
@@ -482,42 +483,28 @@ pub struct ViewState {
     projection: Option<(u64, Lens)>,
 }
 
-struct CueLine {
-    axis: Vec3,
-    /// Offset from the original ball centre to the centre of the rounded
-    /// chalk cap at contact. The cue model's origin is the apex of that cap.
-    crown: Vec3,
-    radius: f32,
-    kind: CueKind,
-}
-
 impl CueLine {
     fn strike(shot: ShotCommand, radius: f32, kind: CueKind) -> Self {
         let dir = Vec3::new(shot.direction.x, 0., shot.direction.z);
-        Self::new(dir, radius, shot.tip, kind)
-    }
-
-    fn new(dir: Vec3, radius: f32, tip: CueTipOffset, kind: CueKind) -> Self {
-        let axis = (dir - Vec3::Y * CUE_SLOPE).normalize();
-        let right = dir.cross(Vec3::Y);
-        let up = right.cross(axis);
-        let depth = (1. - tip.side * tip.side - tip.height * tip.height).sqrt();
-        let normal = right * tip.side + up * tip.height - axis * depth;
-        Self {
-            axis,
-            crown: normal * (radius + kind.crown_radius()),
-            radius,
-            kind,
-        }
-    }
-
-    fn apex(&self, advance: f32) -> Vec3 {
-        self.crown + self.axis * (self.kind.crown_radius() + advance)
+        Self::new(dir, radius, shot.tip, kind, shot.elevation_rad)
     }
 
     fn above_cloth(&self, advance: f32) -> f32 {
         let clearance = self.radius + self.apex(0.).y - self.kind.tip_mm() * 0.0005;
-        advance.min(clearance / -self.axis.y)
+        advance.min(clearance / (-self.axis.y).max(f32::EPSILON))
+    }
+
+    // Cap forward travel against the visible ball. The crown is spherical,
+    // so solve along the shaft even when the contact has side or top spin.
+    fn clear_ball(&self, advance: f32, center: Vec3) -> f32 {
+        let delta = center - self.crown;
+        let offset = delta.dot(self.axis);
+        let across = (delta - offset * self.axis).length_squared();
+        let d2 = (self.radius + self.kind.crown_radius()).powi(2) - across;
+        if d2 <= 0. || offset < 0. {
+            return advance;
+        }
+        advance.min(offset - d2.sqrt())
     }
 
     fn follow(
@@ -527,6 +514,13 @@ impl CueLine {
         hand: Option<&delivery::Delivery>,
     ) -> (f32, Vec3) {
         let advance = delivery::travel(elapsed, impact, self.above_cloth(f32::INFINITY), hand);
+        // A raised shaft has less room to follow through. Withdraw the
+        // tip promptly as the slate sends the ball back up the strike line.
+        let steep = ((-self.axis.y - 0.14) / 0.64).clamp(0., 1.);
+        let steep = steep * steep * (3. - 2. * steep);
+        let retract =
+            0.06 * (1. - (-elapsed.max(0.) as f32 * (14. + 10. * impact.shot.speed_mps)).exp());
+        let advance = advance * (1. - steep) - retract * steep;
         let angle = delivery::vibration(elapsed, impact);
         if angle == 0. {
             return (advance, self.axis);
@@ -544,7 +538,7 @@ pub fn update_view(
     session: Res<Session>,
     (controls, settings): (Res<Controls>, Res<Settings>),
     (replay, sim): (Res<Replay>, Res<SimState>),
-    time: Res<Time>,
+    (time, fixed): (Res<Time>, Res<Time<Fixed>>),
     camera: Single<(&mut Transform, &mut Projection, &Camera), PlayerCamera>,
     cue: Single<(&mut Transform, &mut Visibility), With<Cue>>,
     mut state: Local<ViewState>,
@@ -577,11 +571,6 @@ pub fn update_view(
         camera_view(table, state.anchor, &controls)
     };
     *camera = pose;
-    let view = (session.generation(), lens);
-    if state.projection != Some(view) {
-        *projection = view_projection(table, lens);
-        state.projection = Some(view);
-    }
     let (mut cue, mut visible) = cue.into_inner();
     let radius = table.ball_radius_m;
     let (anchor, line, pose) = if let Some((clip, player)) = replay.active() {
@@ -602,17 +591,50 @@ pub fn update_view(
         let pose = line.follow(elapsed, impact, hand);
         (finish.anchor, line, Some(pose))
     } else {
-        let line = CueLine::new(controls.direction(), radius, controls.tip(), settings.cue());
-        let pose = ready.then(|| (-controls.cue_gap(), line.axis));
+        let line = CueLine::new(
+            controls.direction(),
+            radius,
+            controls.tip(),
+            settings.cue(),
+            controls.cue_angle(),
+        );
+        let pose = (ready && !controls.blocked()).then(|| (-controls.cue_gap(), line.axis));
         (state.anchor, line, pose)
     };
     let show_cue =
         replay.player.is_some() || (!controls.overhead() && controls.placement.is_none());
-    let Some((advance, axis)) = pose.filter(|_| show_cue) else {
+    let view = (session.generation(), lens);
+    if state.projection != Some(view) {
+        *projection = view_projection(table, lens);
+        state.projection = Some(view);
+    }
+    let Some((mut advance, axis)) = pose.filter(|_| show_cue) else {
         visible.set_if_neq(Visibility::Hidden);
         return;
     };
     visible.set_if_neq(Visibility::Visible);
+    if -line.axis.y > 0.14 {
+        let id = &session.setup().practice.cue_ball().id;
+        let ball = if let Some((clip, player)) = replay.active() {
+            clip.pose(id, player.time)
+        } else if controls.finish.is_some() {
+            sim.poses(id).map(|[a, b]| {
+                a.interpolate(
+                    b,
+                    if sim.moving {
+                        fixed.overstep_fraction()
+                    } else {
+                        1.
+                    },
+                )
+            })
+        } else {
+            None
+        };
+        if let Some(ball) = ball {
+            advance = line.clear_ball(advance, ball.position + Vec3::Y * table.height_m - anchor);
+        }
+    }
     cue.translation = anchor + line.apex(line.above_cloth(advance));
     let side = Vec3::Y.cross(axis).normalize();
     cue.rotation = Quat::from_mat3(&Mat3::from_cols(axis.cross(side), axis, side));
@@ -633,7 +655,13 @@ mod view_tests {
             for dir in [Vec3::X, Vec3::Z, Vec3::new(-0.8, 0., -0.6)] {
                 let right = dir.cross(Vec3::Y);
                 for (side, height) in [(0., 0.), (0.3, 0.4), (-0.4, -0.3), (0., -0.5)] {
-                    let line = CueLine::new(dir, radius, CueTipOffset { side, height }, kind);
+                    let line = CueLine::new(
+                        dir,
+                        radius,
+                        CueTipOffset { side, height },
+                        kind,
+                        billiards_domain::DEFAULT_ELEVATION_RAD,
+                    );
                     let normal = line.crown.normalize();
                     let contact = normal * radius;
                     assert!((normal.dot(right) - side).abs() < 1e-6);
@@ -738,7 +766,13 @@ mod view_tests {
         assert!((0.11..0.13).contains(&ball_diameter_in_frame_heights));
         assert!((-0.55..-0.1).contains(&center.y));
         for kind in CueKind::ALL {
-            let line = CueLine::new(Vec3::X, table.ball_radius_m, CueTipOffset::CENTER, kind);
+            let line = CueLine::new(
+                Vec3::X,
+                table.ball_radius_m,
+                CueTipOffset::CENTER,
+                kind,
+                billiards_domain::DEFAULT_ELEVATION_RAD,
+            );
             let pulled = line.apex(-0.009 - kind.backswing_m());
             let tip = clip.project_point3(ball + pulled);
             assert!((-0.93..center.y).contains(&tip.y), "{kind:?} {tip:?}");

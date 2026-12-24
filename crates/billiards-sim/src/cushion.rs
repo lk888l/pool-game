@@ -1,5 +1,31 @@
-//! Isolated cushion contact on a sphere constrained to the bed.
+//! Rounded cloth-covered rails. Geometry is shared with the desktop mesh.
 use super::*;
+use billiards_domain::{RailProfile, nose_rows};
+
+/// The level deck has an analytic plane (flight::Step). Stop at the crown,
+/// so a ball rolling across the deck cannot hit its own support twice.
+pub(super) fn shape(rail: &RailProfile, radius: f32) -> Collider {
+    let path: Vec<_> = rail.face.iter().map(|p| Vec3::new(p.x, 0., p.z)).collect();
+    let count = path.len();
+    let mut vertices = Vec::new();
+    let mut triangles = Vec::new();
+    for (row, &(inset, height)) in nose_rows(radius)[..8].iter().enumerate() {
+        for (i, &p) in path.iter().enumerate() {
+            let a = path[i.saturating_sub(1)];
+            let b = path[(i + 1).min(count - 1)];
+            let tangent = (p - a).normalize_or_zero() + (b - p).normalize_or_zero();
+            let inward = Vec3::Y.cross(tangent.normalize());
+            vertices.push((p + inward * inset).with_y(height));
+            if row != 0 && i != 0 {
+                let d = (row * count + i) as u32;
+                let b = d - count as u32;
+                triangles.extend([[b - 1, b, d], [b - 1, d, d - 1]]);
+            }
+        }
+    }
+    Collider::trimesh_with_flags(vertices, triangles, TriMeshFlags::FIX_INTERNAL_EDGES)
+        .expect("rail profile is an open, connected strip")
+}
 
 /// Sweep against the same line segments and rounded joins as the collider.
 /// The stored polyline is ordered counterclockwise around the playing area.
@@ -38,14 +64,114 @@ fn first_touch(impact: &ImpactState, face: &[Point], radius: f32) -> Option<(f32
     first
 }
 
+/// Project the centre onto the same rounded mesh used in Rapier. Subdivide
+/// the curved path and bracket the first intersection, including a possible
+/// landing inside this tick. A single mean-velocity cast can miss a thin jaw
+/// or return the contact normal of a neighbouring triangle at a seam.
+fn air_touch(
+    impact: &ImpactState,
+    shape: &Collider,
+    geometry: &TableGeometry,
+    setup: &Setup,
+) -> Option<(f32, Vec3)> {
+    let r = setup.table.ball_radius_m;
+    let distance = |t: f32| {
+        let p = impact.sample(t, setup, geometry).pose.translation;
+        shape
+            .project_point(Vec3::ZERO, Quat::IDENTITY, p, false)
+            .point
+            - p
+    };
+    let r2 = r * r;
+    let mut lo = 0.;
+    let mut previous = distance(lo);
+    for sub in 1..=SUBSTEPS {
+        let mut hi = DT * (sub as f32 / SUBSTEPS as f32);
+        let next = distance(hi);
+        if previous.length_squared() <= r2
+            && impact.sample(lo, setup, geometry).v.linear.dot(previous) > 0.
+        {
+            return Some((lo, previous.try_normalize()?));
+        }
+        if previous.length_squared() > r2 && next.length_squared() <= r2 {
+            for _ in 0..15 {
+                let mid = 0.5 * (lo + hi);
+                if distance(mid).length_squared() > r2 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return Some((hi, distance(hi).try_normalize()?));
+        }
+        lo = hi;
+        previous = next;
+    }
+    None
+}
+
+pub(super) struct Hit {
+    pub at: f32,
+    pub position: Vec3,
+    pub impulse: f32,
+    pub before: Vec3,
+    pub after: Vec3,
+    pub jaw: bool,
+}
+
 pub(super) fn rebound(
     impact: &ImpactState,
-    face: &[Point],
-    radius: f32,
-    cloth: &ClothSpec,
-) -> Option<(Velocity, Transform)> {
-    let (at, n) = first_touch(impact, face, radius)?;
-    let mut out = impact.incoming;
+    rail: &RailProfile,
+    collider: &Collider,
+    geometry: &TableGeometry,
+    setup: &Setup,
+) -> Option<(Step, Hit)> {
+    let radius = setup.table.ball_radius_m;
+    let cloth = &setup.cloth;
+    let (at, n) = if impact.support == Support::Cloth {
+        first_touch(impact, &rail.face, radius)?
+    } else {
+        air_touch(impact, collider, geometry, setup)?
+    };
+    let at = at.min(DT);
+    let mut step = impact.sample(at, setup, geometry);
+    let p = step.pose.translation;
+    let before = step.v.linear;
+    let impulse = if step.support == Support::Cloth {
+        supported(&mut step.v, n.with_y(0.).try_normalize()?, radius, cloth)?
+    } else {
+        // The rubber's effective line of action at bed height blends into
+        // the actual upper bevel as a ball rises past the nose.
+        let rise = ((p.y - radius) / (radius * 0.35)).clamp(0., 1.);
+        let normal = (n + Vec3::Y * NOSE_LIFT * (1. - rise)).normalize();
+        let speed = before.dot(normal);
+        if speed <= 0. {
+            return None;
+        }
+        let e = cloth.rail_restitution
+            - cloth.rail_restitution_drop * cloth.impact_loss_fraction(speed);
+        let j = speed * (1. + e);
+        let slip = (before + step.v.angular.cross(normal * radius)).reject_from_normalized(normal);
+        let tangent = (slip / 3.5).clamp_length_max(j * cloth.rail_friction);
+        step.v.linear -= normal * j + tangent;
+        step.v.angular += tangent.cross(normal) * (2.5 / radius);
+        j
+    };
+    let [a, b] = rail.backing;
+    let axis = (b - a) * (1. / (b - a).length());
+    let hit = Hit {
+        at,
+        position: p,
+        before,
+        after: step.v.linear,
+        impulse,
+        jaw: point(n).dot(axis).abs() > 0.01,
+    };
+    step.after_contact(setup, geometry, at);
+    Some((step, hit))
+}
+
+fn supported(out: &mut Velocity, n: Vec3, radius: f32, cloth: &ClothSpec) -> Option<f32> {
     let speed = out.linear.dot(n);
     if speed <= 0. {
         return None;
@@ -74,5 +200,18 @@ pub(super) fn rebound(
     let impulse = stick * grip;
     out.linear -= n * normal_change + tangent * impulse.x;
     out.angular -= arm.cross(tangent * impulse.x + up * impulse.y) * (2.5 / radius);
-    Some((out, impact.pose_after(at, &out)))
+    // The slate braces the ball through compression. Only the unloading
+    // fraction e/(1+e) of the imbalance at the elevated nose can launch it.
+    // Downward loading rebounds off the slate; upward grip can lift directly.
+    // This is a simultaneous support approximation, not two full impacts.
+    let imbalance = -(NOSE_LIFT * normal_change + impulse.y) / horizontal;
+    let free = imbalance * e / (1. + e);
+    let lift = if free < 0. {
+        -free * cloth.bed_restitution
+    } else {
+        free * (2.5 / 3.5)
+    };
+    // The vertical part must fit inside the work lost in the horizontal bounce.
+    out.linear.y = lift.min(speed * (1. - e * e).sqrt());
+    Some(normal_change)
 }

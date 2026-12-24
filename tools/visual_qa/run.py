@@ -133,12 +133,18 @@ def prepare(source, work, binary="billiards-visual-review", *, vsync=False):
     (desktop / "src/review.rs").write_text("mod visual_review;\n" + entry, encoding="utf-8")
     shutil.copy2(Path(__file__).with_name("driver.rs"), desktop / "src/visual_review.rs")
     shutil.copy2(Path(__file__).with_name("stroke_review.rs"), desktop / "src/stroke_review.rs")
+    shutil.copy2(Path(__file__).with_name("flight_review.rs"), desktop / "src/flight_review.rs")
+    shutil.copy2(Path(__file__).with_name("clearance_review.rs"), desktop / "src/clearance_review.rs")
     with (desktop / "Cargo.toml").open("a", encoding="utf-8") as manifest:
         manifest.write(f'\n[[bin]]\nname="{binary}"\npath="src/review.rs"\n')
         # The comparative view and timing passes also build pre-spin versions.
-        manifest.write('\n[features]\nreview-spin=[]\nreview-replay=[]\nreview-racks=[]\nreview-stroke=[]\nreview-delivery=[]\nreview-profiles=[]\n')
+        manifest.write('\n[features]\nreview-spin=[]\nreview-replay=[]\nreview-racks=[]\nreview-stroke=[]\nreview-delivery=[]\nreview-profiles=[]\nreview-flight=[]\nreview-clearance=[]\n')
         features = []
         controls = (desktop / "src/controls.rs").read_text(encoding="utf-8")
+        if 'fn auto_adjusted(' in controls:
+            features.append("review-clearance")
+        if 'fn adjusting_angle(' in controls:
+            features.append("review-flight")
         if 'fn adjusting_tip(' in controls:
             features.append("review-spin")
         if 'fn holding_cue(' in controls:
@@ -159,6 +165,10 @@ def export_frames(output, mode, keep_native=False):
     def open_frame(raw):
         return Image.frombytes("RGBA", SIZE, raw.read_bytes()).convert("RGB")
 
+    if mode == "flight":
+        from flight import export
+        export(output, keep_native)
+        return
     if mode == "switch":
         for i in range(24):
             raw = output / f"switch-{i:02}.rgba"
@@ -201,9 +211,12 @@ def export_frames(output, mode, keep_native=False):
             open_frame(raw).save(raw.with_suffix(".png"), compress_level=2)
             raw.unlink()
         return
-    if mode in ("calibrate", "free", "spin", "racks", "dry-run"):
+    if mode in ("calibrate", "free", "spin", "racks", "dry-run", "clearance"):
         names = {
             "calibrate": ("bank-default", "bank-softer"),
+            "clearance": [f"clearance-{s}" for s in (
+                "lift", "rail", "ball", "mouth", "rail-contact", "rail-follow", "ball-contact", "ball-follow",
+            )],
             "free": [f"free-{s}" for s in FREE_VIEWS],
             "racks": [f"racks-{s}" for s in RACK_VIEWS],
             "spin": [f"spin-{s}" for s in SPIN_VIEWS],
@@ -240,9 +253,11 @@ def clear_outputs(output, mode):
         names = ["shot-*.rgba", "shot-*.png"]
     elif mode in CLIPS:
         names = [take + suffix for take, _, _ in CLIPS[mode] for suffix in ("-*.rgba", "-*.png", ".webp")]
+    elif mode == "flight":
+        names = ["flight-*.rgba", "flight-*.png", "flight-*.f32le", "flight-*.csv", "flight.mp4"]
     elif mode == "calibrate":
         names = ["bank-*.rgba", "bank-*.png"]
-    elif mode in ("free", "spin", "switch", "racks", "resize", "dry-run", "profiles"):
+    elif mode in ("free", "spin", "switch", "racks", "resize", "dry-run", "profiles", "clearance"):
         names = [f"{mode}-*.rgba", f"{mode}-*.png"]
     else:
         raise ValueError(mode)
@@ -302,10 +317,10 @@ def summarize(output, log, full_table, *, vsync=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("label", choices=["before", "after", "review", "control", "feel", "physics", "free", "spin", "racks", "stroke", "studio-before", "studio-after", "studio-test", "pockets", "pockets-test", "stroke-before", "stroke-after", "profiles"])
+    parser.add_argument("label", choices=["before", "after", "review", "control", "feel", "physics", "free", "spin", "racks", "stroke", "studio-before", "studio-after", "studio-test", "pockets", "pockets-test", "stroke-before", "stroke-after", "profiles", "flight", "clearance"])
     parser.add_argument(
         "--modes", nargs="+", default=MODES,
-        choices=(*MODES, "bench16", "break", "power", "follow", "opening", "repeat", "calibrate", "free", "racks", "spin", "spin-demo", "stroke", "switch", "replay", "resize", "delivery", "contact", "dry-run", "profiles"),
+        choices=(*MODES, "bench16", "break", "power", "follow", "opening", "repeat", "calibrate", "free", "racks", "spin", "spin-demo", "stroke", "switch", "replay", "resize", "delivery", "contact", "dry-run", "profiles", "flight", "clearance"),
     )
     parser.add_argument("--keep-native", action="store_true", help="save unscaled, lossless PNG motion sequences")
     parser.add_argument("--quick-views", action="store_true", help="shorten pauses between stills during material development")
@@ -351,7 +366,7 @@ def main():
             mapping = "before" if args.label == "studio-before" else ("mask" if args.mask else "gt7")
         run_pass(exe, output, mode, args.adapter, args.keep_native, args.quick_views,
                  vsync=args.vsync, mapping=mapping)
-    if args.label == "physics" and {"opening", "repeat", "break"}.issubset(args.modes):
+    if {"opening", "repeat", "break"}.issubset(args.modes):
         reference = (output / "opening.bin").read_bytes()
         for name in ("repeat", "break"):
             if (output / f"{name}.bin").read_bytes() != reference:
@@ -380,7 +395,7 @@ def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=Fal
     if quick_views and mode == "views":
         env["BILLIARDS_QA_QUICK"] = "1"
     log_path = output / (mode + ".log")
-    native_layout = mode in ("free", "racks", "spin", "spin-demo", "stroke", "switch", "opening", "repeat", "power", "follow", "delivery", "contact", "dry-run", "profiles")
+    native_layout = mode in ("free", "racks", "spin", "spin-demo", "stroke", "switch", "opening", "repeat", "power", "follow", "delivery", "contact", "dry-run", "profiles", "flight", "clearance")
     catalog = "catalog.ron" if native_layout else "qa-catalog.ron"
     with log_path.open("w", encoding="utf-8") as log, subprocess.Popen(
         [str(exe), str(work / "assets" / catalog)], cwd=work,
@@ -389,7 +404,7 @@ def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=Fal
         try:
             if monitor:
                 monitor(result)
-            result.wait(timeout=200)
+            result.wait(timeout=600 if mode == "flight" else 200)
         except BaseException:
             result.kill()
             raise
@@ -413,9 +428,10 @@ def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=Fal
         export_frames(output, mode, keep_native)
     if mode in ("break", "opening", "repeat", "power", "follow"):
         data = (output / (mode + ".bin")).read_bytes()
-        if not data or len(data) % (16 * 45):
+        stride = 55 if "QA spatial trajectory" in text else 45
+        if not data or len(data) % (16 * stride):
             raise RuntimeError(f"Incomplete trajectory for {mode}")
-        print(mode, len(data) // (16 * 45), "steps, SHA-256", hashlib.sha256(data).hexdigest(), flush=True)
+        print(mode, len(data) // (16 * stride), "steps, SHA-256", hashlib.sha256(data).hexdigest(), flush=True)
     print(mode, "complete", output, flush=True)
 
 

@@ -2,11 +2,13 @@
 //! reflections are rendered once. The audio thread just mixes four PCM layers.
 use std::{f32::consts::TAU, sync::Arc, time::Duration};
 
+use crate::replay::TableImpact;
 use bevy::{
     audio::{AddAudioSource, ChannelCount, SampleRate, Source, Volume},
     prelude::*,
 };
 use billiards_domain::CueTipOffset;
+use billiards_sim::{Impact, ImpactKind};
 
 use crate::{impact::CueImpact, settings::Settings};
 
@@ -15,8 +17,9 @@ pub struct StrikeAudioPlugin;
 impl Plugin for StrikeAudioPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<StrikeBank>()
+            .init_resource::<TableBank>()
             .add_audio_source::<StrikeSound>()
-            .add_systems(Update, play);
+            .add_systems(Update, (play, play_table).chain());
     }
 }
 
@@ -103,6 +106,131 @@ impl StrikeBank {
     }
 }
 
+/// Four distinct transients: phenolic click, scatter of a tight rack,
+/// rubber and the low thud of a ball returning to the slate.
+#[derive(Resource)]
+pub(crate) struct TableBank(Arc<[Vec4]>);
+
+impl Default for TableBank {
+    fn default() -> Self {
+        let mut seed = 0x9e37_79b9_u32;
+        let mut filtered = 0.;
+        let mut pcm = Vec::with_capacity(LENGTH);
+        for i in 0..LENGTH {
+            let t = i as f32 / RATE as f32;
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let noise = (seed >> 8) as f32 / 8388608. - 1.;
+            filtered += 0.13 * (noise - filtered);
+            let mode = |hz: f32, rate: f32| (TAU * hz * t).sin() * (-t * rate).exp();
+            let click = 0.41 * mode(2690., 340.)
+                + 0.26 * mode(4680., 510.)
+                + 0.30 * mode(1120., 235.)
+                + 0.26 * (noise - filtered) * (-850. * t).exp();
+            let scatter = [
+                (0.0014, 3210.),
+                (0.0031, 2710.),
+                (0.005, 1900.),
+                (0.0085, 3620.),
+                (0.014, 2530.),
+                (0.021, 3100.),
+            ]
+            .into_iter()
+            .map(|(delay, hz)| {
+                let u = t - delay;
+                if u < 0. {
+                    0.
+                } else {
+                    ((TAU * hz * u).sin() + 0.25 * noise) * (-425. * u - 68. * delay).exp()
+                }
+            })
+            .sum::<f32>()
+                * 0.45;
+            let rail = 0.52 * mode(177., 95.)
+                + 0.29 * mode(507., 160.)
+                + 0.13 * mode(1220., 250.)
+                + 0.52 * filtered * (-110. * t).exp();
+            let bed = 0.39 * mode(116., 57.)
+                + 0.29 * mode(284., 100.)
+                + 0.28 * mode(823., 185.)
+                + 0.35 * filtered * (-100. * t).exp();
+            pcm.push(
+                Vec4::new(click, scatter, rail, bed)
+                    * (1. - (-18000. * t).exp())
+                    * ((0.110 - t) / 0.015).min(1.),
+            );
+        }
+        Self(pcm.into())
+    }
+}
+
+impl TableBank {
+    /// Mix one bounded voice per rendered frame. Overlapping rack contacts
+    /// contribute to the rattle, so 30 balls cannot create 30 full-volume clicks.
+    pub(crate) fn sound<'a>(
+        &self,
+        contacts: impl IntoIterator<Item = &'a Impact>,
+    ) -> Option<StrikeSound> {
+        let mut energy = Vec4::ZERO;
+        let mut strongest = 0_f32;
+        for hit in contacts {
+            let j = hit.impulse_ns;
+            if j < 0.003 {
+                continue;
+            }
+            match hit.kind {
+                ImpactKind::Ball(_) => {
+                    energy.x += j * j;
+                    strongest = strongest.max(j);
+                }
+                ImpactKind::Cushion | ImpactKind::PocketLip => energy.z += j * j,
+                ImpactKind::Jaw => {
+                    energy.z += j * j;
+                    energy.x += 0.035 * j * j;
+                }
+                ImpactKind::Bed | ImpactKind::RailTop if hit.incoming.y < -0.15 => {
+                    energy.w += j * j;
+                }
+                _ => {}
+            }
+        }
+        energy.y = (energy.x - strongest * strongest).max(0.);
+        if energy == Vec4::ZERO {
+            return None;
+        }
+        let response = |e: f32, k: f32| (e / (e + k * k)).powf(0.36);
+        let mix = Vec4::new(
+            0.51 * response(energy.x, 0.36),
+            0.46 * response(energy.y, 0.60),
+            0.45 * response(energy.z, 0.64),
+            0.35 * response(energy.w, 0.42),
+        );
+        Some(StrikeSound {
+            samples: self.0.clone(),
+            mix: mix / mix.element_sum().max(1.),
+        })
+    }
+}
+
+fn play_table(
+    mut commands: Commands,
+    mut contacts: MessageReader<TableImpact>,
+    bank: Res<TableBank>,
+    settings: Res<Settings>,
+    mut sounds: ResMut<Assets<StrikeSound>>,
+) {
+    let volume = settings.aim().strike_volume;
+    if volume <= 0. {
+        contacts.clear();
+        return;
+    }
+    if let Some(sound) = bank.sound(contacts.read().map(|msg| &msg.0)) {
+        commands.spawn((
+            AudioPlayer(sounds.add(sound)),
+            PlaybackSettings::DESPAWN.with_volume(Volume::Linear(volume)),
+        ));
+    }
+}
+
 #[derive(Asset, TypePath, Clone)]
 pub(crate) struct StrikeSound {
     samples: Arc<[Vec4]>,
@@ -155,6 +283,9 @@ impl Source for Samples {
     }
 }
 
+#[derive(Component)]
+pub(crate) struct CueVoice;
+
 fn play(
     mut commands: Commands,
     mut impacts: MessageReader<CueImpact>,
@@ -172,6 +303,7 @@ fn play(
     for &impact in impacts.read() {
         if volume > 0. {
             commands.spawn((
+                CueVoice,
                 AudioPlayer(sounds.add(bank.sound(impact))),
                 PlaybackSettings::DESPAWN.with_volume(Volume::Linear(volume)),
             ));
@@ -189,6 +321,37 @@ mod tests {
         let mut shot = ShotCommand::centered(Point::new(1., 0.), speed);
         shot.tip.side = side;
         CueImpact::new(shot, cue, cue.default_profile(), 0.165, 1.)
+    }
+
+    #[test]
+    fn small_hops_are_quiet_and_simultaneous_impacts_fit_in_a_single_voice() {
+        let bank = TableBank::default();
+        let hit = |kind, down, impulse_ns| Impact {
+            tick: 1,
+            time_in_tick: 0.,
+            ball: "cue".into(),
+            kind,
+            position: Vec3::ZERO,
+            incoming: Vec3::NEG_Y * down,
+            outgoing: Vec3::Y * down * 0.6,
+            impulse_ns,
+        };
+        let quiet = [
+            hit(ImpactKind::Lift, 0., 0.1),
+            hit(ImpactKind::Bed, 0.08, 0.021),
+            hit(ImpactKind::Cushion, 0., 0.001),
+        ];
+        assert!(bank.sound(&quiet).is_none());
+        let landing = hit(ImpactKind::Bed, 1.35, 0.36);
+        let sound = bank.sound([&landing]).unwrap();
+        assert!(sound.mix.w > 0. && sound.mix.truncate() == Vec3::ZERO);
+        let rack = hit(ImpactKind::Ball("1".into()), 0., 1.8);
+        let jaw = hit(ImpactKind::Jaw, 0., 0.9);
+        let mixed = bank
+            .sound(std::iter::repeat_n(&rack, 30).chain([&jaw, &landing]))
+            .unwrap();
+        assert!(mixed.mix.min_element() > 0. && mixed.mix.element_sum() <= 1.000001);
+        assert!(mixed.decoder().all(|x| x.is_finite() && x.abs() < 1.));
     }
 
     #[test]

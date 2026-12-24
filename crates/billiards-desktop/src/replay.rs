@@ -1,4 +1,4 @@
-//! A recording contains only poses, never bodies or a copy of the rules.
+//! Record poses and timed impulses without re-running physics on playback.
 //! Sample after physics but before adjudication can re-spot the cue ball.
 use std::collections::{BTreeMap, VecDeque};
 
@@ -6,7 +6,7 @@ use bevy::prelude::*;
 use billiards_domain::{BallId, FactKind, TableSpec};
 use billiards_game::{Session, SessionPhase};
 use billiards_sim::{
-    HZ, SimSet, SimState,
+    HZ, Impact, SimSet, SimState,
     pocket::{BallPose, PocketPath},
 };
 
@@ -14,12 +14,16 @@ use crate::{controls::ADDRESS_GAP_M, delivery::Delivery, impact::CueImpact, sett
 
 pub const TEST_CUE_SECONDS: f64 = 0.4;
 
+#[derive(Message, Clone)]
+pub struct TableImpact(pub Impact);
+
 pub struct ReplayPlugin;
 
 impl Plugin for ReplayPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Replay>()
             .add_message::<CueImpact>()
+            .add_message::<TableImpact>()
             .add_systems(FixedUpdate, record.in_set(SimSet::Snapshot));
     }
 }
@@ -99,6 +103,8 @@ impl StrokeTrace {
 
 pub struct Clip {
     pub impact: CueImpact,
+    pub launch_speed_mps: f32,
+    pub contacts: Vec<Impact>,
     pub anchor: Vec3,
     pub pots: Vec<Pot>,
     hand: Option<StrokeTrace>,
@@ -173,11 +179,13 @@ fn record(
     settings: Res<Settings>,
     mut replay: ResMut<Replay>,
     mut impacts: MessageWriter<CueImpact>,
+    mut sounds: MessageWriter<TableImpact>,
 ) {
     replay.sync(session.generation());
-    let Some(shot) = session.active_command() else {
+    let Some(report) = session.active_report() else {
         return;
     };
+    let shot = report.command;
     let tick = sim.tick();
     let setup = session.setup();
     if tick == 1 {
@@ -216,6 +224,8 @@ fn record(
         replay.clip = Some(Clip {
             hand,
             impact,
+            launch_speed_mps: report.launch_speed_mps,
+            contacts: Vec::new(),
             anchor,
             tracks,
             pots: Vec::new(),
@@ -224,6 +234,8 @@ fn record(
     }
     let Some(clip) = &mut replay.clip else { return };
     clip.ticks = tick;
+    clip.contacts.extend_from_slice(&sim.impacts);
+    sounds.write_batch(sim.impacts.iter().cloned().map(TableImpact));
     for (id, track) in &mut clip.tracks {
         track.push(tick, sim.poses(id).map(|poses| poses[1]));
     }
@@ -314,6 +326,7 @@ pub struct Player {
     pub camera: FreeCamera,
     focus: Option<usize>,
     external: bool,
+    played: Option<(f64, f64)>,
 }
 
 impl Player {
@@ -325,6 +338,7 @@ impl Player {
             camera: FreeCamera::table(table),
             focus: None,
             external: false,
+            played: None,
         }
     }
 
@@ -394,11 +408,22 @@ impl Player {
             self.paused = false;
         }
         self.camera.fly(keys, motion, wheel, dt);
-        !jump
-            && seek == 0
-            && !keys.just_pressed(Home)
-            && before < clip.strike_time()
-            && self.time >= clip.strike_time()
+        self.played = (!jump && seek == 0 && !keys.just_pressed(Home) && self.time > before)
+            .then_some((before, self.time));
+        self.played.is_some() && before < clip.strike_time() && self.time >= clip.strike_time()
+    }
+
+    /// Only the interval actually played forward this frame can make sound.
+    pub fn contacts<'a>(&self, clip: &'a Clip) -> &'a [Impact] {
+        let Some((from, to)) = self.played else {
+            return &[];
+        };
+        let strike = clip.strike_time();
+        let through = |t| {
+            clip.contacts
+                .partition_point(|e| strike + e.time_secs() <= t)
+        };
+        &clip.contacts[through(from)..through(to)]
     }
 }
 
@@ -585,6 +610,8 @@ mod tests {
         ] {
             let clip = Clip {
                 impact: test_impact(cue, speed),
+                contacts: Vec::new(),
+                launch_speed_mps: speed,
                 anchor: Vec3::ZERO,
                 pots: Vec::new(),
                 tracks: BTreeMap::new(),
@@ -619,6 +646,8 @@ mod tests {
             .collect();
         let clip = Clip {
             impact: test_impact(CueKind::default(), 2.),
+            contacts: Vec::new(),
+            launch_speed_mps: 2.,
             anchor: Vec3::ZERO,
             pots,
             tracks: BTreeMap::new(),

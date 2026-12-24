@@ -404,7 +404,13 @@ mod tests {
         let g = table.geometry();
         for i in [0, 1] {
             let mut surface = Surface::default();
-            surface.pocket(&g.pockets[i], &g.rails[(i + 5) % 6], &g.rails[i], &table);
+            surface.pocket(
+                &g.pockets[i],
+                &g.rails[(i + 5) % 6],
+                &g.rails[i],
+                &table,
+                true,
+            );
             let (path, near, far) = surface.nets.pop().unwrap();
             for mesh in [near.finish(), far.finish()] {
                 let points = mesh
@@ -453,6 +459,7 @@ mod tests {
                 &geometry.rails[(i + 5) % 6],
                 &geometry.rails[i],
                 &table,
+                true,
             );
             let (path, near, far) = surface.nets.pop().unwrap();
             let mut meshes = Assets::<Mesh>::default();

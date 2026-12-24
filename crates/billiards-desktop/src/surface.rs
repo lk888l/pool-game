@@ -13,7 +13,10 @@ use bevy::{
     prelude::*,
     render::storage::ShaderBuffer,
 };
-use billiards_domain::{Pocket, Point, RailProfile, TableSpec};
+pub(crate) use billiards_domain::rail_height;
+use billiards_domain::{
+    END_RAIL_RUN, Pocket, Point, RailProfile, SIDE_RAIL_RUN, TableGeometry, TableSpec, nose_rows,
+};
 use billiards_sim::pocket::PocketPath;
 
 use crate::{
@@ -25,9 +28,6 @@ use crate::{
 
 const HIDE_RECESS: f32 = 0.0007;
 const LINING_DROP: f32 = 0.040;
-// Plan dimensions from the straight cushion nose, measured towards the timber.
-const END_RAIL_RUN: f32 = 0.140;
-const SIDE_RAIL_RUN: f32 = 0.135;
 const CLOTH_RUN: f32 = 0.060;
 const FOOT_RUN: f32 = 0.017;
 const HIDE_LAP: f32 = 0.010;
@@ -313,12 +313,6 @@ pub fn outer_rail_size(table: &TableSpec) -> Vec2 {
     )
 }
 
-/// Model the Q8 at 38 mm above the cloth for a 57.15 mm ball.
-/// Keep that proportion when a table uses a different ball size.
-pub(crate) fn rail_height(ball_radius: f32) -> f32 {
-    ball_radius * (38.0 / 28.575)
-}
-
 struct RailTop {
     seam: [Vec3; 2], // At bed height, for offsets shared by cloth, wood and pocket hide.
     axis: Vec3,
@@ -375,28 +369,6 @@ impl RailTop {
             self.seam[end] + inward * (r * (1.0 - c)) + self.outward * (r * (1.0 - s))
         })
     }
-}
-
-// (Inset, height above slate) from the pocket binding to the flat deck.
-// Turn away from the collision line within a few millimetres on both sides
-// of the ball's equator. Finish the bevel with a separate, tight roundover.
-// Two coplanar rows keep its smoothed normals off the flat deck.
-fn nose_rows(radius: f32) -> [(f32, f32); 9] {
-    // Fit the upper roll between the tangent and the crown without
-    // moving the tangent or stretching the raked face below the ball.
-    let crown = rail_height(radius);
-    let above = |t: f32| radius + (crown - radius) * t;
-    [
-        (0.0054, radius - 0.010),
-        (0.00045, radius - 0.002),
-        (0.0, radius),
-        (0.00022, above(0.265)),
-        (0.00036, above(0.425)),
-        (0.00085, above(0.70)),
-        (0.0022, above(0.925)),
-        (0.0043, crown),
-        (0.0080, crown),
-    ]
 }
 
 fn rail_normal(path: &[Vec3], i: usize) -> Vec3 {
@@ -469,6 +441,19 @@ struct Surface {
 }
 
 impl Surface {
+    fn deck(table: &TableSpec, geo: &TableGeometry, hardware: bool) -> Self {
+        let mut s = Self::default();
+        s.bed(&geo.bed_outline, table.height_m);
+        for rail in &geo.rails {
+            s.rail(rail, table.height_m, table.ball_radius_m);
+        }
+        for (i, pocket) in geo.pockets.iter().enumerate() {
+            let prev = (i + geo.rails.len() - 1) % geo.rails.len();
+            s.pocket(pocket, &geo.rails[prev], &geo.rails[i], table, hardware);
+        }
+        s
+    }
+
     fn bed(&mut self, outline: &[Point], bed: f32) {
         let top: Vec<_> = outline.iter().map(|&p| point(p, bed)).collect();
         self.cloth.cap(&top, |p| p.xz());
@@ -689,6 +674,7 @@ impl Surface {
         previous: &RailProfile,
         next: &RailProfile,
         table: &TableSpec,
+        hardware: bool,
     ) {
         let path = PocketPath::new(table, pocket);
         let (bed, ball_radius) = (table.height_m, table.ball_radius_m);
@@ -821,7 +807,6 @@ impl Surface {
         self.hide.band(outer, &shoulder, |a, b| {
             ((a + b) * 0.5 - center).with_y(0.) + Vec3::Y * radius
         });
-        let (fold, bottom) = self.skirt(&path, bed, &shoulder);
         for (join, facing) in [
             ([top[0], previous_seat, prev_return, end], -prev_axis),
             ([top[ARC_STEPS], next_seat, next_return, start], next_axis),
@@ -849,8 +834,23 @@ impl Surface {
             self.thread.cord(p, lip + stitch, 0.00035);
         }
 
-        self.pocket_hardware(path, pocket, bed, &back, &fold, &bottom);
+        if hardware {
+            let (fold, bottom) = self.skirt(&path, bed, &shoulder);
+            self.pocket_hardware(path, pocket, bed, &back, &fold, &bottom);
+        }
     }
+}
+
+/// Use the render profiles even on a headless host, without building nets,
+/// return rails or material assets. Keep the actual cloth cut at each mouth.
+pub(crate) fn cue_obstacles(table: &TableSpec) -> Vec<[Vec3; 3]> {
+    let s = Surface::deck(table, &table.geometry(), false);
+    [
+        &s.cloth, &s.cushion, &s.wood, &s.sights, &s.lining, &s.hide, &s.thread,
+    ]
+    .into_iter()
+    .flat_map(SurfaceMesh::triangles)
+    .collect()
 }
 
 pub fn build_surface(
@@ -867,15 +867,9 @@ pub fn build_surface(
             &geo,
             outer_rail_size(table) * 0.5,
         ));
-    let mut s = Surface::default();
-    s.bed(&geo.bed_outline, table.height_m);
+    let mut s = Surface::deck(table, &geo, true);
     for rail in &geo.rails {
-        s.rail(rail, table.height_m, table.ball_radius_m);
         s.cushion_ao(rail, &geo.bed_outline, table.height_m);
-    }
-    for (i, pocket) in geo.pockets.iter().enumerate() {
-        let prev = (i + geo.rails.len() - 1) % geo.rails.len();
-        s.pocket(pocket, &geo.rails[prev], &geo.rails[i], table);
     }
     let height = rail_height(table.ball_radius_m);
     let crown = table.height_m + height;
@@ -1248,7 +1242,7 @@ mod tests {
         let [hem, crest] = PocketPath::lining_heights(table.ball_radius_m);
         for (i, pocket) in g.pockets.iter().enumerate() {
             let mut s = Surface::default();
-            s.pocket(pocket, &g.rails[(i + 5) % 6], &g.rails[i], &table);
+            s.pocket(pocket, &g.rails[(i + 5) % 6], &g.rails[i], &table, true);
             let path = PocketPath::new(&table, pocket);
             let mesh = s.lining.finish();
             let vertices = mesh
@@ -1284,6 +1278,7 @@ mod tests {
                 &g.rails[(i + g.rails.len() - 1) % g.rails.len()],
                 &g.rails[i],
                 &table,
+                true,
             );
             let p = point((pocket.capture[0] + pocket.capture[1]) * 0.5, 0.0).xz();
             let mut top = f32::NEG_INFINITY;

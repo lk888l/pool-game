@@ -22,8 +22,18 @@ struct Table {
 }
 
 impl Table {
-    fn start(setup: Setup, cue: Point, object: Point, direction: Point, speed: f32) -> Self {
-        Self::play(setup, cue, object, ShotCommand::centered(direction, speed))
+    // Planar reference shots specify the incoming horizontal speed directly.
+    // Game-angle and airborne shots have their own 3D regression suite.
+    fn level(setup: Setup, cue: Point, object: Point, direction: Point, speed: f32) -> Self {
+        Self::play(
+            setup,
+            cue,
+            object,
+            ShotCommand {
+                elevation_rad: 0.,
+                ..ShotCommand::centered(direction, speed)
+            },
+        )
     }
 
     fn play(mut setup: Setup, cue: Point, object: Point, shot: ShotCommand) -> Self {
@@ -199,7 +209,7 @@ fn side_applied_by_the_tip_changes_the_cushion_exit_angle() {
 fn sliding_center_hit_reaches_pure_rolling_at_the_analytical_time_and_speed() {
     let setup = equipment();
     let radius = setup.table.ball_radius_m;
-    let mut table = Table::start(setup, Point::new(-0.5, 0.0), AWAY, EAST, 1.0);
+    let mut table = Table::level(setup, Point::new(-0.5, 0.0), AWAY, EAST, 1.0);
     for step in 1..=45 {
         table.tick();
         let ball = &table.state().balls[&table.cue];
@@ -219,7 +229,7 @@ fn a_soft_center_hit_runs_the_full_sliding_and_rolling_distance() {
     let setup = equipment();
     let start = Point::new(-0.72, 0.);
     for speed in [0.03_f32, 0.08, 0.25, 0.5, 0.7] {
-        let mut table = Table::start(setup.clone(), start, AWAY, EAST, speed);
+        let mut table = Table::level(setup.clone(), start, AWAY, EAST, speed);
         let slide_time = 2. * speed / (7. * setup.cloth.slide_friction * 9.81);
         let roll_speed = 5. * speed / 7.;
         let rolling_time = roll_speed / (setup.cloth.roll_friction * 9.81);
@@ -246,7 +256,7 @@ fn a_soft_center_hit_runs_the_full_sliding_and_rolling_distance() {
 fn rolling_half_ball_cut_leaves_near_the_natural_thirty_degree_angle() {
     let setup = equipment();
     let r = setup.table.ball_radius_m;
-    let mut table = Table::start(setup, Point::new(-0.5, 0.), Point::new(0., r), EAST, 1.);
+    let mut table = Table::level(setup, Point::new(-0.5, 0.), Point::new(0., r), EAST, 1.);
     for _ in 0..220 {
         table.tick();
         if table
@@ -278,7 +288,7 @@ fn a_frozen_chain_transmits_a_pulse_even_across_a_tick_boundary() {
     let speed = 8.;
     // Leave as little as 20 µs of the first tick for the compression wave.
     for time in [0.0002, 0.002, 1. / HZ as f32 - 0.00002] {
-        let mut table = Table::start(setup.clone(), Point::default(), AWAY, EAST, speed);
+        let mut table = Table::level(setup.clone(), Point::default(), AWAY, EAST, speed);
         let mut chain = setup.clone();
         let cue = chain
             .practice
@@ -324,7 +334,7 @@ fn a_frozen_chain_transmits_a_pulse_even_across_a_tick_boundary() {
 
 #[test]
 fn head_on_collision_transfers_normal_velocity_to_equal_mass_target() {
-    let mut table = Table::start(
+    let mut table = Table::level(
         equipment(),
         Point::new(-0.10, 0.0),
         Point::new(0.0, 0.0),
@@ -364,7 +374,7 @@ fn frictionless_cut_impact_sends_target_along_contact_normal() {
     for (offset, speed) in [(0.5_f32, 1.8), (0.9, setup.cloth.max_speed_mps)] {
         let target = Point::new(0.0, 2.0 * setup.table.ball_radius_m * offset);
         let normal = Point::new((1.0 - offset.powi(2)).sqrt(), offset);
-        let mut table = Table::start(setup.clone(), Point::new(-0.14, 0.0), target, EAST, speed);
+        let mut table = Table::level(setup.clone(), Point::new(-0.14, 0.0), target, EAST, speed);
         let mut observed = false;
         for _ in 0..50 {
             table.tick();
@@ -405,7 +415,7 @@ fn check_thin_cuts(setup: &Setup, speed: f32) {
         for phase in 1..=7 {
             let gap = phase as f32 * 0.00036 * (speed / 5.);
             let start = normal * -diameter - EAST * gap;
-            let mut table = Table::start(setup.clone(), start, Point::default(), EAST, speed);
+            let mut table = Table::level(setup.clone(), start, Point::default(), EAST, speed);
             table.impact_tick(Velocity::linear(Vec3::X * speed), Vec3::ZERO);
             let v = table.state().balls[&table.object].velocity;
             assert!(v.length() > 0.9);
@@ -432,7 +442,7 @@ fn fast_spinning_cuts_keep_the_same_normal_transfer_across_contact_phases() {
         for phase in 1..=7 {
             let start = normal * (-2. * r) - EAST * (phase as f32 * 0.00036);
             for spin in [-180., 180.] {
-                let mut table = Table::start(setup.clone(), start, Point::default(), EAST, 5.);
+                let mut table = Table::level(setup.clone(), start, Point::default(), EAST, 5.);
                 table.impact_tick(
                     Velocity {
                         linear: Vec3::X * 5.,
@@ -466,7 +476,7 @@ fn mirrored_stun_cuts_throw_the_object_ball_towards_the_incoming_line() {
     for side in [-1.0, 1.0] {
         let normal = Point::new(30_f32.to_radians().cos(), side * 0.5);
         let start = normal * (-2.0 * r) - EAST * 0.0005;
-        let mut table = Table::start(setup.clone(), start, Point::default(), EAST, 2.0);
+        let mut table = Table::level(setup.clone(), start, Point::default(), EAST, 2.0);
         table.impact_tick(Velocity::linear(Vec3::X * 2.0), Vec3::ZERO);
         let object = &table.state().balls[&table.object];
         let v = object.velocity;
@@ -526,7 +536,7 @@ fn gearing_outside_english_cancels_then_reverses_cut_throw_on_both_sides() {
         let tangent = Point::new(-normal.z, normal.x);
         let [under, gearing, over] = [0.6, 1., 1.4].map(|factor| {
             let start = normal * (-2. * r) - EAST * 0.0005;
-            let mut table = Table::start(setup.clone(), start, Point::default(), EAST, 2.);
+            let mut table = Table::level(setup.clone(), start, Point::default(), EAST, 2.);
             table.impact_tick(
                 Velocity {
                     linear: Vec3::X * 2.,
@@ -556,7 +566,7 @@ fn ball_contact_uses_both_surface_spins_and_stops_friction_at_grip() {
     let setup = equipment();
     let r = setup.table.ball_radius_m;
     for (cue_spin, object_spin) in [(40.0, 0.0), (0.0, -80.0), (5.0, 0.0), (40.0, -40.0)] {
-        let mut table = Table::start(
+        let mut table = Table::level(
             setup.clone(),
             Point::new(-2.0 * r - 0.0005, 0.0),
             Point::default(),
@@ -589,7 +599,7 @@ fn ball_contact_uses_both_surface_spins_and_stops_friction_at_grip() {
 
 fn straight_rail_impact(setup: Setup, direction: Point, speed: f32) -> (BallState, BallState) {
     let half_width = setup.table.width_m / 2.0;
-    let mut table = Table::start(
+    let mut table = Table::level(
         setup,
         Point::new(0.48, half_width - 0.12),
         AWAY,
@@ -655,7 +665,7 @@ fn centre_ball_rail_calibration_at_three_speeds() {
     // Start 0.60 m from a long rail. Measure right after contact and again
     // after 0.20 s of cloth traction (well before the opposite rail).
     for speed in [1.0, 2.0, 4.5] {
-        let mut table = Table::start(
+        let mut table = Table::level(
             setup.clone(),
             Point::new(0.45, 0.006425),
             AWAY,
@@ -693,7 +703,7 @@ fn ball_impact_tuning_controls_speed_throw_and_energy() {
     for speed in [0.6, 2.65, 5.0] {
         for scale in [0.0, 0.5, 1.0] {
             setup.cloth.ball_friction_scale = scale;
-            let mut table = Table::start(setup.clone(), start, Point::default(), EAST, speed);
+            let mut table = Table::level(setup.clone(), start, Point::default(), EAST, speed);
             table.impact_tick(
                 Velocity {
                     linear: Vec3::X * speed,
@@ -733,7 +743,7 @@ fn square_rebound_brakes_roll_then_the_cloth_reverses_it() {
     let setup = equipment();
     let r = setup.table.ball_radius_m;
     let start = Point::new(0.48, setup.table.width_m * 0.5 - r - 0.0005);
-    let mut table = Table::start(setup, start, AWAY, Point::new(0., 1.), 0.8);
+    let mut table = Table::level(setup, start, AWAY, Point::new(0., 1.), 0.8);
     table.impact_tick(
         Velocity {
             linear: Vec3::Z * 0.8,
@@ -777,7 +787,7 @@ fn adjacent_rails_generate_then_preserve_running_side_on_mirrored_paths() {
             setup.table.width_m * 0.5 - r - 0.198,
         );
         let linear = Vec3::new(sign * 0.67, 0., 0.76);
-        let mut table = Table::start(setup, start, AWAY, EAST, 1.);
+        let mut table = Table::level(setup, start, AWAY, EAST, 1.);
         table.impact_tick(
             Velocity {
                 linear,
@@ -834,13 +844,15 @@ fn adjacent_rails_generate_then_preserve_running_side_on_mirrored_paths() {
 fn seeded_rail_roll(scale: f32, grip: f32, spin: f32) -> Table {
     let mut setup = equipment();
     setup.cloth.rail_roll_loss_scale = scale;
+    // Measure 50 ms of uninterrupted sliding after a supported impact.
+    setup.cloth.bed_restitution = 0.;
     setup.cloth.rail_friction = grip;
     setup.cloth.rail_restitution = 0.95;
     setup.cloth.rail_restitution_drop = 0.015;
     setup.cloth.slide_friction = 0.13;
     setup.cloth.spin_decel_rad_s2 = 12.0;
     let z = setup.table.width_m * 0.5 - setup.table.ball_radius_m - 0.0005;
-    let mut table = Table::start(setup, Point::new(0.48, z), AWAY, Point::new(0., 1.), 2.);
+    let mut table = Table::level(setup, Point::new(0.48, z), AWAY, Point::new(0., 1.), 2.);
     table.impact_tick(
         Velocity {
             linear: Vec3::Z * 2.,
@@ -906,10 +918,11 @@ fn rail_roll_setting_also_controls_the_slide_after_a_frictionless_rebound() {
 fn rail_roll_setting_leaves_approach_and_subsequent_ball_contact_alone() {
     let mut setup = equipment();
     setup.cloth.rail_roll_loss_scale = 0.1;
+    setup.cloth.bed_restitution = 0.;
     setup.cloth.rail_friction = 0.;
     setup.cloth.ball_friction = BallFriction::Frictionless;
     let normal_step = setup.cloth.slide_friction * 9.81 / HZ as f32;
-    let mut table = Table::start(
+    let mut table = Table::level(
         setup,
         Point::new(0.48, 0.52),
         Point::new(0.48, 0.40),
@@ -939,7 +952,11 @@ fn rail_roll_setting_leaves_approach_and_subsequent_ball_contact_alone() {
             let before = state.balls[&table.cue].velocity.z;
             table.tick();
             let after = table.state().balls[&table.cue].velocity.z;
-            assert!((after - before - normal_step).abs() < 1e-5);
+            assert!(
+                (after - before - normal_step).abs() < 1e-5,
+                "{before} {normal_step} {after} {:?}",
+                table.state().balls[&table.cue]
+            );
             return;
         }
     }
@@ -955,7 +972,7 @@ fn smooth_cushion_does_not_torque_an_oblique_spinning_ball() {
     let linear = Vec3::new(3., 0., 4.);
     // Vary the substep phase so a deeper contact cannot change the lever arm.
     for gap in [0.0001, 0.0009, 0.0017] {
-        let mut table = Table::start(setup.clone(), Point::new(0.48, z - gap), AWAY, EAST, 5.);
+        let mut table = Table::level(setup.clone(), Point::new(0.48, z - gap), AWAY, EAST, 5.);
         table.impact_tick(
             Velocity {
                 linear,
@@ -1025,7 +1042,7 @@ fn oblique_cushion_rebound(spin: f32) -> Point {
     setup.cloth.slide_friction = 0.20;
     setup.cloth.rail_friction = 0.14;
     let start = Point::new(0.48, -setup.table.width_m / 2.0 + radius + 0.0005);
-    let mut table = Table::start(setup, start, AWAY, Point::new(0.6, -0.8), 1.0);
+    let mut table = Table::level(setup, start, AWAY, Point::new(0.6, -0.8), 1.0);
 
     // At the -Z rail the tangent is +X: positive Y spin opposes slip at the nose.
     let linear = Vec3::new(0.6, 0.0, -0.8);
@@ -1088,7 +1105,7 @@ fn check_pockets(setup: &Setup, speed: f32) {
     for pocket in setup.table.geometry().pockets {
         let center = (pocket.mouth[0] + pocket.mouth[1]) * 0.5;
         let start = center - pocket.outward * 0.20;
-        let mut table = Table::start(
+        let mut table = Table::level(
             setup.clone(),
             start,
             Point::default(),
@@ -1155,7 +1172,7 @@ fn a_fast_side_pot_hits_the_leather_within_the_capture_tick() {
             // End the third tick just short of the shelf chord. The fourth
             // tick would carry the centre several mm through the back panel.
             let start = (a + b) * 0.5 + tangent * offset - p.outward * 0.1504;
-            let mut table = Table::start(setup.clone(), start, AWAY, p.outward, 12.);
+            let mut table = Table::level(setup.clone(), start, AWAY, p.outward, 12.);
             for _ in 0..3 {
                 table.tick();
                 assert!(table.state().returns.is_empty());
@@ -1186,7 +1203,7 @@ fn a_soft_roll_can_hang_on_the_cloth_or_tip_over_the_curved_shelf() {
     for p in setup.table.geometry().pockets.into_iter().take(2) {
         for (gap, sinks) in [(0.026, false), (0.003, true)] {
             let start = p.shelf(0.5) - p.outward * gap;
-            let mut table = Table::start(setup.clone(), start, AWAY, p.outward, 0.08);
+            let mut table = Table::level(setup.clone(), start, AWAY, p.outward, 0.08);
             let mut entries = 0;
             let mut seen_edge = false;
             let mut reached_net = false;
@@ -1232,7 +1249,7 @@ fn draw_can_pull_a_ball_back_across_the_edge_before_it_tips_in() {
     for p in setup.table.geometry().pockets.into_iter().take(2) {
         let lip = p.shelf(0.5);
         let start = lip - p.outward * 0.0001;
-        let mut table = Table::start(setup.clone(), start, AWAY, p.outward, 0.08);
+        let mut table = Table::level(setup.clone(), start, AWAY, p.outward, 0.08);
         let into = Vec3::new(p.outward.x, 0., p.outward.z);
         table.impact_tick(
             Velocity {
@@ -1269,7 +1286,7 @@ fn a_fast_oblique_entry_can_still_contact_the_far_facing() {
         for sign in [-1., 1.] {
             let at = (a + b) * 0.5 + side * (sign * (half - 0.0015));
             let dir = p.outward + side * (sign * 0.32);
-            let mut table = Table::start(
+            let mut table = Table::level(
                 setup.clone(),
                 at - dir * 0.15,
                 AWAY,
@@ -1305,7 +1322,7 @@ fn off_center_shot_near_side_pocket_contacts_the_rounded_jaw() {
     let setup = equipment();
     let half_width = setup.table.width_m / 2.0;
     let side_lip = setup.table.side_mouth_m / 2.0;
-    let mut table = Table::start(
+    let mut table = Table::level(
         setup,
         Point::new(side_lip, half_width - 0.16),
         AWAY,
@@ -1334,7 +1351,7 @@ fn off_center_shot_near_side_pocket_contacts_the_rounded_jaw() {
 
 #[test]
 fn spin_skip_rejects_a_draw_turnaround_even_if_the_cue_center_is_stationary() {
-    let mut table = Table::start(equipment(), Point::default(), AWAY, EAST, 1.);
+    let mut table = Table::level(equipment(), Point::default(), AWAY, EAST, 1.);
     table.tick();
     let mut sim = table.app.world_mut().resource_mut::<SimState>();
     assert!(!sim.request_skip_spin());
@@ -1374,7 +1391,7 @@ fn an_invalid_tip_is_also_rejected_by_the_direct_simulation_api() {
 
 #[test]
 fn slow_ball_stops_once_without_drifting_or_reversing() {
-    let mut table = Table::start(equipment(), Point::default(), AWAY, EAST, 0.08);
+    let mut table = Table::level(equipment(), Point::default(), AWAY, EAST, 0.08);
     let mut settled = 0;
     for _ in 0..250 {
         table.tick();

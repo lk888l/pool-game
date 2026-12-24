@@ -355,7 +355,7 @@ pub fn spawn(commands: &mut Commands, lang: &Language, font: impl Fn(f32, FontWe
                 for cue in CueKind::ALL {
                     p.spawn(button(
                         Action::Cue(cue),
-                        format!("{}  {:.1}", cue.name(lang.chinese), cue.tip_mm()),
+                        format!("{}\n{:.1} mm", cue.name(lang.chinese), cue.tip_mm()),
                     ));
                 }
             });
@@ -482,7 +482,7 @@ pub fn spawn(commands: &mut Commands, lang: &Language, font: impl Fn(f32, FontWe
                             ..default()
                         },
                         Text::new(
-                            lang.text("中杆出球初速预览  (m/s)", "Centre-ball launch speed  (m/s)"),
+                            lang.text("中杆输入速度预览  (m/s)", "Centre-hit input speed  (m/s)"),
                         ),
                         font(14., FontWeight::MEDIUM),
                         TextColor(PAPER),
@@ -854,7 +854,7 @@ pub fn refresh(
             }
             Caption::Summary if d.page == CUE_PAGE => format!(
                 "{} (m/s)   ·   {} {:.2} m/s",
-                lang.text("中杆出球初速上限", "Centre-ball speed limits"),
+                lang.text("中杆输入速度上限", "Centre-hit speed limits"),
                 lang.text("台呢上限", "Cloth limit"),
                 d.cloth.max_speed_mps
             ),
@@ -981,7 +981,7 @@ mod tests {
             row: 0,
             dragging: None,
         };
-        let limits = [7.5, 5.0, 8.0, 10.0];
+        let limits = [7.5, 5.0, 8.0, 10.0, 5.5];
         for (slider, speed) in cue_sliders(d.cloth.max_speed_mps).iter().zip(limits) {
             slider.change(&mut d, speed);
         }
@@ -1068,6 +1068,7 @@ mod tests {
         key(&mut app, KeyCode::ArrowUp);
         key(&mut app, KeyCode::ArrowLeft); // Volume
         key(&mut app, KeyCode::ArrowUp);
+        key(&mut app, KeyCode::ArrowUp); // Pass the jump cue
         key(&mut app, KeyCode::ArrowLeft); // Break cue
         key(&mut app, KeyCode::Tab); // Cue feel
         let profile = |app: &App| app.world().resource::<Settings>().profile();

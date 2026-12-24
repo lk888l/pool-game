@@ -1,5 +1,7 @@
 //! Complete cues, in metres, with +Y pointing at the chalked face.
 //! Each crown is placed tangent to the selected point without moving the aim line.
+pub(crate) mod clearance;
+
 use crate::{settings::CueKind, surface::Palette};
 use bevy::{
     asset::RenderAssetUsages,
@@ -8,6 +10,179 @@ use bevy::{
     prelude::*,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
+use billiards_domain::CueTipOffset;
+
+pub(crate) struct CueLine {
+    pub(crate) axis: Vec3,
+    /// Offset from the original ball centre to the centre of the rounded
+    /// chalk cap at contact. The cue model's origin is the apex of that cap.
+    pub(crate) crown: Vec3,
+    pub(crate) radius: f32,
+    pub(crate) kind: CueKind,
+}
+
+impl CueLine {
+    pub(crate) fn new(
+        dir: Vec3,
+        radius: f32,
+        tip: CueTipOffset,
+        kind: CueKind,
+        angle: f32,
+    ) -> Self {
+        let dir = dir.normalize();
+        let (rise, run) = angle.sin_cos();
+        let axis = dir * run - Vec3::Y * rise;
+        let right = dir.cross(Vec3::Y);
+        let up = right.cross(axis);
+        let depth = (1. - tip.side * tip.side - tip.height * tip.height).sqrt();
+        let normal = right * tip.side + up * tip.height - axis * depth;
+        Self {
+            axis,
+            crown: normal * (radius + kind.crown_radius()),
+            radius,
+            kind,
+        }
+    }
+
+    pub(crate) fn apex(&self, advance: f32) -> Vec3 {
+        self.crown + self.axis * (self.kind.crown_radius() + advance)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Finish {
+    Ash,
+    Copper,
+    Ebony,
+    Brass,
+    Chalk,
+    Chrome,
+    Graphite,
+    Ivory,
+    Leather,
+    Maple,
+    Walnut,
+    Wrap,
+}
+
+/// Axial distances from the chalk apex and the radius at each end, in metres.
+/// Both the lathe and the swept collision shape use the uncut shaft.
+#[derive(Clone, Copy)]
+struct Section {
+    start: f32,
+    end: f32,
+    radius: f32,
+    bottom: f32,
+    finish: Finish,
+}
+
+fn sections(kind: CueKind) -> Vec<Section> {
+    let tip = kind.tip_mm() * 0.0005;
+    let mut sections = Vec::with_capacity(22);
+    let mut start = 0.;
+    let mut radius = 0.0005;
+    let mut section = |end, bottom, finish| {
+        sections.push(Section {
+            start,
+            end,
+            radius,
+            bottom,
+            finish,
+        });
+        start = end;
+        radius = bottom;
+    };
+    let crown = kind.crown_radius();
+    for i in 1..=6 {
+        let r = tip * (i as f32 / 6.);
+        section(crown - (crown * crown - r * r).sqrt(), r, Finish::Chalk);
+    }
+    section(0.0049, tip, Finish::Leather);
+    match kind {
+        CueKind::Chinese => {
+            section(0.0057, tip, Finish::Ivory);
+            section(0.014, 0.00535, Finish::Ebony);
+            section(0.30, 0.00655, Finish::Graphite);
+            section(0.84, 0.0109, Finish::Graphite);
+            section(0.843, 0.011, Finish::Brass);
+            section(1.057, 0.0126, Finish::Ebony);
+            section(1.065, 0.0127, Finish::Chrome);
+            section(1.39, 0.0147, Finish::Ebony);
+            section(1.394, 0.0147, Finish::Brass);
+            section(1.437, 0.0149, Finish::Ebony);
+            section(1.448, 0.0143, Finish::Wrap);
+        }
+        CueKind::Snooker => {
+            section(0.013, tip + 0.00008, Finish::Brass);
+            section(0.93, 0.01121, Finish::Ash);
+            section(1.082, 0.0123, Finish::Ebony);
+            section(1.096, 0.0124, Finish::Brass);
+            section(1.435, 0.0146, Finish::Ebony);
+            section(1.439, 0.0146, Finish::Ivory);
+            section(1.459, 0.0147, Finish::Ebony);
+            section(1.473, 0.014, Finish::Wrap);
+        }
+        CueKind::American => {
+            section(0.024, tip, Finish::Ivory);
+            section(0.29, 0.0067, Finish::Maple);
+            section(0.745, 0.0104, Finish::Maple);
+            section(0.751, 0.0105, Finish::Wrap);
+            section(0.756, 0.0106, Finish::Chrome);
+            section(0.768, 0.0108, Finish::Brass);
+            section(0.773, 0.0109, Finish::Chrome);
+            section(0.779, 0.0110, Finish::Wrap);
+            section(1.02, 0.0128, Finish::Walnut);
+            section(1.32, 0.0146, Finish::Wrap);
+            section(1.326, 0.0147, Finish::Brass);
+            section(1.425, 0.0153, Finish::Walnut);
+            section(1.445, 0.0148, Finish::Wrap);
+        }
+        CueKind::Jump => {
+            // Short two-piece jump cue, light maple shaft and brass joint.
+            section(0.013, tip, Finish::Ivory);
+            section(0.017, tip, Finish::Ebony);
+            section(0.020, tip, Finish::Brass);
+            section(0.34, 0.0082, Finish::Maple);
+            section(0.69, 0.0112, Finish::Maple);
+            section(0.698, 0.0114, Finish::Brass);
+            section(0.738, 0.0118, Finish::Ebony);
+            section(0.743, 0.0119, Finish::Ivory);
+            section(0.96, 0.0135, Finish::Walnut);
+            section(0.97, 0.0136, Finish::Brass);
+            section(1.036, 0.014, Finish::Ebony);
+            section(1.05, 0.0136, Finish::Wrap);
+        }
+        CueKind::Break => {
+            // Stiff, broad carbon shaft with a short reinforced ferrule
+            // and twin copper rings visible from the address position.
+            section(0.016, tip, Finish::Ivory);
+            section(0.019, tip, Finish::Copper);
+            section(0.023, tip, Finish::Ebony);
+            section(0.0245, tip, Finish::Copper);
+            section(0.34, 0.00715, Finish::Graphite);
+            section(0.73, 0.0108, Finish::Graphite);
+            section(0.734, 0.01085, Finish::Copper);
+            section(0.751, 0.011, Finish::Ebony);
+            section(0.755, 0.01105, Finish::Copper);
+            section(1.00, 0.0131, Finish::Graphite);
+            section(1.008, 0.0132, Finish::Copper);
+            section(1.365, 0.0149, Finish::Wrap);
+            section(1.371, 0.015, Finish::Copper);
+            section(1.451, 0.0153, Finish::Ebony);
+            section(1.466, 0.0148, Finish::Wrap);
+        }
+    }
+    sections
+}
+
+#[cfg(test)]
+pub(crate) fn shaft_radius_at(kind: CueKind, depth: f32) -> Option<f32> {
+    let piece = sections(kind)
+        .into_iter()
+        .find(|s| (s.start..=s.end).contains(&depth))?;
+    let t = (depth - piece.start) / (piece.end - piece.start);
+    Some(piece.radius.lerp(piece.bottom, t))
+}
 
 /// Each entry describes the very same lathed section used for the mesh.
 /// Store the axial interval, both radii, mean linear tint and metallic weight.
@@ -140,12 +315,31 @@ pub fn spawn(
                 Visibility::Hidden,
             ))
             .id();
-        let mut position = 0.0;
         let tip = kind.tip_mm() * 0.0005;
-        let mut radius = 0.0005;
         let mut pieces = Vec::new();
         const SIDES: u32 = 48;
-        let mut section = |end: f32, bottom: f32, material: &Handle<StandardMaterial>| {
+        for Section {
+            start: position,
+            end,
+            radius,
+            bottom,
+            finish,
+        } in sections(kind)
+        {
+            let material = match finish {
+                Finish::Ash => &ash,
+                Finish::Copper => &copper,
+                Finish::Ebony => &ebony,
+                Finish::Brass => &palette.brass,
+                Finish::Chalk => &palette.chalk,
+                Finish::Chrome => &palette.chrome,
+                Finish::Graphite => &palette.graphite,
+                Finish::Ivory => &palette.ivory,
+                Finish::Leather => &palette.leather,
+                Finish::Maple => &palette.maple,
+                Finish::Walnut => &palette.walnut,
+                Finish::Wrap => &palette.wrap,
+            };
             let finish = materials.get(material).expect("cue finish");
             let tint = if *material == palette.graphite {
                 Color::srgb_u8(41, 45, 48)
@@ -194,79 +388,63 @@ pub fn spawn(
             let piece = piece.with_generated_tangents().expect("cue tangents");
             commands.spawn((
                 ChildOf(cue),
+                Span {
+                    start: position,
+                    length: end - position,
+                },
                 Mesh3d(meshes.add(piece)),
                 MeshMaterial3d(material.clone()),
                 Transform::from_xyz(0., -(position + end) * 0.5, 0.),
             ));
-            position = end;
-            radius = bottom;
-        };
-        let crown = kind.crown_radius();
-        for i in 1..=6 {
-            let r = tip * (i as f32 / 6.);
-            section(crown - (crown * crown - r * r).sqrt(), r, &palette.chalk);
-        }
-        section(0.0049, tip, &palette.leather);
-        match kind {
-            CueKind::Chinese => {
-                section(0.0057, tip, &palette.ivory);
-                section(0.014, 0.00535, &ebony);
-                section(0.30, 0.00655, &palette.graphite);
-                section(0.84, 0.0109, &palette.graphite);
-                section(0.843, 0.011, &palette.brass);
-                section(1.057, 0.0126, &ebony);
-                section(1.065, 0.0127, &palette.chrome);
-                section(1.39, 0.0147, &ebony);
-                section(1.394, 0.0147, &palette.brass);
-                section(1.437, 0.0149, &ebony);
-                section(1.448, 0.0143, &palette.wrap);
-            }
-            CueKind::Snooker => {
-                section(0.013, tip + 0.00008, &palette.brass);
-                section(0.93, 0.01121, &ash);
-                section(1.082, 0.0123, &ebony);
-                section(1.096, 0.0124, &palette.brass);
-                section(1.435, 0.0146, &ebony);
-                section(1.439, 0.0146, &palette.ivory);
-                section(1.459, 0.0147, &ebony);
-                section(1.473, 0.014, &palette.wrap);
-            }
-            CueKind::American => {
-                section(0.024, tip, &palette.ivory);
-                section(0.29, 0.0067, &palette.maple);
-                section(0.745, 0.0104, &palette.maple);
-                section(0.751, 0.0105, &palette.wrap);
-                section(0.756, 0.0106, &palette.chrome);
-                section(0.768, 0.0108, &palette.brass);
-                section(0.773, 0.0109, &palette.chrome);
-                section(0.779, 0.0110, &palette.wrap);
-                section(1.02, 0.0128, &palette.walnut);
-                section(1.32, 0.0146, &palette.wrap);
-                section(1.326, 0.0147, &palette.brass);
-                section(1.425, 0.0153, &palette.walnut);
-                section(1.445, 0.0148, &palette.wrap);
-            }
-            CueKind::Break => {
-                // Stiff, broad carbon shaft with a short reinforced ferrule
-                // and twin copper rings visible from the address position.
-                section(0.016, tip, &palette.ivory);
-                section(0.019, tip, &copper);
-                section(0.023, tip, &ebony);
-                section(0.0245, tip, &copper);
-                section(0.34, 0.00715, &palette.graphite);
-                section(0.73, 0.0108, &palette.graphite);
-                section(0.734, 0.01085, &copper);
-                section(0.751, 0.011, &ebony);
-                section(0.755, 0.01105, &copper);
-                section(1.00, 0.0131, &palette.graphite);
-                section(1.008, 0.0132, &copper);
-                section(1.365, 0.0149, &palette.wrap);
-                section(1.371, 0.015, &copper);
-                section(1.451, 0.0153, &ebony);
-                section(1.466, 0.0148, &palette.wrap);
-            }
         }
         commands.entity(cue).insert(CueSections { tip, pieces });
+    }
+}
+
+#[derive(Component)]
+pub struct Span {
+    start: f32,
+    length: f32,
+}
+
+// Move the *visible* end of the cue away from the lens as it rises through
+// the eye line. The real shaft still casts a shadow. Changing the camera's
+// near plane here would also cut a hole in the cloth and nearby balls.
+fn visible_length(eye: Vec3, cue: &Transform) -> f32 {
+    let axis = -(cue.rotation * Vec3::Y);
+    let to_eye = eye - cue.translation;
+    let distance = to_eye.dot(axis);
+    if distance <= 0. || distance >= 1.6 {
+        return f32::INFINITY;
+    }
+    let clearance = to_eye.cross(axis).length();
+    let t = ((clearance - 0.008) / 0.065).clamp(0., 1.);
+    let t = t * t * (3. - 2. * t);
+    distance * t / (1. - 0.999 * t)
+}
+
+type SectionFilter = (
+    Without<Camera3d>,
+    Without<crate::scene::Cue>,
+    Without<CueKind>,
+);
+
+pub fn clip_near_eye(
+    eye: Single<&Transform, With<Camera3d>>,
+    cue: Single<&Transform, With<crate::scene::Cue>>,
+    mut pieces: Query<(&Span, &mut Transform, &mut Visibility), SectionFilter>,
+) {
+    let reach = visible_length(eye.translation, &cue);
+    for (span, mut transform, mut visibility) in &mut pieces {
+        let length = (reach - span.start).min(span.length);
+        if length <= 0. {
+            visibility.set_if_neq(Visibility::Hidden);
+            continue;
+        }
+        visibility.set_if_neq(Visibility::Inherited);
+        let mut pose = Transform::from_xyz(0., -span.start - 0.5 * length, 0.);
+        pose.scale.y = length / span.length;
+        transform.set_if_neq(pose);
     }
 }
 
@@ -297,6 +475,15 @@ pub fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eye_clearance_only_clips_the_part_of_the_shaft_near_the_lens() {
+        let shaft = Transform::from_xyz(0., 1., 0.);
+        assert_eq!(visible_length(Vec3::ZERO, &shaft), 0.);
+        assert!((0.0..1.).contains(&visible_length(Vec3::X * 0.03, &shaft)));
+        assert!(visible_length(Vec3::X * 0.10, &shaft) > 1.5);
+        assert!(visible_length(Vec3::Y * 2., &shaft) > 1.5);
+    }
 
     #[test]
     fn ash_rings_close_on_the_crown_and_meet_the_seam() {

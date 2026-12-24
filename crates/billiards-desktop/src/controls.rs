@@ -5,8 +5,9 @@ pub use placement::{Placement, TableInput};
 pub(crate) use stroke::{ADDRESS_GAP_M, preview_speeds};
 use stroke::{Stroke, StrokeEvents, StrokeFrame};
 
+use crate::cue::clearance::{Clearance, CueAim};
 use crate::impact::CueImpact;
-use crate::replay::{FreeCamera, Replay, TEST_CUE_SECONDS};
+use crate::replay::{FreeCamera, Replay, TEST_CUE_SECONDS, TableImpact};
 use crate::settings::{Aim, QuickBreak, Settings};
 use bevy::{
     app::{RunFixedMainLoop, RunFixedMainLoopSystems},
@@ -15,7 +16,9 @@ use bevy::{
     prelude::*,
     window::{CursorGrabMode, CursorOptions, PrimaryWindow, WindowEvent},
 };
-use billiards_domain::{CueTipOffset, Point, ShotCommand};
+use billiards_domain::{
+    CueTipOffset, DEFAULT_ELEVATION_RAD, MAX_ELEVATION_RAD, Point, ShotCommand,
+};
 use billiards_game::{Session, SessionPhase};
 use billiards_sim::SimState;
 
@@ -30,6 +33,7 @@ impl Plugin for ControlsPlugin {
         // Consume the frame's input once, after UI focus and before the first
         // available physics tick. This also works on frames with no fixed step.
         app.init_resource::<Controls>()
+            .init_resource::<Clearance>()
             .add_message::<WindowEvent>()
             .add_message::<MouseMotion>()
             .add_systems(
@@ -41,7 +45,12 @@ impl Plugin for ControlsPlugin {
             )
             .add_systems(
                 RunFixedMainLoop,
-                return_break_cue.in_set(RunFixedMainLoopSystems::AfterFixedMainLoop),
+                (
+                    return_break_cue,
+                    refresh_aim.run_if(crate::hud::warmup::ready),
+                )
+                    .chain()
+                    .in_set(RunFixedMainLoopSystems::AfterFixedMainLoop),
             );
     }
 }
@@ -114,6 +123,47 @@ impl TipEdit {
     }
 }
 
+/// B is shared with the one-shot break shortcut. Keep the confirmed angle
+/// unchanged until release, and consume a drag even at a mechanical stop.
+struct ElevationEdit {
+    started: f64,
+    angle: f32,
+    pending: Vec2,
+    dragged: bool,
+}
+
+impl ElevationEdit {
+    fn new(started: f64, angle: f32) -> Self {
+        Self {
+            started,
+            angle,
+            pending: Vec2::ZERO,
+            dragged: false,
+        }
+    }
+
+    fn advance(&mut self, delta: Vec2, reset: bool, scale: f32, now: f64) {
+        if reset {
+            self.dragged = true;
+            self.angle = DEFAULT_ELEVATION_RAD;
+            self.pending = Vec2::ZERO;
+            return;
+        }
+        self.pending += delta;
+        if self.tap(now) && self.pending.length_squared() <= 16. {
+            return;
+        }
+        self.dragged = true;
+        self.angle = (self.angle - self.pending.y * 0.2_f32.to_radians() * scale)
+            .clamp(DEFAULT_ELEVATION_RAD, MAX_ELEVATION_RAD);
+        self.pending = Vec2::ZERO;
+    }
+
+    fn tap(&self, now: f64) -> bool {
+        !self.dragged && now - self.started <= 0.200
+    }
+}
+
 /// The shot owns the cue and camera origin until release, even if a soft
 /// shot has already settled or the cue ball has been re-spotted.
 #[derive(Clone, Copy)]
@@ -160,6 +210,11 @@ pub struct Controls {
     pub finish: Option<FollowThrough>,
     tip: CueTipOffset,
     tip_edit: Option<TipEdit>,
+    cue_angle: f32,
+    elevation_edit: Option<ElevationEdit>,
+    /// The attainable contact, locked throughout an S gesture. Never
+    /// accumulate corrections into the player's E/B settings above.
+    resolved: Option<CueAim>,
     generation: Option<u64>,
     stroke: Option<Stroke>,
 }
@@ -184,6 +239,12 @@ impl Default for Controls {
             finish: None,
             tip: CueTipOffset::CENTER,
             tip_edit: None,
+            cue_angle: DEFAULT_ELEVATION_RAD,
+            elevation_edit: None,
+            resolved: Some(CueAim {
+                tip: CueTipOffset::CENTER,
+                angle: DEFAULT_ELEVATION_RAD,
+            }),
             generation: None,
             stroke: None,
         }
@@ -236,8 +297,51 @@ impl Controls {
         }
     }
 
+    fn requested(&self) -> CueAim {
+        CueAim {
+            tip: self.tip_edit.as_ref().map_or(self.tip, TipEdit::preview),
+            angle: self
+                .elevation_edit
+                .as_ref()
+                .map_or(self.cue_angle, |e| e.angle),
+        }
+    }
+
+    fn resolve_aim(
+        &mut self,
+        clearance: &mut Clearance,
+        session: &Session,
+        sim: &SimState,
+        settings: &Settings,
+    ) {
+        self.resolved = clearance.resolve(
+            session,
+            sim,
+            self.cue_origin(session, sim),
+            self.direction(),
+            settings.cue(),
+            self.requested(),
+        );
+    }
+
+    pub fn blocked(&self) -> bool {
+        self.resolved.is_none()
+    }
+
+    pub fn auto_adjusted(&self) -> bool {
+        self.resolved.is_some_and(|aim| aim != self.requested())
+    }
+
     pub fn tip(&self) -> CueTipOffset {
-        self.tip_edit.as_ref().map_or(self.tip, TipEdit::preview)
+        self.resolved.unwrap_or_else(|| self.requested()).tip
+    }
+
+    pub fn cue_angle(&self) -> f32 {
+        self.resolved.unwrap_or_else(|| self.requested()).angle
+    }
+
+    pub fn adjusting_angle(&self) -> bool {
+        self.elevation_edit.is_some()
     }
 
     pub fn adjusting_tip(&self) -> bool {
@@ -251,6 +355,8 @@ impl Controls {
     fn stop_aiming(&mut self) {
         self.stroke = None;
         self.tip_edit = None;
+        self.elevation_edit = None;
+        self.resolved = Some(self.requested());
         self.zooming = false;
         self.fine = false;
         self.filter = AimFilter::default();
@@ -296,6 +402,8 @@ impl Controls {
         self.last_shot = None;
         self.finish = None;
         self.tip = CueTipOffset::CENTER;
+        self.cue_angle = DEFAULT_ELEVATION_RAD;
+        self.resolved = Some(self.requested());
         self.generation = Some(session.generation());
     }
 }
@@ -343,6 +451,26 @@ fn return_break_cue(
     }
 }
 
+/// Include changes from the last physics tick (settling, spotting a scratch)
+/// and every input path, even edits which returned before ordinary aiming.
+fn refresh_aim(
+    mut controls: ResMut<Controls>,
+    mut clearance: ResMut<Clearance>,
+    session: Res<Session>,
+    sim: Res<SimState>,
+    settings: Res<Settings>,
+    replay: Res<Replay>,
+) {
+    if session.phase() == SessionPhase::Ready
+        && controls.finish.is_none()
+        && controls.stroke.is_none()
+        && controls.placement.is_none()
+        && replay.player.is_none()
+    {
+        controls.resolve_aim(&mut clearance, &session, &sim, &settings);
+    }
+}
+
 fn read_input(
     (input, mut events): (Pointer, StrokeEvents),
     mut table: TableInput,
@@ -352,12 +480,13 @@ fn read_input(
         fixed,
     }: InputTime,
     window: Single<(&Window, &mut CursorOptions), With<PrimaryWindow>>,
-    mut controls: ResMut<Controls>,
+    (mut controls, mut clearance): (ResMut<Controls>, ResMut<Clearance>),
     mut settings: ResMut<Settings>,
-    (mut session, mut replay, mut impacts): (
+    (mut session, mut replay, mut impacts, mut sounds): (
         ResMut<Session>,
         ResMut<Replay>,
         MessageWriter<CueImpact>,
+        MessageWriter<TableImpact>,
     ),
 ) {
     let (window, mut cursor) = window.into_inner();
@@ -377,7 +506,7 @@ fn read_input(
     let left_click = input.buttons.just_pressed(MouseButton::Left);
     let escape = input.keys.just_pressed(KeyCode::Escape);
     let recapture = left_click && !controls.engaged;
-    let cancel_tip = escape && controls.adjusting_tip();
+    let cancel_edit = escape && (controls.adjusting_tip() || controls.adjusting_angle());
     let was_replaying = replay.player.is_some();
     let was_observing = controls.observer.is_some();
     if !window.focused
@@ -386,7 +515,7 @@ fn read_input(
             && !configuring
             && escape
             && controls.placement.is_none()
-            && !cancel_tip)
+            && !cancel_edit)
     {
         controls.engaged = false;
     } else if !configuring && left_click {
@@ -480,20 +609,18 @@ fn read_input(
         if let (Some(player), Some(clip)) = (&mut replay.player, &replay.clip) {
             if !window.focused {
                 player.paused = true;
-            } else if was_replaying
-                && controls.engaged
-                && !recapture
-                && !grab_changed
-                && player.controls(
+            } else if was_replaying && controls.engaged && !recapture && !grab_changed {
+                if player.controls(
                     clip,
                     &session.setup().table,
                     &input.keys,
                     input.motion.delta,
                     lines,
                     dt,
-                )
-            {
-                impacts.write(clip.impact);
+                ) {
+                    impacts.write(clip.impact);
+                }
+                sounds.write_batch(player.contacts(clip).iter().cloned().map(TableImpact));
             }
         }
         return;
@@ -508,7 +635,7 @@ fn read_input(
         return;
     }
     // The click that recaptures the mouse after Esc or focus loss only resumes input.
-    if !controls.engaged || configuring || recapture || toggle_view || cancel_tip {
+    if !controls.engaged || configuring || recapture || toggle_view || cancel_edit {
         controls.stop_aiming();
         controls.placement = None;
         controls.help = false;
@@ -547,12 +674,9 @@ fn read_input(
     if released && settings.quick_break == QuickBreak::InPlay {
         settings.quick_break = QuickBreak::Off;
     }
-    if controls.stroke.is_none() {
-        if input.keys.just_pressed(KeyCode::KeyC) {
-            settings.cycle_cue();
-        } else if input.keys.just_pressed(KeyCode::KeyB) {
-            settings.toggle_break();
-        }
+    if controls.stroke.is_none() && input.keys.just_pressed(KeyCode::KeyC) {
+        controls.elevation_edit = None;
+        settings.cycle_cue();
     }
     if input.keys.just_pressed(KeyCode::F3) {
         controls.stop_aiming();
@@ -579,6 +703,10 @@ fn read_input(
         table.edit(&mut controls, &session, &input, window.cursor_position());
         return;
     }
+    if controls.overview && input.keys.just_pressed(KeyCode::KeyB) {
+        // In overhead mode the mouse belongs to ball placement.
+        settings.toggle_break();
+    }
     if controls.overview && !test_stroke {
         controls.stop_aiming();
         return;
@@ -593,6 +721,41 @@ fn read_input(
     let shift = input
         .keys
         .any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    let start_stroke = input.keys.just_pressed(KeyCode::KeyS);
+    let seconds = time.elapsed_secs_f64();
+    if !controls.overview
+        && controls.stroke.is_none()
+        && !controls.adjusting_tip()
+        && !controls.adjusting_angle()
+        && input.keys.just_pressed(KeyCode::KeyB)
+    {
+        controls.stop_aiming();
+        controls.elevation_edit = Some(ElevationEdit::new(seconds, controls.cue_angle));
+    }
+    if let Some(edit) = &mut controls.elevation_edit {
+        if input.keys.pressed(KeyCode::KeyB) {
+            edit.advance(
+                delta,
+                input.buttons.pressed(MouseButton::Right),
+                if shift { aim.fine_scale } else { 1. },
+                seconds,
+            );
+            // Preserve B+T, B+Shift+T and B+S as one-shot break shortcuts.
+            if !(edit.tap(seconds) && (test_stroke || start_stroke)) {
+                return;
+            }
+        }
+        if edit.tap(seconds) {
+            settings.toggle_break();
+        }
+        controls.cue_angle = edit.angle;
+        controls.elevation_edit = None;
+        if !test_stroke && !start_stroke {
+            return;
+        }
+        delta = Vec2::ZERO;
+        ignore_motion = true;
+    }
     if !controls.overview
         && controls.stroke.is_none()
         && !controls.adjusting_tip()
@@ -623,7 +786,15 @@ fn read_input(
         delta = Vec2::ZERO;
         ignore_motion = true;
     }
-    if !controls.overview && controls.stroke.is_none() && input.keys.just_pressed(KeyCode::KeyS) {
+    // A single input frame can commit E/B, switch cues, and strike, without
+    // an intervening render. Resolve that setup before accepting the gesture.
+    if controls.stroke.is_none() && (test_stroke || start_stroke) {
+        controls.resolve_aim(&mut clearance, &session, &table.sim, &settings);
+        if controls.blocked() {
+            return;
+        }
+    }
+    if !controls.overview && controls.stroke.is_none() && start_stroke {
         controls.stroke = Some(Stroke::default());
     }
     let stroking = input.keys.pressed(KeyCode::KeyS) || controls.stroke.is_some();
@@ -646,7 +817,7 @@ fn read_input(
     controls.fine = fine && !stroking;
     let cue = settings.cue();
     let speed_limit = settings.speed_limit(session.setup().cloth.max_speed_mps);
-    let tip = controls.tip;
+    let tip = controls.tip();
     let hit = controls.stroke.as_mut().and_then(|stroke| {
         if ignore_motion {
             stroke.advance(0., time.delta_secs(), cue, aim.stroke_scale)
@@ -659,7 +830,7 @@ fn read_input(
     let launch = if let Some(hit) = hit {
         let center = hit.launch(cue, profile, aim.natural_cps, speed_limit);
         Some((
-            center.speed_mps * tip.speed_factor(mass),
+            center.speed_mps * tip.speed_factor_for_cue(mass, cue.mass_kg()),
             center.transfer_ratio,
         ))
     } else if !stroking && test_stroke {
@@ -686,6 +857,7 @@ fn read_input(
         let shot = ShotCommand {
             direction: Point { x: dir.x, z: dir.z },
             speed_mps: speed,
+            elevation_rad: controls.cue_angle(),
             tip,
             squirt_scale: aim.squirt_scale,
         };
@@ -716,12 +888,15 @@ fn read_input(
                 controls.release_cue(replay, release_time);
             }
             controls.tip = CueTipOffset::CENTER;
+            controls.cue_angle = DEFAULT_ELEVATION_RAD;
+            controls.resolved = Some(controls.requested());
             info!(
-                "Strike practice={} cue={cue:?} hardness={} tip_hardness={:?} gain={:.5} speed_mps={speed:.4} x={:.3} z={:.3} tip=({:.3},{:.3})",
+                "Strike practice={} cue={cue:?} hardness={} tip_hardness={:?} gain={:.5} speed_mps={speed:.4} elevation_deg={:.2} x={:.3} z={:.3} tip=({:.3},{:.3})",
                 session.setup().practice.id,
                 impact.profile.hardness,
                 impact.profile.tip,
                 impact.transfer_ratio,
+                shot.elevation_rad.to_degrees(),
                 dir.x,
                 dir.z,
                 tip.side,
@@ -737,9 +912,13 @@ fn read_input(
 
 #[cfg(test)]
 mod tests {
+    mod clearance;
     use super::*;
 
     use crate::settings::{CueKind, CueProfile, CueSpeeds, TipHardness};
+
+    // Recorded mouse gestures and their expected speeds use a 1000 ct/s reference.
+    const REFERENCE_STROKE: &str = "(aim: (natural_cps: 1000.))";
 
     struct Player {
         app: App,
@@ -855,20 +1034,28 @@ mod tests {
             }
         }
 
-        fn equip(&mut self, cue: CueKind, hardness: u8, tip: TipHardness) {
+        fn load_profile(&mut self, profile: &str) {
             let path = std::env::temp_dir().join(format!(
                 "pool-profile-{}-{:?}.ron",
                 std::process::id(),
                 std::thread::current().id()
             ));
             let file = path.with_extension("player.ron");
-            std::fs::write(&file, format!(
-                "(cue: {cue:?}, cue_profiles: {{{cue:?}: (hardness: {hardness}, tip: {tip:?})}}, aim: (strike_volume: 0.))"
-            )).unwrap();
+            std::fs::write(&file, profile).unwrap();
             let settings = Settings::load(&path);
             std::fs::remove_file(file).unwrap();
-            assert_eq!(settings.profile(), CueProfile { hardness, tip });
+            assert!(!settings.save_failed);
             self.app.insert_resource(settings);
+        }
+
+        fn equip(&mut self, cue: CueKind, hardness: u8, tip: TipHardness) {
+            self.load_profile(&format!(
+                "(cue: {cue:?}, cue_profiles: {{{cue:?}: (hardness: {hardness}, tip: {tip:?})}}, aim: (natural_cps: 1000., strike_volume: 0.))"
+            ));
+            assert_eq!(
+                self.app.world().resource::<Settings>().profile(),
+                CueProfile { hardness, tip }
+            );
         }
 
         // Use the smallest standard rack for free rolls. The cue ball and
@@ -929,8 +1116,18 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_profile_uses_the_calibrated_natural_push() {
+        let mut player = Player::new();
+        let natural_cps = player.app.world().resource::<Settings>().aim().natural_cps;
+        assert_eq!(natural_cps, 1085.089);
+        player.push(natural_cps);
+        assert!((player.clip().impact.shot.speed_mps - 1.2).abs() < 1e-5);
+    }
+
+    #[test]
     fn four_short_position_shots_stop_at_distinct_distances_on_the_default_cloth() {
         let mut player = Player::position_play();
+        player.load_profile(REFERENCE_STROKE);
         for (cps, target) in [(253., 0.15), (342., 0.30), (423., 0.50), (499., 0.75)] {
             player.reset_layout();
             let start = player.ball("cue");
@@ -1331,6 +1528,7 @@ mod tests {
     #[test]
     fn same_frame_reversal_hits_once_before_physics_and_keeps_the_original_anchor() {
         let mut player = Player::new();
+        player.load_profile(REFERENCE_STROKE);
         let start = player.ball("cue");
         let address = player.cue_pose().unwrap();
         // Sum is zero. The second gesture is already past first contact.
@@ -1407,6 +1605,7 @@ mod tests {
     fn the_order_of_key_up_and_mouse_motion_decides_a_quick_release() {
         for hit_first in [true, false] {
             let mut player = Player::new();
+            player.load_profile(REFERENCE_STROKE);
             player.frame(&[KeyCode::KeyS], false, Vec2::Y * 16.);
             let motion = MouseMotion {
                 delta: -Vec2::Y * 16.,
@@ -1517,6 +1716,7 @@ mod tests {
     fn a_soft_shot_holds_past_settling_and_replay_obeys_the_recorded_release() {
         use KeyCode::*;
         let mut player = Player::new();
+        player.load_profile(REFERENCE_STROKE);
         let camera = |p: &Player| *p.app.world().get::<Transform>(p.camera).unwrap();
         let before = camera(&player);
         let address = player.cue_pose().unwrap();
@@ -1740,6 +1940,7 @@ mod tests {
     #[test]
     fn committed_tip_survives_cancelling_a_stroke_but_resets_on_accepted_shots() {
         let mut player = Player::new();
+        player.load_profile(REFERENCE_STROKE);
         player.frame(&[KeyCode::KeyE], false, Vec2::new(-96., 128.));
         player.frame(&[], false, Vec2::ZERO);
         let tip = player.controls().tip();
@@ -1813,13 +2014,19 @@ mod tests {
         let mut player = Player::new();
         player.frame(&[KeyCode::KeyE], false, Vec2::Y * 48.);
         player.frame(&[], false, Vec2::ZERO);
-        let saved = player.controls().tip();
+        let saved = player.controls().requested().tip;
         for interrupt in [KeyCode::KeyO, KeyCode::KeyM, KeyCode::F3] {
             player.frame(&[KeyCode::KeyE], false, Vec2::X * 80.);
             assert!(player.controls().adjusting_tip());
             player.key(interrupt);
             assert!(!player.controls().adjusting_tip());
-            assert_eq!(player.controls().tip(), saved);
+            // Shuffling can put a blocker behind the ball without changing
+            // the contact that was saved before the interruption.
+            assert_eq!(player.controls().requested().tip, saved);
+            assert_eq!(player.controls().tip().side, saved.side);
+            if interrupt != KeyCode::F3 {
+                assert_eq!(player.controls().tip(), saved);
+            }
             if player.controls().overview {
                 player.key(KeyCode::KeyO);
             }
@@ -1827,6 +2034,7 @@ mod tests {
                 player.key(KeyCode::Escape);
             }
         }
+        let displayed = player.controls().tip();
         player.frame(&[KeyCode::KeyE], false, Vec2::X * 80.);
         player
             .app
@@ -1836,7 +2044,8 @@ mod tests {
             .focused = false;
         player.frame(&[], false, Vec2::ZERO);
         assert!(!player.controls().engaged);
-        assert_eq!(player.controls().tip(), saved);
+        assert_eq!(player.controls().requested().tip, saved);
+        assert_eq!(player.controls().tip(), displayed);
     }
 
     #[test]
@@ -2615,15 +2824,201 @@ mod tests {
     }
 
     #[test]
+    fn b_drag_uses_a_locked_lens_and_commits_once_without_borrowing_the_break_cue() {
+        use KeyCode::*;
+        let mut p = Player::new();
+        let eye = *p.app.world().get::<Transform>(p.camera).unwrap();
+        let aim = (
+            p.controls().yaw,
+            p.controls().elevation,
+            p.controls().distance,
+        );
+        let original = p.controls().cue_angle();
+        let cue = |p: &Player| p.app.world().resource::<Settings>().cue();
+        p.frame(&[KeyB], false, Vec2::new(250., -100.));
+        let target = original + 20_f32.to_radians();
+        assert!(p.controls().adjusting_angle());
+        assert!((p.controls().cue_angle() - target).abs() < 1e-6);
+        assert!((p.cue_pose().unwrap().rotation.mul_vec3(Vec3::Y).y + target.sin()).abs() < 1e-6);
+        p.frame(&[KeyB, KeyE, KeyS, KeyT], false, Vec2::ZERO);
+        assert!(
+            !p.controls().adjusting_tip()
+                && p.controls().withdrawal().is_none()
+                && p.controls().last_shot.is_none()
+        );
+        p.frame(&[], false, Vec2::splat(900.));
+        assert!(!p.controls().adjusting_angle() && p.controls().cue_angle() == target);
+        assert_eq!(cue(&p), CueKind::Chinese);
+        assert_eq!(
+            aim,
+            (
+                p.controls().yaw,
+                p.controls().elevation,
+                p.controls().distance
+            )
+        );
+        assert_eq!(eye, *p.app.world().get::<Transform>(p.camera).unwrap());
+        p.frame(&[KeyB, ShiftLeft], false, Vec2::Y * 30.);
+        let scale = p.app.world().resource::<Settings>().aim().fine_scale;
+        assert!((p.controls().cue_angle() - (target - 6_f32.to_radians() * scale)).abs() < 1e-6);
+        p.key(Escape);
+        assert!(p.controls().engaged && p.controls().cue_angle() == target);
+        p.frame(&[KeyB], false, -Vec2::Y * 900.);
+        assert_eq!(p.controls().cue_angle(), MAX_ELEVATION_RAD);
+        p.key(KeyO);
+        p.key(KeyO);
+        assert_eq!(p.controls().cue_angle(), target);
+        p.frame(&[KeyB], false, Vec2::Y * 900.);
+        assert_eq!(p.controls().cue_angle(), original);
+        p.key(Escape);
+        p.app
+            .world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Right);
+        p.key(KeyB);
+        p.app
+            .world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Right);
+        p.frame(&[], false, Vec2::ZERO);
+        assert_eq!(p.controls().cue_angle(), original);
+        assert_eq!(cue(&p), CueKind::Chinese);
+    }
+
+    #[test]
+    fn holding_b_is_not_a_tap_and_interruptions_discard_only_the_preview() {
+        use KeyCode::*;
+        let mut p = Player::new();
+        let cue = |p: &Player| p.app.world().resource::<Settings>().cue();
+        p.key(KeyB);
+        for _ in 0..14 {
+            p.held_motion(Vec2::ZERO);
+        }
+        p.frame(&[], false, Vec2::ZERO);
+        assert_eq!(cue(&p), CueKind::Chinese);
+        p.frame(&[KeyB], false, Vec2::new(2., -2.));
+        p.frame(&[], false, Vec2::ZERO);
+        assert_eq!(cue(&p), CueKind::Break);
+        p.frame(&[KeyB], false, -Vec2::Y * 75.);
+        p.frame(&[], false, Vec2::ZERO);
+        let stored = p.controls().cue_angle();
+        assert!(stored > DEFAULT_ELEVATION_RAD);
+        assert_eq!(cue(&p), CueKind::Break);
+        p.frame(&[KeyB], false, Vec2::Y * 40.);
+        p.key(F2);
+        assert!(!p.controls().adjusting_angle() && p.controls().cue_angle() == stored);
+        p.key(Escape);
+        p.frame(&[KeyB], false, Vec2::Y * 40.);
+        p.app
+            .world_mut()
+            .get_mut::<Window>(p.window)
+            .unwrap()
+            .focused = false;
+        p.frame(&[], false, Vec2::ZERO);
+        assert!(!p.controls().engaged && p.controls().cue_angle() == stored);
+        assert_eq!(cue(&p), CueKind::Break);
+    }
+
+    #[test]
+    fn jump_cue_manual_and_test_shots_consume_the_angle_only_after_contact() {
+        use KeyCode::*;
+        for manual in [false, true] {
+            let mut p = Player::position_play();
+            p.equip(CueKind::Jump, 9, TipHardness::Hard);
+            p.frame(&[KeyE], false, Vec2::new(24., -10.));
+            p.frame(&[], false, Vec2::ZERO);
+            let tip = p.controls().tip();
+            p.frame(&[KeyB], false, Vec2::NEG_Y * 135.);
+            p.frame(&[], false, Vec2::ZERO);
+            let angle = p.controls().cue_angle();
+            p.frame(&[KeyS], false, Vec2::Y * 20.);
+            p.frame(&[], false, Vec2::ZERO);
+            assert_eq!(p.controls().cue_angle(), angle);
+            assert_eq!(p.controls().tip(), tip);
+            if manual {
+                p.push(2000.);
+            } else {
+                p.frame(&[ShiftLeft, KeyT], false, Vec2::ZERO);
+            }
+            let shot = p.controls().last_shot.unwrap();
+            assert_eq!(shot.elevation_rad, angle);
+            assert_eq!(shot.tip, tip);
+            assert_eq!(p.controls().cue_angle(), DEFAULT_ELEVATION_RAD);
+            assert_eq!(p.controls().tip(), CueTipOffset::CENTER);
+            assert_eq!(p.clip().impact.shot, shot);
+            assert_eq!(p.clip().impact.cue, CueKind::Jump);
+            assert!(p.clip().launch_speed_mps < shot.speed_mps);
+            p.frame(&[], false, Vec2::ZERO);
+            p.settle();
+            let report = p.app.world().resource::<Session>().last_report().unwrap();
+            assert_eq!(p.clip().contacts, report.impacts);
+            let clip = p.clip();
+            let peak = clip
+                .pose("cue", clip.strike_time() + 0.1)
+                .unwrap()
+                .position
+                .y;
+            let start = clip.pose("cue", 0.).unwrap().position.y;
+            assert!(peak - start > 0.035, "{manual} {peak} {start}");
+            assert_eq!(report.launch_speed_mps, clip.launch_speed_mps);
+        }
+    }
+
+    #[test]
+    fn replayed_landings_only_sound_once_on_forward_crossings() {
+        use KeyCode::*;
+        let mut p = Player::position_play();
+        p.frame(&[KeyB], false, Vec2::NEG_Y * 130.);
+        p.frame(&[ShiftLeft, KeyT], false, Vec2::ZERO);
+        p.settle();
+        let hit = p
+            .clip()
+            .contacts
+            .iter()
+            .find(|e| e.kind == billiards_sim::ImpactKind::Bed)
+            .unwrap();
+        let at = p.clip().strike_time() + hit.time_secs();
+        let sounds = |p: &mut Player| {
+            p.app
+                .world_mut()
+                .resource_mut::<Messages<TableImpact>>()
+                .drain()
+                .filter(|e| e.0.kind == billiards_sim::ImpactKind::Bed)
+                .count()
+        };
+        assert!(sounds(&mut p) > 0);
+        p.key(KeyR);
+        let before = |p: &mut Player| {
+            let mut replay = p.app.world_mut().resource_mut::<Replay>();
+            let player = replay.player.as_mut().unwrap();
+            player.time = at - 0.001;
+            player.paused = false;
+        };
+        before(&mut p);
+        p.frame(&[], false, Vec2::ZERO);
+        assert_eq!(sounds(&mut p), 1);
+        p.frame(&[], false, Vec2::ZERO);
+        assert_eq!(sounds(&mut p), 0);
+        for key in [ArrowRight, ArrowLeft, Home, Space] {
+            before(&mut p);
+            p.key(key);
+            assert_eq!(sounds(&mut p), 0);
+        }
+    }
+
+    #[test]
     fn b_borrows_the_break_cue_for_one_successful_stroke_and_replays_it() {
         use KeyCode::*;
         let mut player = Player::new();
         let cue = |p: &Player| p.app.world().resource::<Settings>().cue();
         player.key(KeyB);
+        player.frame(&[], false, Vec2::ZERO);
         assert_eq!(cue(&player), CueKind::Break);
         player.key(KeyB);
+        player.frame(&[], false, Vec2::ZERO);
         assert_eq!(cue(&player), CueKind::Chinese);
         player.key(KeyB);
+        player.frame(&[], false, Vec2::ZERO);
         player.frame(&[KeyS], false, Vec2::Y * 400.);
         assert_eq!(player.controls().withdrawal(), Some(0.55));
         player.frame(&[], false, Vec2::ZERO);

@@ -2,6 +2,8 @@
 (
     id: "chinese-cloth",
     slide_friction: 0.20,
+    bed_restitution: 0.60,         // 球落到台呢时的竖直回弹速度比
+    bed_friction: 0.20,            // 球与台面短暂碰撞时的摩擦系数
     roll_friction: 0.009,           // 越大，纯滚动距离越短
     spin_decel_rad_s2: 10.9,         // 侧旋衰减，rad/s²
     ball_restitution: 0.96,

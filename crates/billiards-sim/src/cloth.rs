@@ -2,7 +2,7 @@ use bevy::prelude::*;
 use bevy_rapier3d::prelude::Velocity;
 use billiards_domain::ClothSpec;
 
-const G: f32 = 9.81;
+const G: f32 = super::GRAVITY;
 
 /// Apply cloth traction at the contact point of a homogeneous sphere (I = 2mR²/5).
 /// Only the elapsed part of a tick spent sliding receives sliding friction.
@@ -77,6 +77,8 @@ mod tests {
     #[test]
     fn vertical_spin_survives_rolling_and_decays_to_rest_in_either_direction() {
         let cloth = ClothSpec {
+            bed_restitution: 0.6,
+            bed_friction: 0.2,
             id: "test".into(),
             slide_friction: 0.2,
             roll_friction: 0.01,

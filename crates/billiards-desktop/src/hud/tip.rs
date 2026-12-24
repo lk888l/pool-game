@@ -56,6 +56,7 @@ pub(super) fn spawn(p: &mut ChildSpawnerCommands, ivory: Handle<Image>) {
         position_type: PositionType::Absolute,
         ..default()
     };
+    elevation_guide(p, ivory.clone());
     p.spawn((
         Dial,
         Node {
@@ -116,6 +117,7 @@ pub fn update_tip(
     marker: Single<(&mut Node, &mut UiTransform), With<Marker>>,
 ) {
     let visible = controls.engaged
+        && !controls.adjusting_angle()
         && replay.player.is_none()
         && controls.observer.is_none()
         && !controls.overview
@@ -155,4 +157,112 @@ pub fn update_tip(
         tip.side * size * 0.5,
         -tip.height * size * 0.5,
     )));
+}
+
+// A side view remains readable even when looking directly along the shaft.
+#[derive(Component)]
+pub struct ElevationGuide;
+#[derive(Component)]
+pub struct ElevationPart(f32);
+
+fn elevation_guide(p: &mut ChildSpawnerCommands, ivory: Handle<Image>) {
+    let center = Vec2::new(155., 116.);
+    let rect = |offset: Vec2, width: f32, height: f32| Node {
+        position_type: PositionType::Absolute,
+        left: px(center.x + offset.x - width * 0.5),
+        top: px(center.y + offset.y - height * 0.5),
+        width: px(width),
+        height: px(height),
+        ..default()
+    };
+    p.spawn((
+        ElevationGuide,
+        Node {
+            display: Display::None,
+            position_type: PositionType::Absolute,
+            top: percent(100),
+            margin: UiRect::top(px(12)),
+            right: px(0),
+            width: px(198),
+            height: px(154),
+            border_radius: BorderRadius::all(px(10)),
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.025, 0.055, 0.065, 0.9)),
+    ))
+    .with_children(|p| {
+        let gold = ink(244, 198, 114);
+        p.spawn((
+            rect(Vec2::new(-56., 20.), 164., 2.),
+            BackgroundColor(ink(103, 181, 150)),
+        ));
+        for degrees in (0..=65).step_by(5) {
+            let rotation = Rot2::degrees(degrees as f32);
+            let major = degrees % 15 == 0;
+            p.spawn((
+                rect(
+                    rotation * Vec2::new(-116., 0.),
+                    if major { 10. } else { 4. },
+                    1.5,
+                ),
+                UiTransform::from_rotation(rotation),
+                BackgroundColor(if major {
+                    Color::WHITE
+                } else {
+                    ink(133, 158, 155)
+                }),
+            ));
+        }
+        p.spawn((
+            Node {
+                border_radius: BorderRadius::MAX,
+                ..rect(Vec2::ZERO, 38., 38.)
+            },
+            ImageNode::new(ivory),
+        ));
+        for (offset, w, h, color) in [
+            (44., 80., 5., gold),
+            (4., 6., 5., ink(106, 194, 191)),
+            (0., 7., 7., ink(218, 54, 51)),
+        ] {
+            p.spawn((
+                ElevationPart(offset),
+                Node {
+                    border_radius: BorderRadius::MAX,
+                    ..rect(Vec2::ZERO, w, h)
+                },
+                BackgroundColor(color),
+            ));
+        }
+    });
+}
+
+pub fn update_elevation(
+    controls: Res<Controls>,
+    mut guide: Single<&mut Node, With<ElevationGuide>>,
+    mut parts: Query<(&ElevationPart, &mut UiTransform)>,
+) {
+    let display = if controls.adjusting_angle() {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    if guide.display != display {
+        guide.display = display;
+    }
+    if display == Display::None {
+        return;
+    }
+    let rotation = Rot2::radians(controls.cue_angle());
+    let tip = controls.tip();
+    let depth = (1. - tip.side.powi(2) - tip.height.powi(2)).sqrt();
+    let contact = Vec2::new(-depth, -tip.height) * 19.;
+    for (part, mut transform) in &mut parts {
+        let at = rotation * (contact - Vec2::X * part.0);
+        transform.set_if_neq(UiTransform {
+            rotation,
+            translation: Val2::px(at.x, at.y),
+            ..default()
+        });
+    }
 }

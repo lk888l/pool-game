@@ -15,6 +15,14 @@ pub struct SurfaceMesh {
 }
 
 impl SurfaceMesh {
+    pub(crate) fn triangles(&self) -> impl Iterator<Item = [Vec3; 3]> + '_ {
+        self.positions
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|t| t.map(Vec3::from))
+    }
+
     /// Bake the drop-off in light from the mouth down into a stationary cavity.
     pub fn shade_well(&mut self, top: f32, lip: f32, bottom: f32) {
         self.shade_by_height(|y| {

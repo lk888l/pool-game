@@ -143,6 +143,7 @@ fn skipping_residual_side_preserves_the_shot_and_adjudicates_exactly_once() {
     let shot = ShotCommand {
         direction: Point::new(-1., 0.),
         speed_mps: 0.6,
+        elevation_rad: billiards_domain::DEFAULT_ELEVATION_RAD,
         tip: CueTipOffset {
             side: 0.48,
             height: -0.12,
@@ -673,6 +674,15 @@ fn tuning_preserves_the_layout_and_only_changes_following_strokes() {
         "2 m/s bank with default rail: {in_default:.3} -> {out_default:.3} m/s, path {:.3} m",
         second.cue_path_m
     );
+    let hit = second
+        .impacts
+        .iter()
+        .find(|hit| hit.ball == "white" && matches!(hit.kind, billiards_sim::ImpactKind::Cushion))
+        .unwrap();
+    assert_eq!(
+        [in_default, out_default],
+        [hit.incoming.length(), hit.outgoing.length()]
+    );
     assert_eq!(in_soft, in_default);
     assert!(0.0 < out_soft && out_soft < out_default && out_default < in_default);
     assert!(first.cue_path_m < second.cue_path_m);
@@ -725,6 +735,10 @@ fn reracking_after_a_break_repeats_the_same_motion_including_banks() {
                         b.angular_velocity,
                         b.rotation,
                         b.pocketed,
+                        b.out_of_bounds,
+                        b.height,
+                        b.vertical_speed,
+                        b.support,
                     )
                 })
                 .collect::<Vec<_>>();
@@ -760,22 +774,10 @@ fn reracking_after_a_break_repeats_the_same_motion_including_banks() {
 fn breaking_a_tight_rack_transfers_energy_across_the_table() {
     use std::collections::BTreeSet;
     let mut app = host(catalog(), TrainingRules, 1);
-    let radius = app
-        .world()
-        .resource::<Session>()
-        .setup()
-        .table
-        .ball_radius_m;
-    // Kinetic energy divided by m/2, including all three spin axes.
-    let energy = |sim: &SimState| {
-        sim.balls
-            .values()
-            .map(|b| {
-                b.velocity.dot(b.velocity)
-                    + 0.4 * radius.powi(2) * Vec3::from_array(b.angular_velocity).length_squared()
-            })
-            .sum::<f32>()
-    };
+    let table = app.world().resource::<Session>().setup().table.clone();
+    // Include gravitational potential, vertical motion and any contact
+    // spring still compressed across a step boundary.
+    let energy = |sim: &SimState| 2. * sim.mechanical_energy_j(&table) as f32 / table.ball_mass_kg;
     for (speed, angle) in [
         (4.5, 0_f32),
         (8.5, 0.),
@@ -948,7 +950,12 @@ fn full_power_breaks_hit_every_rack_and_settle_before_the_next_rerack() {
         let shot = shoot(&mut app, speed);
         assert!(!app.world_mut().resource_mut::<Session>().rerack(Rack::Four));
         app.update();
-        assert!(app.world().resource::<SimState>().balls["cue"].velocity.x > speed - 0.2);
+        let setup = app.world().resource::<Session>().setup();
+        let launch =
+            billiards_sim::launch_velocity(shot, setup.table.ball_radius_m, &setup.cloth).unwrap();
+        let cue = &app.world().resource::<SimState>().balls["cue"];
+        assert!((cue.velocity.x - launch.linear.x).abs() < 1e-4);
+        assert!(cue.vertical_speed > 0. && cue.height > 0.);
         let report = finish_shot(&mut app);
         assert_eq!(report.command, shot);
         let contacts = report
@@ -975,4 +982,78 @@ fn full_power_breaks_hit_every_rack_and_settle_before_the_next_rerack() {
                 && b.position.z.abs() < 0.72
         }));
     }
+}
+
+#[test]
+fn flying_off_the_table_respawns_only_the_cue_and_never_awards_a_pot() {
+    let run = |steps| {
+        let mut app = host(catalog(), TrainingRules, steps);
+        assert!(place(&mut app, "cue", Point::new(0.4, 0.335)));
+        let shot = ShotCommand {
+            elevation_rad: 30_f32.to_radians(),
+            ..ShotCommand::centered(Point::new(0., 1.), 4.5)
+        };
+        assert!(app.world_mut().resource_mut::<Session>().shoot(shot));
+        let report = finish_shot(&mut app);
+        assert!(matches!(report.facts.as_slice(),[out,settled]
+            if matches!(&out.kind,FactKind::OutOfBounds{ball} if ball=="cue") &&
+            matches!(settled.kind,FactKind::Settled)));
+        assert!(
+            report
+                .impacts
+                .windows(2)
+                .all(|hits| hits[0].time_secs() <= hits[1].time_secs())
+        );
+        assert_eq!(
+            app.world().resource::<Session>().phase(),
+            SessionPhase::Ready
+        );
+        let state = app.world().resource::<SimState>();
+        assert!(state.returns.is_empty() && !state.balls["cue"].removed());
+        let white = &state.balls["cue"];
+        assert!(white.height == 0. && white.speed() == 0.);
+        assert!(white.position.z.abs() < 0.6);
+        assert!(
+            app.world_mut()
+                .resource_mut::<Session>()
+                .shoot(ShotCommand::centered(Point::new(1., 0.), 0.25))
+        );
+        app.update();
+        assert!(app.world().resource::<SimState>().balls["cue"].speed() > 0.);
+        report
+    };
+    assert_eq!(run(1), run(9));
+}
+
+#[test]
+fn an_object_knocked_over_the_cushion_stays_available_for_placement() {
+    let mut app = host(catalog(), TrainingRules, 6);
+    assert!(place(&mut app, "cue", Point::new(0.4, -0.1)));
+    assert!(place(&mut app, "1", Point::new(0.4, 0.28)));
+    let shot = ShotCommand {
+        elevation_rad: 10_f32.to_radians(),
+        ..ShotCommand::centered(Point::new(0., 1.), 6.5)
+    };
+    assert!(app.world_mut().resource_mut::<Session>().shoot(shot));
+    let report = finish_shot(&mut app);
+    let target = &app.world().resource::<SimState>().balls["1"];
+    assert!(
+        target.out_of_bounds && !target.pocketed && target.speed() == 0.,
+        "{target:?}"
+    );
+    assert_eq!(
+        report
+            .facts
+            .iter()
+            .filter(|f| matches!(&f.kind,FactKind::OutOfBounds{ball} if ball=="1"))
+            .count(),
+        1
+    );
+    assert!(app.world().resource::<SimState>().poses("1").is_none());
+    assert!(place(&mut app, "1", Point::new(-0.5, 0.25)));
+    app.update();
+    let sim = app.world().resource::<SimState>();
+    assert!(!sim.balls["1"].removed());
+    assert_eq!(sim.balls["1"].height, 0.);
+    assert!(sim.poses("1").is_some());
 }

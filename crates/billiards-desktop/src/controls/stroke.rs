@@ -188,6 +188,11 @@ fn center_launch(
     if cue == CueKind::Break {
         speed += 6.5 * smooth((ratio - 1.1) / 0.9) * smooth((drive_draw - 0.10) / 0.30);
     }
+    // Preserve the existing hand calibration for standard cues. The
+    // lighter jump cue transfers less linear momentum at equal hand speed.
+    let reference_mass = 0.165;
+    speed *= (1. + reference_mass / billiards_domain::CUE_MASS_KG as f64)
+        / (1. + reference_mass / cue.mass_kg() as f64);
     let transfer = profile.transfer_ratio(cue, ratio);
     speed *= transfer;
     // Blend the identity into a flat ceiling over +/-10%. The neutral
@@ -342,6 +347,7 @@ mod tests {
             (CueKind::Snooker, [0.495, 1.194, 4.545]),
             (CueKind::American, [0.5, 1.2, 4.5]),
             (CueKind::Break, [0.485, 1.182, 11.18325]),
+            (CueKind::Jump, [0.40395972, 0.98449564, 3.8230414]),
         ] {
             let limit = crate::settings::CueSpeeds::default().limit(cue, 12.);
             let stock = preview_speeds(cue, cue.default_profile(), limit);
@@ -586,7 +592,7 @@ mod tests {
                     let mut prev = 0.;
                     // Reach the flat part above 110% of the highest limit
                     // even with the least efficient shaft/tip pair.
-                    for n in 0..=6000 {
+                    for n in 0..=7000 {
                         let v =
                             center_launch(cue, profile, n as f64 / 1000., 0.42, limit).speed_mps;
                         assert!(v >= prev && v <= limit, "{cue:?} {profile:?} {n} {limit}");

@@ -1,0 +1,358 @@
+use super::*;
+use billiards_domain::{DEFAULT_ELEVATION_RAD, nose_rows};
+use std::sync::OnceLock;
+
+fn deck() -> &'static Deck {
+    static DECK: OnceLock<Deck> = OnceLock::new();
+    DECK.get_or_init(|| {
+        let table = ron::from_str(include_str!(
+            "../../../../../assets/tables/chinese-nine-foot.ron"
+        ))
+        .unwrap();
+        Deck::new(&table)
+    })
+}
+
+fn from_rail(kind: CueKind, distance: f32) -> Address {
+    let t = &deck().table;
+    Address {
+        origin: Vec3::new(
+            distance - t.length_m * 0.5,
+            t.height_m + t.ball_radius_m,
+            0.,
+        ),
+        direction: Vec3::X,
+        kind,
+        requested: CueAim {
+            tip: CueTipOffset::CENTER,
+            angle: DEFAULT_ELEVATION_RAD,
+        },
+    }
+}
+
+/// Independent side view at a straight cushion. Project the cloth profile
+/// onto the shaft normal and compare it with the taper at that depth.
+fn rail_gap(a: Address, aim: CueAim) -> f32 {
+    let t = &deck().table;
+    let line = CueLine::new(a.direction, t.ball_radius_m, aim.tip, a.kind, aim.angle);
+    let axis = line.axis.xy();
+    let up = Vec2::new(-axis.y, axis.x).normalize();
+    let apex = a.origin + line.apex(0.);
+    nose_rows(t.ball_radius_m)
+        .into_iter()
+        .filter_map(|(x, y)| {
+            let p = Vec3::new(-t.length_m * 0.5 - x, t.height_m + y, 0.) - apex;
+            let z = -p.xy().dot(axis) / axis.length_squared();
+            let r = crate::cue::shaft_radius_at(a.kind, z)?;
+            Some(-p.xy().dot(up) - r)
+        })
+        .fold(f32::INFINITY, f32::min)
+}
+
+#[test]
+fn straight_rail_keeps_centre_then_lifts_the_tip_at_seven_degrees() {
+    let d = deck();
+    for kind in CueKind::ALL {
+        let mut previous = from_rail(kind, 0.35).requested;
+        for distance in [
+            0.35,
+            0.24,
+            0.20,
+            0.16,
+            0.13,
+            0.11,
+            0.08,
+            0.04,
+            d.table.ball_radius_m,
+        ] {
+            let a = from_rail(kind, distance);
+            let aim = d.solve(a, &[]).unwrap();
+            let gap = rail_gap(a, aim);
+            assert!(aim.angle >= previous.angle && aim.tip.height >= previous.tip.height);
+            assert!(aim.tip.side == 0. && aim.tip.is_valid());
+            if distance == 0.35 {
+                assert_eq!(aim, a.requested);
+            } else if rail_gap(
+                a,
+                CueAim {
+                    angle: LIFT_LIMIT,
+                    ..a.requested
+                },
+            ) >= MARGIN
+            {
+                assert!((DEFAULT_ELEVATION_RAD..=LIFT_LIMIT).contains(&aim.angle));
+                if distance <= 0.20 {
+                    assert!(aim.angle > DEFAULT_ELEVATION_RAD);
+                }
+                assert_eq!(aim.tip, CueTipOffset::CENTER);
+            } else {
+                assert_eq!(aim.angle, LIFT_LIMIT);
+                assert!(aim.tip.height > 0.);
+            }
+            assert!(gap > MARGIN - 0.00001, "{gap}");
+            if aim != a.requested {
+                assert!(gap < MARGIN + 0.00003, "{gap}");
+            }
+            if kind == CueKind::Chinese && distance == d.table.ball_radius_m {
+                assert!((aim.tip.height - 0.28).abs() < 0.01);
+            }
+            previous = aim;
+        }
+    }
+}
+
+#[test]
+fn turning_away_from_a_straight_rail_brings_the_contact_down_continuously() {
+    let d = deck();
+    let mut a = from_rail(CueKind::Chinese, 0.05);
+    let mut previous = d.solve(a, &[]).unwrap();
+    for degrees in 0..=78 {
+        let (sin, cos) = (degrees as f32).to_radians().sin_cos();
+        a.direction = Vec3::new(cos, 0., sin);
+        let aim = d.solve(a, &[]).unwrap();
+        let gap = rail_gap(a, aim);
+        assert!(gap > MARGIN - 0.00001, "{degrees}°, {aim:?}, {gap}");
+        if aim != a.requested {
+            assert!(gap < MARGIN + 0.00003, "{degrees}°, {aim:?}, {gap}");
+        }
+        assert!(aim.tip.height <= previous.tip.height && aim.angle <= previous.angle);
+        previous = aim;
+    }
+    assert_eq!(previous, a.requested);
+}
+
+#[test]
+fn a_low_contact_can_pass_between_the_rail_and_a_grazing_ball_before_seven_degrees() {
+    let d = deck();
+    let mut a = from_rail(CueKind::Chinese, 0.36);
+    a.requested.tip.height = -0.45;
+    let grazing = [a.origin + Vec3::new(-0.095, 0., 0.03365)];
+    let rail = d.solve(a, &[]).unwrap();
+    assert!(rail.angle > a.requested.angle && rail.angle < LIFT_LIMIT);
+    assert_eq!(d.blocking_ball(a, &grazing, rail), None);
+    // At 7° the low shaft is closer to the side ball's equator. Checking
+    // only the far endpoint of this stage would unnecessarily lose the draw.
+    assert!(
+        d.blocking_ball(
+            a,
+            &grazing,
+            CueAim {
+                angle: LIFT_LIMIT,
+                ..rail
+            }
+        )
+        .is_some()
+    );
+    assert_eq!(d.solve(a, &grazing), Some(rail));
+}
+
+#[test]
+fn a_nearby_ball_can_exhaust_the_follow_limit_without_consuming_english() {
+    let d = deck();
+    let r = d.table.ball_radius_m;
+    for kind in CueKind::ALL {
+        let mut a = from_rail(kind, 1.);
+        let behind = |distance| [a.origin - Vec3::X * distance];
+        let middle = d.solve(a, &behind(0.21)).unwrap();
+        assert_eq!(middle.angle, LIFT_LIMIT);
+        assert!((0.1..0.4).contains(&middle.tip.height));
+        let touching = behind(2. * r);
+        let close = d.solve(a, &touching).unwrap();
+        assert_eq!(close.tip.height, CueTipOffset::MAX_RADIUS);
+        assert!((14.9..15.7).contains(&close.angle.to_degrees()));
+        for side in [-0.5, -0.3, 0.3, 0.5] {
+            a.requested.tip.side = side;
+            let aim = d.solve(a, &touching).unwrap();
+            assert_eq!(aim.tip.side, side);
+            assert!(aim.tip.is_valid() && (aim.tip.side.hypot(aim.tip.height) - 0.5).abs() < 1e-6);
+            assert!(aim.angle > LIFT_LIMIT);
+            assert_eq!(d.solve(a, &[]), Some(a.requested));
+        }
+    }
+}
+
+#[test]
+fn aiming_across_an_open_mouth_clears_the_jaws_but_respects_the_rear_lip() {
+    let d = deck();
+    let t = &d.table;
+    let mut a = from_rail(CueKind::Chinese, t.ball_radius_m);
+    let direct = d.solve(a, &[]).unwrap();
+    a.origin.x = 0.;
+    a.origin.z = -t.width_m * 0.5 + t.ball_radius_m;
+    a.direction = Vec3::Z;
+    let side = d.solve(a, &[]).unwrap();
+    assert!((DEFAULT_ELEVATION_RAD..LIFT_LIMIT).contains(&side.angle));
+    assert!(side.angle > DEFAULT_ELEVATION_RAD);
+    assert_eq!(side.tip, CueTipOffset::CENTER);
+    // The identical distance to the nominal nose is quite different
+    // at a rounded jaw, and different again along the straight cushion.
+    a.origin.x = 0.065;
+    let jaw = d.solve(a, &[]).unwrap();
+    assert!(jaw.tip.height > side.tip.height && jaw.tip.height < direct.tip.height);
+    a.origin.x = -t.length_m * 0.5 + t.ball_radius_m;
+    a.direction = (Vec3::X + Vec3::Z).normalize();
+    let corner = d.solve(a, &[]).unwrap();
+    assert!(corner.tip.height < direct.tip.height);
+    assert!(corner.angle > DEFAULT_ELEVATION_RAD);
+    for angle in [0.12_f32, 0.35, 0.785, 1.1, 1.4] {
+        a.direction = Vec3::new(angle.cos(), 0., angle.sin());
+        let aim = d.solve(a, &[]).unwrap();
+        assert!(d.clears_table(a, aim));
+        assert!(aim.tip.is_valid() && aim.angle <= LIFT_LIMIT);
+    }
+}
+
+#[test]
+fn every_mouth_and_both_jaws_clear_the_full_surface_without_tangent_plane_pruning() {
+    use bevy_rapier3d::parry::query::PointQuery;
+    let d = deck();
+    for pocket in d.table.geometry().pockets {
+        let middle = (pocket.mouth[0] + pocket.mouth[1]) * 0.5;
+        let p = middle - pocket.outward * 0.055;
+        let inward = Vec3::new(-pocket.outward.x, 0., -pocket.outward.z);
+        for (kind, degrees) in CueKind::ALL.into_iter().zip([0_f32, -28., 28., -42., 42.]) {
+            let mut a = from_rail(kind, 1.);
+            a.origin.x = p.x;
+            a.origin.z = p.z;
+            a.direction = Quat::from_rotation_y(degrees.to_radians()) * inward;
+            let aim = d.solve(a, &[]).unwrap();
+            // The distance to a triangle along a straight segment is convex.
+            // Subtracting the taper's linear radius preserves convexity. The
+            // resulting row of spheres encloses every cross-section.
+            let mut gap = f32::INFINITY;
+            for s in d.sweeps(a, aim) {
+                let b = s.bounds();
+                let query = BvhNode::leaf(Aabb::new(b.mins - 0.001, b.maxs + 0.001), 0);
+                for id in d.index.leaves(|node| node.intersects(&query)) {
+                    let tri = &d.triangles[id as usize];
+                    let distance = |t| {
+                        tri.distance_to_local_point(s.start.lerp(s.end, t), true)
+                            - s.piece.radius.lerp(s.piece.bottom, t)
+                    };
+                    let (mut lo, mut hi) = (0., 1.);
+                    for _ in 0..24 {
+                        let third = (hi - lo) / 3.;
+                        if distance(lo + third) < distance(hi - third) {
+                            hi -= third;
+                        } else {
+                            lo += third;
+                        }
+                    }
+                    gap = gap.min(distance((lo + hi) * 0.5));
+                }
+            }
+            assert!(
+                gap >= MARGIN - 0.000001,
+                "{:?} {degrees}° {aim:?} {gap}",
+                pocket.id
+            );
+            if aim != a.requested {
+                assert!(
+                    gap < MARGIN + 0.00003,
+                    "{:?} {degrees}° {aim:?} {gap}",
+                    pocket.id
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_low_tip_clears_the_cloth_by_the_same_margin_as_the_rail() {
+    let d = deck();
+    for kind in CueKind::ALL {
+        let mut a = from_rail(kind, 1.);
+        a.requested.tip.height = -CueTipOffset::MAX_RADIUS;
+        assert_eq!(d.solve(a, &[]), Some(a.requested));
+        // Lower the fixture enough to exercise the bed in isolation. Even
+        // maximum draw on the standard 57.15 mm ball normally clears it.
+        a.origin.y -= 0.008;
+        let gap = |aim| {
+            d.sweeps(a, aim)
+                .map(|s| s.local_support_point(Vec3::NEG_Y).y - d.table.height_m)
+                .fold(f32::INFINITY, f32::min)
+        };
+        assert!(gap(a.requested) < 0.);
+        let aim = d.solve(a, &[]).unwrap();
+        assert!(
+            (gap(aim) - MARGIN).abs() < 0.00002,
+            "{kind:?} {aim:?} {}",
+            gap(aim)
+        );
+    }
+}
+
+#[test]
+fn the_swept_volume_reaches_the_bumper_at_full_draw_plus_the_address_gap() {
+    let d = deck();
+    for kind in CueKind::ALL {
+        let a = from_rail(kind, 1.);
+        let pieces = sections(kind);
+        let (last, shaft) = pieces.split_last().unwrap();
+        assert!(shaft.iter().all(|p| p.bottom >= p.radius));
+        assert!(last.radius >= last.bottom);
+        let r = d.table.ball_radius_m;
+        let line = CueLine::new(a.direction, r, a.requested.tip, kind, a.requested.angle);
+        let butt = a.origin + line.apex(-last.end - kind.backswing_m() - ADDRESS_GAP_M);
+        // A synthetic elevated obstacle just beyond the bumper isolates
+        // the very last millimetre of the sweep from the rest of the cue.
+        let at = |offset| [butt - line.axis * (r + offset)];
+        assert!(d.blocking_ball(a, &at(-0.001), a.requested).is_some());
+        assert!(d.blocking_ball(a, &at(0.001), a.requested).is_none());
+        let front = a.origin + Vec3::X * (2. * r);
+        assert_eq!(d.solve(a, &[front]), Some(a.requested));
+    }
+}
+
+#[test]
+fn hand_elevation_and_side_are_preserved_and_unreachable_contacts_fail_closed() {
+    let d = deck();
+    let mut a = from_rail(CueKind::Chinese, d.table.ball_radius_m);
+    a.requested = CueAim {
+        tip: CueTipOffset {
+            side: 0.2,
+            height: -0.3,
+        },
+        angle: 12_f32.to_radians(),
+    };
+    let raised = d.solve(a, &[]).unwrap();
+    assert_eq!(raised.angle, a.requested.angle);
+    assert_eq!(raised.tip.side, a.requested.tip.side);
+    assert!(raised.tip.height > 0.);
+    a.direction = Vec3::NEG_X;
+    assert_eq!(d.solve(a, &[]), Some(a.requested));
+    // A forced overlap with a synthetic blocker exercises the no-solution path.
+    assert_eq!(d.solve(a, &[a.origin]), None);
+}
+
+#[test]
+#[ignore = "release measurement for continuous aiming, including dense pocket geometry"]
+fn clearance_rotation_cost() {
+    let d = deck();
+    let table = &d.table;
+    let r = table.ball_radius_m;
+    for (case, x, z) in [
+        ("open", 0., 0.),
+        ("rail", r - table.length_m * 0.5, 0.),
+        ("jaw", 0.065, r - table.width_m * 0.5),
+        ("corner", r - table.length_m * 0.5, r - table.width_m * 0.5),
+    ] {
+        let mut samples = vec![];
+        let mut a = from_rail(CueKind::Chinese, 1.);
+        a.origin.x = x;
+        a.origin.z = z;
+        for i in 0..720 {
+            let (sin, cos) = (std::f32::consts::TAU * i as f32 / 720.).sin_cos();
+            a.direction = Vec3::new(cos, 0., sin);
+            let start = std::time::Instant::now();
+            let aim = d.solve(a, &[]).unwrap();
+            samples.push(start.elapsed().as_secs_f64() * 1e6);
+            assert!(aim.angle <= LIFT_LIMIT);
+        }
+        samples.sort_by(f64::total_cmp);
+        eprintln!(
+            "{case} median={:.1} p95={:.1} max={:.1} us",
+            samples[360], samples[684], samples[719]
+        );
+    }
+}

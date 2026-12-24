@@ -148,6 +148,14 @@ fn delivery_measurements(
     }
 }
 
+#[cfg(feature = "review-flight")]
+type VoiceFilter = (
+    Added<AudioPlayer<crate::strike_audio::StrikeSound>>,
+    With<crate::strike_audio::CueVoice>,
+);
+#[cfg(all(feature = "review-delivery",not(feature = "review-flight")))]
+type VoiceFilter = Added<AudioPlayer<crate::strike_audio::StrikeSound>>;
+
 // Capture the same PCM passed to Bevy. The review process itself is muted.
 #[cfg(feature = "review-delivery")]
 fn capture_impact(
@@ -158,7 +166,7 @@ fn capture_impact(
             &AudioPlayer<crate::strike_audio::StrikeSound>,
             &PlaybackSettings,
         ),
-        Added<AudioPlayer<crate::strike_audio::StrikeSound>>,
+        VoiceFilter,
     >,
 ) {
     for (source, settings) in &players {
@@ -197,7 +205,7 @@ fn profile_review(
     mut buttons: ResMut<ButtonInput<MouseButton>>,
     mut motion: ResMut<AccumulatedMouseMotion>,
     mut session: ResMut<Session>,
-    settings: Res<crate::settings::Settings>,
+    mut settings: ResMut<crate::settings::Settings>,
     replay: Res<crate::replay::Replay>,
     sim: Res<SimState>,
     cue: Single<&Transform, With<scene::Cue>>,
@@ -270,6 +278,8 @@ fn profile_review(
             })
         }
         14 => {
+            // Home reset the draft. The profile comparison uses a fixed 1000 ct/s reference.
+            settings.draft.as_mut().unwrap().aim.natural_cps = 1000.;
             assert_eq!(settings.profile(), profile);
             frame(&mut commands, &review, format!("profiles-panel-{take}"));
         }

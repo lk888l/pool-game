@@ -15,6 +15,7 @@ bevy = { workspace = true, features = [
     "pbr_multi_layer_material_textures",
     "bevy_gltf", "png", "zstd_rust", "bevy_audio",
 ] }
+bevy_rapier3d.workspace = true
 billiards-domain.workspace = true
 billiards-game.workspace = true
 billiards-sim.workspace = true

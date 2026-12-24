@@ -4,7 +4,10 @@ mod catalog;
 mod geometry;
 
 pub use catalog::{Catalog, CatalogError};
-pub use geometry::{Pocket, RailProfile, ShelfEdge, TableGeometry};
+pub use geometry::{
+    END_RAIL_RUN, Pocket, RailProfile, SIDE_RAIL_RUN, ShelfEdge, TableGeometry, nose_rows,
+    rail_height,
+};
 use serde::{Deserialize, Serialize};
 use std::ops::{Add, Mul, Sub};
 
@@ -94,12 +97,26 @@ fn impact_range() -> [f32; 2] {
     [2.0, 5.0]
 }
 
+fn bed_restitution() -> f32 {
+    0.60
+}
+
+fn bed_friction() -> f32 {
+    0.20
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ClothSpec {
     pub id: String,
     pub slide_friction: f32,
     pub roll_friction: f32,
+    /// Normal speed ratio on impact with the cloth-covered slate.
+    #[serde(default = "bed_restitution")]
+    pub bed_restitution: f32,
+    /// Grip during a short impact, separate from sustained cloth traction.
+    #[serde(default = "bed_friction")]
+    pub bed_friction: f32,
     #[serde(default = "spin_deceleration")]
     pub spin_decel_rad_s2: f32,
     pub ball_restitution: f32,
@@ -180,8 +197,10 @@ pub struct Setup {
     pub practice: PracticeSpec,
 }
 
-/// Rise of the butt per metre along the table, shared by the cue pose and strike.
+/// Rise of the butt per metre in the ordinary cue position.
 pub const CUE_SLOPE: f32 = 0.065;
+pub const DEFAULT_ELEVATION_RAD: f32 = 0.06490869; // atan(0.065)
+pub const MAX_ELEVATION_RAD: f32 = 65.0_f32.to_radians();
 
 /// Effective shaft and butt mass shared by shot calibration and cue recoil.
 pub const CUE_MASS_KG: f32 = 0.567;
@@ -209,7 +228,11 @@ impl CueTipOffset {
     /// At equal shaft speed, a larger lever arm sends more energy into rotation.
     /// Normalize to the existing centre-ball calibration. Fixed-speed shots bypass this.
     pub fn speed_factor(self, ball_mass_kg: f32) -> f32 {
-        let center = 1.0 + ball_mass_kg / CUE_MASS_KG;
+        self.speed_factor_for_cue(ball_mass_kg, CUE_MASS_KG)
+    }
+
+    pub fn speed_factor_for_cue(self, ball_mass_kg: f32, cue_mass_kg: f32) -> f32 {
+        let center = 1.0 + ball_mass_kg / cue_mass_kg;
         center / (center + 2.5 * (self.side * self.side + self.height * self.height))
     }
 }
@@ -218,8 +241,10 @@ impl CueTipOffset {
 pub struct ShotCommand {
     /// Horizontal shaft direction before squirt.
     pub direction: Point,
-    /// Actual initial ball speed on the cloth, after accounting for the tip offset.
+    /// Ball speed delivered along the shaft before the first slate reaction.
     pub speed_mps: f32,
+    /// Angle of the shaft above the cloth. Zero is useful for level-shot calibration.
+    pub elevation_rad: f32,
     pub tip: CueTipOffset,
     /// Scales the initial deflection angle only.
     pub squirt_scale: f32,
@@ -232,6 +257,7 @@ impl ShotCommand {
         Self {
             direction,
             speed_mps,
+            elevation_rad: DEFAULT_ELEVATION_RAD,
             tip: CueTipOffset::CENTER,
             squirt_scale: 1.0,
         }
@@ -243,6 +269,7 @@ impl ShotCommand {
             && length > f32::EPSILON
             && self.speed_mps.is_finite()
             && self.speed_mps > 0.0
+            && (0.0..=MAX_ELEVATION_RAD).contains(&self.elevation_rad)
             && self.tip.is_valid()
             && (0.0..=Self::MAX_SQUIRT_SCALE).contains(&self.squirt_scale)
     }
@@ -259,5 +286,6 @@ pub enum FactKind {
     BallContact { first: BallId, second: BallId },
     RailContact { ball: BallId, rail: RailId },
     Pocketed { ball: BallId, pocket: PocketId },
+    OutOfBounds { ball: BallId },
     Settled,
 }

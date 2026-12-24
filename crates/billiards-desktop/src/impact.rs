@@ -1,7 +1,7 @@
 //! Calibration of hand speed to ball speed, and the immutable response of a
 //! single strike. The simulator receives only the final, offset-adjusted shot.
 use bevy::prelude::Message;
-use billiards_domain::{CUE_MASS_KG, ShotCommand};
+use billiards_domain::ShotCommand;
 
 use crate::settings::{CueKind, CueProfile, TipHardness};
 
@@ -77,8 +77,8 @@ impl CueImpact {
     ) -> Self {
         // Undo both gains for the visual incident speed. Momentum lost to
         // the ball uses its actual speed. Fixed-speed commands have unit gain.
-        let ratio = mass / CUE_MASS_KG;
-        let center = shot.speed_mps / shot.tip.speed_factor(mass);
+        let ratio = mass / cue.mass_kg();
+        let center = shot.speed_mps / shot.tip.speed_factor_for_cue(mass, cue.mass_kg());
         let incident = center * (1. + ratio) / (1.73 * transfer_ratio);
         let impulse_ns = mass * shot.speed_mps;
         Self {
@@ -87,11 +87,11 @@ impl CueImpact {
             profile,
             transfer_ratio,
             impulse_ns,
-            residual_cue_mps: (incident - impulse_ns / CUE_MASS_KG).max(0.),
+            residual_cue_mps: (incident - impulse_ns / cue.mass_kg()).max(0.),
         }
     }
 
-    /// Mean horizontal contact force proxy, not a peak or a hand force.
+    /// Mean axial contact force proxy, not a peak or a hand force.
     pub fn mean_force_n(self) -> f32 {
         self.impulse_ns * 1000. / self.profile.tip.contact_time_ms()
     }

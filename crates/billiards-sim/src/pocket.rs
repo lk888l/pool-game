@@ -6,9 +6,9 @@ use bevy::prelude::*;
 use billiards_domain::{BallId, Pocket, Point, ShelfEdge, TableGeometry, TableSpec};
 use std::f32::consts::FRAC_PI_2;
 
-use super::{BallState, DT};
+use super::{BallState, DT, Step};
 
-const G: f32 = 9.81;
+const G: f32 = super::GRAVITY;
 const SUBSTEPS: usize = 4;
 const CAPACITY: usize = 6;
 // The compressible edge can support a ball resting a fraction of a millimetre
@@ -40,7 +40,77 @@ fn horizontal(point: Point) -> Vec3 {
     Vec3::new(point.x, 0., point.z)
 }
 
+pub(super) enum RimContact {
+    Capture,
+    Rebound {
+        at: f32,
+        p: Vec3,
+        before: Vec3,
+        after: Vec3,
+    },
+}
+
 impl PocketPath {
+    /// A flight can cross the entire opening. Only contact with the back
+    /// lining below the lip commits it to the bag. A strike on the top roll
+    /// can still send the ball back out. Scan both ends of the swept arc.
+    pub(super) fn rim(&self, start: Vec3, end: &mut Step) -> Option<RimContact> {
+        let r = self.ball_radius;
+        let lip = Self::lining_heights(r)[1];
+        let finish = end.pose.translation;
+        if start.y.min(finish.y) > lip + r
+            || (finish - self.center).xz().length() > self.radius + r + start.distance(finish)
+        {
+            return None;
+        }
+        let gap = |t: f32| {
+            let rel =
+                start.lerp(finish, t) - self.center + Vec3::Y * (0.5 * G * DT * DT * t * (1. - t));
+            let radial = rel.with_y(0.).normalize_or_zero();
+            let d = rel - (radial * self.radius + Vec3::Y * lip);
+            (d.length_squared() - r * r, d, radial)
+        };
+        let mut lo = 0.;
+        for i in 1..=8 {
+            let mut hi = i as f32 / 8.;
+            if gap(hi).0 > 0. {
+                lo = hi;
+                continue;
+            }
+            for _ in 0..12 {
+                let mid = (lo + hi) * 0.5;
+                if gap(mid).0 > 0. {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let (_, d, radial) = gap(hi);
+            let n = d.try_normalize()?;
+            let tail = DT * (1. - hi);
+            let before = end.v.linear + Vec3::Y * (G * tail);
+            if radial.dot(self.outward) < 0. || before.dot(n) >= 0. {
+                return None;
+            }
+            // A few millimetres of wrapping around the equator still
+            // deflect the ball down into the pocket.
+            if d.y <= 0.12 * r && d.dot(radial) < 0. {
+                return Some(RimContact::Capture);
+            }
+            let p = self.center + radial * self.radius + Vec3::Y * lip + n * r;
+            let after = before - n * (1.18 * before.dot(n));
+            end.pose.translation = p + after * tail - Vec3::Y * (0.5 * G * tail * tail);
+            end.v.linear = after - Vec3::Y * (G * tail);
+            return Some(RimContact::Rebound {
+                at: DT * hi,
+                p,
+                before,
+                after,
+            });
+        }
+        None
+    }
+
     pub fn new(table: &TableSpec, pocket: &Pocket) -> Self {
         let [a, b] = pocket.capture.map(horizontal);
         let center = (a + b) * 0.5;
@@ -62,7 +132,10 @@ impl PocketPath {
             neck_radius: 1.21 * r,
             along,
             across: Vec3::Z * outward.z.signum(),
-            straight: (table.width_m * 0.5 + 0.135 + 1.18 * r - neck.z.abs() - bend).max(0.),
+            straight: (table.width_m * 0.5 + billiards_domain::SIDE_RAIL_RUN + 1.18 * r
+                - neck.z.abs()
+                - bend)
+                .max(0.),
             bend,
         }
     }
@@ -269,22 +342,21 @@ pub struct ReturnedBall {
 }
 
 impl ReturnedBall {
-    /// A second ball on the cloth can still hit the exposed part of a
-    /// descending ball. Its centre cannot lift, so only the horizontal part
-    /// of the impulse acts on it. The ball in the pocket is free in 3D.
-    pub(super) fn meet_on_cloth(
+    /// The part of a descending ball above the slate is still solid. Resolve
+    /// the normal impulse in 3D so a following ball can rise off its shoulder.
+    pub(super) fn meet_near_mouth(
         &mut self,
         path: &PocketPath,
         position: &mut Vec3,
         velocity: &mut Vec3,
-    ) -> bool {
+    ) -> Option<f32> {
         let d = 2. * path.ball_radius;
         let delta = self.pose.position - *position;
         if delta.length_squared() >= d * d || !matches!(self.motion, Motion::Falling) {
-            return false;
+            return None;
         }
-        // Resolve against the horizontal cross section at centre height.
-        // Projecting along the full normal here would throw a ball upwards.
+        // Separate horizontally at fixed elevation. Only an impulse can
+        // give the incoming ball gravitational potential.
         let plane = delta.with_y(0.);
         let radius = (d * d - delta.y * delta.y).max(0.).sqrt();
         let toward = plane.try_normalize().unwrap_or(path.outward);
@@ -292,13 +364,12 @@ impl ReturnedBall {
         let normal = (self.pose.position - *position) / d;
         let closing = (*velocity - self.velocity).dot(normal);
         if closing <= 0. {
-            return false;
+            return None;
         }
-        let horizontal = normal.with_y(0.);
-        let impulse = 1.78 * closing / (1. + horizontal.length_squared());
-        *velocity -= horizontal * impulse;
+        let impulse = 0.89 * closing;
+        *velocity -= normal * impulse;
         self.velocity += normal * impulse;
-        closing > 0.05
+        Some(impulse)
     }
 
     pub fn parked(&self) -> bool {
@@ -308,11 +379,11 @@ impl ReturnedBall {
     pub(super) fn enter(id: BallId, pocket: usize, ball: &BallState, path: &PocketPath) -> Self {
         let r = path.ball_radius;
         let previous = BallPose {
-            position: horizontal(ball.previous_position).with_y(r),
+            position: horizontal(ball.previous_position).with_y(r + ball.previous_height),
             rotation: Quat::from_array(ball.previous_rotation),
         };
         let pose = BallPose {
-            position: horizontal(ball.position).with_y(r),
+            position: horizontal(ball.position).with_y(r + ball.height),
             rotation: Quat::from_array(ball.rotation),
         };
         let mut returned = Self {
@@ -320,7 +391,7 @@ impl ReturnedBall {
             pocket,
             previous,
             pose,
-            velocity: horizontal(ball.velocity),
+            velocity: horizontal(ball.velocity).with_y(ball.vertical_speed),
             spin: Vec3::from_array(ball.angular_velocity),
             motion: Motion::Falling,
         };
@@ -683,6 +754,42 @@ mod tests {
     }
 
     #[test]
+    fn the_rear_lip_captures_low_balls_deflects_grazes_and_clears_high_arcs() {
+        for path in pockets() {
+            let r = path.ball_radius;
+            let lip = PocketPath::lining_heights(r)[1];
+            let fire = |rise: f32| {
+                let start = path.center
+                    + path.outward * (path.radius - r - 0.005)
+                    + Vec3::Y * (lip + rise * r);
+                let initial = path.outward * 6.;
+                let fall = Vec3::NEG_Y * G * DT;
+                let mut end = Step::new(
+                    Transform::from_translation(start + (initial + 0.5 * fall) * DT),
+                    bevy_rapier3d::prelude::Velocity::linear(initial + fall),
+                    crate::Support::Air,
+                );
+                path.rim(start, &mut end)
+            };
+            assert!(matches!(fire(0.), Some(RimContact::Capture)));
+            assert!(fire(1.1).is_none());
+            let Some(RimContact::Rebound {
+                at,
+                p,
+                before,
+                after,
+            }) = fire(0.6)
+            else {
+                panic!("a ball brushing the lip should deflect");
+            };
+            assert!((0.0..DT).contains(&at));
+            assert!(after.y > 0. && after.length() < before.length());
+            let edge = path.center + path.outward * path.radius + Vec3::Y * lip;
+            assert!((p.distance(edge) - r).abs() < 1e-6);
+        }
+    }
+
+    #[test]
     fn hard_shots_drop_after_hitting_the_back_of_the_pocket() {
         let dt = DT / SUBSTEPS as f32;
         for path in pockets().into_iter().take(2) {
@@ -843,9 +950,11 @@ mod tests {
                     let previous = at;
                     advance(&mut first, &[path]);
                     at += velocity * DT;
-                    hit |= first[0].meet_on_cloth(&path, &mut at, &mut velocity);
+                    hit |= first[0]
+                        .meet_near_mouth(&path, &mut at, &mut velocity)
+                        .is_some();
                     assert!(at.distance(previous) < 0.012);
-                    assert_eq!(at.y, path.ball_radius);
+                    assert!(at.y >= path.ball_radius);
                     assert!(at.distance(first[0].pose.position) >= 2. * path.ball_radius - 1e-6);
                 }
                 if path.outward.x == 0. && delay == 12 {
