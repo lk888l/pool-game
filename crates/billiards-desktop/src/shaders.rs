@@ -1,3 +1,5 @@
+mod rect_light;
+
 use bevy::{
     material::OpaqueRendererMethod,
     pbr::{ExtendedMaterial, MaterialExtension},
@@ -7,6 +9,7 @@ use bevy::{
     shader::ShaderRef,
 };
 
+pub type NetMaterial = ExtendedMaterial<StandardMaterial, NetExtension>;
 pub type BaizeMaterial = ExtendedMaterial<StandardMaterial, BaizeExtension>;
 pub type ResinBallMaterial = ExtendedMaterial<StandardMaterial, ResinBallExtension>;
 
@@ -16,9 +19,32 @@ pub struct BilliardsMaterialsPlugin;
 impl Plugin for BilliardsMaterialsPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins((
+            MaterialPlugin::<NetMaterial>::default(),
             MaterialPlugin::<BaizeMaterial>::default(),
             MaterialPlugin::<ResinBallMaterial>::default(),
-        ));
+        ))
+        .add_systems(
+            PreUpdate,
+            rect_light::prepare.run_if(resource_exists::<crate::hud::warmup::Warmup>),
+        );
+    }
+}
+
+/// The weave and its normals stay in the original mesh. Only a small
+/// list of balls touching this pocket changes during a drop or replay.
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
+pub struct NetExtension {
+    #[storage(100, read_only)]
+    pub contacts: Handle<ShaderBuffer>,
+}
+
+impl MaterialExtension for NetExtension {
+    fn vertex_shader() -> ShaderRef {
+        "shaders/pocket_net.wesl".into()
+    }
+
+    fn prepass_vertex_shader() -> ShaderRef {
+        Self::vertex_shader()
     }
 }
 
@@ -54,23 +80,36 @@ pub struct BaizeExtension {
     #[texture(103, dimension = "cube")]
     #[sampler(102)]
     pub room_diffuse: Handle<Image>,
+    #[texture(104)]
+    #[sampler(105)]
+    pub orm: Handle<Image>,
     #[storage(106, read_only)]
     pub scene: Handle<ShaderBuffer>,
 }
 
 impl BaizeExtension {
-    pub fn bed(scene: Handle<ShaderBuffer>, room_diffuse: Handle<Image>) -> Self {
+    pub fn bed(
+        scene: Handle<ShaderBuffer>,
+        room_diffuse: Handle<Image>,
+        orm: Handle<Image>,
+    ) -> Self {
         Self {
             scene,
             room_diffuse,
+            orm,
             params: BaizeParams::new(Vec4::new(0.28, 0.14, 0.12, 0.68), 1.0),
         }
     }
 
-    pub fn cushion(scene: Handle<ShaderBuffer>, room_diffuse: Handle<Image>) -> Self {
+    pub fn cushion(
+        scene: Handle<ShaderBuffer>,
+        room_diffuse: Handle<Image>,
+        orm: Handle<Image>,
+    ) -> Self {
         Self {
             scene,
             room_diffuse,
+            orm,
             params: BaizeParams::new(Vec4::new(0.22, 0.10, 0.10, 0.72), 0.7),
         }
     }

@@ -125,7 +125,13 @@ def prepare(source, work, binary="billiards-visual-review", *, vsync=False):
     entry, plugin_count = re.subn(
         r"\.run\(\);", ".add_plugins(visual_review::VisualReview)\n        .run();", entry
     )
-    entry = entry.replace("window.set_maximized(true);", "window.set_maximized(false);")
+    entry = entry.replace("window.set_maximized(true);", """window.set_maximized(false);
+    if std::env::var_os("BILLIARDS_QA_PRESENT").is_some() {
+        window.visible = true;
+        window.window_level = bevy::window::WindowLevel::Normal;
+        window.mode = bevy::window::WindowMode::BorderlessFullscreen(bevy::window::MonitorSelection::Current);
+        window.present_mode = bevy::window::PresentMode::AutoVsync;
+    }""")
     entry = re.sub(r"^[ \t]*present_mode:[^\n]*,\n", "", entry, flags=re.MULTILINE)
     settings = WINDOW_SETTINGS.replace("AutoNoVsync", "AutoVsync") if vsync else WINDOW_SETTINGS
     entry, window_count = re.subn(r"resolution: [^\n]+", settings, entry, count=1)
@@ -249,6 +255,8 @@ def clear_outputs(output, mode):
         names = ["perf.json", "frame-ms.csv"]
     elif mode == "bench16":
         names = ["perf-16.json", "frame-ms-16.csv"]
+    elif mode == "benchplay":
+        names = ["perf-play.json", "frame-ms-play.csv"]
     elif mode == "shots":
         names = ["shot-*.rgba", "shot-*.png"]
     elif mode in CLIPS:
@@ -272,46 +280,94 @@ def clear_outputs(output, mode):
             path.unlink()
 
 
-def summarize(output, log, full_table, *, vsync=False):
-    suffix = "-16" if full_table else ""
-    values = list(map(float, (output / f"frame-ms{suffix}.csv").read_text().splitlines()))
-    raw = values.copy()
-    values.sort()
+def read_trajectory(path):
+    """The flight recorder adds height, vertical speed, support and out-of-bounds."""
+    log = path.with_suffix(".log").read_text(encoding="utf-8", errors="replace")
+    stride = 16 * (55 if "QA spatial trajectory" in log else 45)
+    data = path.read_bytes()
+    if not data or len(data) % stride:
+        raise ValueError(f"Incomplete 16-ball trace: {path}")
+    return data, stride
+
+
+def frame_stats(series):
+    values = sorted(series)
     n = len(values)
+    if not n or values[0] <= 0 or not all(map(math.isfinite, values)):
+        raise ValueError("Invalid frame intervals")
+    over = {}
+    for hz, threshold in ((90, 11.11), (60, 16.67), (30, 33.33)):
+        count = sum(ms > threshold for ms in values)
+        over[str(hz)] = dict(ms=threshold, count=count, percent=round(100 * count / n, 4))
+    return dict(samples=n, average_fps=1000 * n / sum(values),
+                p50_ms=values[math.ceil(.50 * n) - 1], p95_ms=values[math.ceil(.95 * n) - 1],
+                p99_ms=values[math.ceil(.99 * n) - 1], max_ms=values[-1], over_budget=over)
+
+
+def summarize(output, log, mode, *, vsync=False, cycles=1, fullscreen=False):
+    suffix = {"bench": "", "bench16": "-16", "benchplay": "-play"}[mode]
+    raw = list(map(float, (output / f"frame-ms{suffix}.csv").read_text().splitlines()))
     adapter = re.search(r'AdapterInfo \{ name: "([^"]+)"', log)
     if not adapter:
         raise RuntimeError("missing adapter in renderer startup log")
     presentation = "AutoVsync" if vsync else "AutoNoVsync"
-    scenario = "16 balls, four 7.5s periods" if full_table else "pan/stroke/rolling"
+    scenario = {"bench": "pan/stroke/rolling", "bench16": "16 balls, four 7.5s periods",
+                "benchplay": "aim/pan/place/replay, four 7.5s periods"}[mode]
+    window = "borderless fullscreen" if fullscreen else "hidden window"
     summary = {
         "width": SIZE[0],
         "height": SIZE[1],
         "adapter": adapter.group(1),
-        "samples": n,
-        "p50_ms": values[math.ceil(.50 * n) - 1],
-        "p95_ms": values[math.ceil(.95 * n) - 1],
-        "p99_ms": values[math.ceil(.99 * n) - 1],
-        "average_fps": 1000 * n / sum(values),
+        **frame_stats(raw),
         "method": (
-            f"{presentation} hidden window, update-to-update wall time, 8s warmup plus 30s "
+            f"{presentation} {window}, update-to-update wall time, 8s warmup plus {cycles * 30}s "
             f"{scenario}. No screenshot readbacks during measurement."
         ),
     }
-    if full_table:
-        summary["periods"] = {}
+    if backend := re.search(r"backend: (\w+)", log):
+        summary["backend"] = backend[1]
+    if mapping := re.search(r"BILLIARDS_TONEMAP active=(\w+)", log):
+        summary["tonemap"] = mapping[1]
+    # One count after warmup and one after every 30-second cycle.
+    if pages := re.findall(r"\bfont_pages=(\d+)", log):
+        if len(pages) != cycles + 1:
+            raise ValueError(f"Incomplete font atlas measurements for {mode}")
+        summary["font_pages"] = list(map(int, pages))
+    if abs(sum(raw) - 30000 * cycles) > 2 * max(raw):
+        raise ValueError(f"Incomplete {mode} run")
+    if mode in ("bench16", "benchplay"):
         elapsed = 0.
-        periods = ["break", "spread", "overhead-break", "overhead-spread"]
+        periods = (["break", "spread", "overhead-break", "overhead-spread"] if mode == "bench16"
+                   else ["aim", "fast-pan", "placement", "pocket-replay"])
+        if mode == "benchplay":
+            onset = re.search(r"QA replay active at ([0-9.]+)", log)
+            if not onset:
+                raise ValueError("Missing replay timing")
+            summary["replay_start_s"] = float(onset[1])
+        groups = {p: [] for p in periods}
+        windows = [[] for _ in range(cycles)]
         for ms in raw:
-            key = periods[min(3, int(elapsed / 7500))]
+            period = min(4 * cycles - 1, int(elapsed / 7500))
+            groups[periods[period % 4]].append(ms)
+            windows[period // 4].append(ms)
             elapsed += ms
-            summary["periods"].setdefault(key, []).append(ms)
-        for key, series in summary["periods"].items():
-            summary["periods"][key] = {
-                "average_fps": 1000 * len(series) / sum(series),
-                "p95_ms": sorted(series)[math.ceil(.95 * len(series)) - 1],
+        summary["periods"] = {key: frame_stats(series) for key, series in groups.items()}
+        if mode == "bench16":
+            summary["views"] = {
+                "cue": frame_stats(groups["break"] + groups["spread"]),
+                "overhead": frame_stats(groups["overhead-break"] + groups["overhead-spread"]),
             }
+        else:
+            remaining = summary["replay_start_s"] * 1000.
+            for i, ms in enumerate(raw):
+                if remaining <= 0.:
+                    summary["active_replay"] = frame_stats(raw[i:])
+                    break
+                remaining -= ms
+        if cycles > 1:
+            summary["cycles"] = [frame_stats(series) for series in windows]
     (output / f"perf{suffix}.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print(summary, flush=True)
+    print(output.name, round(summary["average_fps"], 2), "FPS, P95", summary["p95_ms"], "ms", flush=True)
 
 
 def main():
@@ -320,23 +376,27 @@ def main():
     parser.add_argument("label", choices=["before", "after", "review", "control", "feel", "physics", "free", "spin", "racks", "stroke", "studio-before", "studio-after", "studio-test", "pockets", "pockets-test", "stroke-before", "stroke-after", "profiles", "flight", "clearance"])
     parser.add_argument(
         "--modes", nargs="+", default=MODES,
-        choices=(*MODES, "bench16", "break", "power", "follow", "opening", "repeat", "calibrate", "free", "racks", "spin", "spin-demo", "stroke", "switch", "replay", "resize", "delivery", "contact", "dry-run", "profiles", "flight", "clearance"),
+        choices=(*MODES, "bench16", "benchplay", "break", "power", "follow", "opening", "repeat", "calibrate", "free", "racks", "spin", "spin-demo", "stroke", "switch", "replay", "resize", "delivery", "contact", "dry-run", "profiles", "flight", "clearance"),
     )
     parser.add_argument("--keep-native", action="store_true", help="save unscaled, lossless PNG motion sequences")
     parser.add_argument("--quick-views", action="store_true", help="shorten pauses between stills during material development")
     parser.add_argument("--reuse-exe", action="store_true", help="rerun a previously prepared copy")
     parser.add_argument("--vsync", action="store_true", help="test game presentation in a separate <label>-vsync copy")
     parser.add_argument("--adapter", help="require a specific GPU name or substring")
-    parser.add_argument("--gt7", action="store_true", help="isolate GT7 captures and verify the actual mapping")
+    mapping_modes = parser.add_mutually_exclusive_group()
+    mapping_modes.add_argument("--gt7", action="store_true", help="compare Tony with GT7")
+    mapping_modes.add_argument("--same-gt7", action="store_true", help="require active GT7 in both versions")
     parser.add_argument("--mask", action="store_true", help="capture coverage from the existing GT7 review build")
     args = parser.parse_args()
+    if args.same_gt7:
+        os.environ["WGPU_BACKEND"] = "vulkan"
     if args.gt7 and args.label not in ("studio-before", "studio-after"):
         parser.error("--gt7 requires studio-before or studio-after")
     if args.mask:
         if not args.gt7 or args.label != "studio-after" or not set(args.modes) <= {"views", "free"}:
             parser.error("--mask requires --gt7 studio-after and --modes views and/or free")
         args.reuse_exe = True
-    root = TEMP / "gt7" if args.gt7 else TEMP
+    root = TEMP / "gt7" if args.gt7 else TEMP / "fps90" if args.same_gt7 else TEMP
     label = args.label + ("-vsync" if args.vsync else "")
     work = root / (label + "-workspace")
     output = root / ("studio-mask" if args.mask else label)
@@ -361,7 +421,7 @@ def main():
             shutil.copy2(ROOT / "target/release" / (binary + suffix), exe)
             shutil.copytree(src / "assets", work / "assets", dirs_exist_ok=True)
     for mode in args.modes:
-        mapping = None
+        mapping = "gt7" if args.same_gt7 else None
         if args.gt7:
             mapping = "before" if args.label == "studio-before" else ("mask" if args.mask else "gt7")
         run_pass(exe, output, mode, args.adapter, args.keep_native, args.quick_views,
@@ -373,7 +433,8 @@ def main():
                 raise RuntimeError(f"Opening trajectory changed in {name}")
 
 
-def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=False, monitor=None, *, vsync=False, mapping=None):
+def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=False, monitor=None, *,
+             vsync=False, mapping=None, cycles=1, fullscreen=False):
     work = exe.parent
     output.mkdir(parents=True, exist_ok=True)
     # C cycles save a profile. An earlier interrupted pass must not change initial settings.
@@ -383,10 +444,16 @@ def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=Fal
     env = dict(
         os.environ,
         BILLIARDS_QA_MODE=mode,
+        BILLIARDS_QA_CYCLES=str(cycles),
         BILLIARDS_QA_OUT=str(output),
         BEVY_ASSET_ROOT=str(work),
         RUST_LOG="warn,bevy_render::renderer=info,billiards_visual_review=info",
     )
+    env.pop("BILLIARDS_QA_PRESENT", None)
+    if fullscreen:
+        if not vsync or mode != "bench16":
+            raise ValueError("Fullscreen validation requires vsync bench16")
+        env["BILLIARDS_QA_PRESENT"] = "1"
     if mapping:
         env["BILLIARDS_TONEMAP"] = {"mask": "gt7", "before": "tony"}.get(mapping, mapping)
         env["BILLIARDS_QA_MASK"] = "1" if mapping == "mask" else "0"
@@ -404,7 +471,7 @@ def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=Fal
         try:
             if monitor:
                 monitor(result)
-            result.wait(timeout=600 if mode == "flight" else 200)
+            result.wait(timeout=600 if mode == "flight" else 200 + 30 * (cycles - 1))
         except BaseException:
             result.kill()
             raise
@@ -422,16 +489,13 @@ def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=Fal
         chosen = re.search(r'AdapterInfo \{ name: "([^"]+)"', text)
         if not chosen or adapter.casefold() not in chosen.group(1).casefold():
             raise RuntimeError("requested GPU was unavailable, see " + str(log_path))
-    if mode in ("bench", "bench16"):
-        summarize(output, text, mode == "bench16", vsync=vsync)
+    if mode in ("bench", "bench16", "benchplay"):
+        summarize(output, text, mode, vsync=vsync, cycles=cycles, fullscreen=fullscreen)
     elif mode not in ("opening", "repeat", "resize"):
         export_frames(output, mode, keep_native)
     if mode in ("break", "opening", "repeat", "power", "follow"):
-        data = (output / (mode + ".bin")).read_bytes()
-        stride = 55 if "QA spatial trajectory" in text else 45
-        if not data or len(data) % (16 * stride):
-            raise RuntimeError(f"Incomplete trajectory for {mode}")
-        print(mode, len(data) // (16 * stride), "steps, SHA-256", hashlib.sha256(data).hexdigest(), flush=True)
+        data, stride = read_trajectory(output / (mode + ".bin"))
+        print(mode, len(data) // stride, "steps, SHA-256", hashlib.sha256(data).hexdigest(), flush=True)
     print(mode, "complete", output, flush=True)
 
 

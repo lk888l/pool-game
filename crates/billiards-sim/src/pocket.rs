@@ -330,7 +330,7 @@ enum Motion {
     },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ReturnedBall {
     pub id: BallId,
     pub pocket: usize,
@@ -342,6 +342,16 @@ pub struct ReturnedBall {
 }
 
 impl ReturnedBall {
+    pub(super) fn at_rest(&self) -> Self {
+        debug_assert!(self.parked());
+        Self {
+            previous: self.pose,
+            velocity: Vec3::ZERO,
+            spin: Vec3::ZERO,
+            ..self.clone()
+        }
+    }
+
     /// The part of a descending ball above the slate is still solid. Resolve
     /// the normal impulse in 3D so a following ball can rise off its shoulder.
     pub(super) fn meet_near_mouth(

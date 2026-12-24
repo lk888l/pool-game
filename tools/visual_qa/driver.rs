@@ -56,6 +56,8 @@ impl Plugin for VisualReview {
                     spin_review,
                     #[cfg(feature = "review-replay")]
                     replay_review,
+                    #[cfg(feature = "review-replay")]
+                    play_benchmark,
                 )
                     .chain()
                     .after(bevy::input::InputSystems)
@@ -91,35 +93,65 @@ impl Plugin for VisualReview {
                 .after(billiards_sim::SimSet::Snapshot)
                 .before(billiards_sim::SimSet::Output),
         );
+        let view = review_view.after(scene::update_view);
         #[cfg(feature = "review-replay")]
-        app.add_systems(
-            Update,
-            review_view
-                .after(scene::update_view)
-                .before(crate::surface::flex_nets),
-        );
-        #[cfg(not(feature = "review-replay"))]
-        app.add_systems(Update, review_view.after(scene::update_view));
+        let view = view.before(crate::surface::flex_nets);
+        #[cfg(feature = "review-clearance")]
+        let view = view.before(crate::cue::clip_near_eye);
+        app.add_systems(Update, view);
+        let review = app.world().resource::<Review>();
+        if review.is_break() || matches!(review.mode.as_str(), "motion" | "shots" | "replay") {
+            app.add_systems(
+                bevy::app::RunFixedMainLoop,
+                align_capture_clock.in_set(bevy::app::RunFixedMainLoopSystems::AfterFixedMainLoop),
+            );
+        }
         #[cfg(feature = "review-flight")]
         if app.world().resource::<Review>().mode == "flight" {
-            app.add_systems(Update,flight_camera.after(crate::hud::refresh));
+            app.add_systems(
+                Update,
+                flight_camera
+                    .after(crate::hud::refresh)
+                    .after(crate::studio::fixture_visibility),
+            );
         }
         #[cfg(feature = "review-clearance")]
         if app.world().resource::<Review>().mode == "clearance" {
-            app.add_systems(Update, clearance_camera.after(review_view).before(crate::cue::clip_near_eye));
+            app.add_systems(
+                Update,
+                clearance_camera
+                    .after(review_view)
+                    .before(crate::cue::clip_near_eye),
+            );
         }
         if app.world().resource::<Review>().mode == "views" {
             app.sub_app_mut(RenderApp)
                 .add_systems(ExtractSchedule, advance_view_clock);
         } else if matches!(
             app.world().resource::<Review>().mode.as_str(),
-            "bench" | "bench16"
+            "bench" | "bench16" | "benchplay"
         ) {
             app.sub_app_mut(RenderApp)
                 .add_systems(ExtractSchedule, check_measured_frame);
         } else if app.world().resource::<Review>().is_break() {
             app.add_systems(FixedPostUpdate, record_break_pose);
         }
+    }
+}
+
+// The last real-time warmup frame leaves a different fraction of a physics
+// step in each process. Start scripted captures on a tick boundary. No tick
+// is skipped, and real-time frame measurements never install this system.
+fn align_capture_clock(
+    strategy: Res<bevy::time::TimeUpdateStrategy>,
+    mut fixed: ResMut<Time<Fixed>>,
+) {
+    if strategy.is_changed()
+        && matches!(*strategy, bevy::time::TimeUpdateStrategy::ManualDuration(_))
+    {
+        let remainder = fixed.overstep();
+        fixed.discard_overstep(remainder);
+        info!("QA capture aligned after warmup, remainder {remainder:?}");
     }
 }
 
@@ -208,6 +240,8 @@ struct Review {
     pan: f32,
     snapshots: usize,
     samples: Vec<f64>,
+    bench_seconds: f64,
+    bench_cycles: u32,
     trajectory: Vec<u8>,
 }
 
@@ -248,7 +282,9 @@ fn record_break_pose(mut review: ResMut<Review>, sim: Res<SimState>) {
                 assert!(value.is_finite());
                 review.trajectory.extend_from_slice(&value.to_le_bytes());
             }
-            review.trajectory.extend_from_slice(&[b.support as u8, u8::from(b.out_of_bounds)]);
+            review
+                .trajectory
+                .extend_from_slice(&[b.support as u8, u8::from(b.out_of_bounds)]);
         }
     }
 }
@@ -267,6 +303,9 @@ impl Default for Review {
             pan: 0.,
             snapshots: 0,
             samples: Vec::new(),
+            bench_seconds: 0.,
+            bench_cycles: std::env::var("BILLIARDS_QA_CYCLES")
+                .map_or(1, |value| value.parse::<u32>().unwrap().max(1)),
             trajectory: Vec::new(),
         }
     }
@@ -335,11 +374,12 @@ fn free_play(
         0 => {
             assert_eq!(session.practice_count(), 1);
             assert_eq!(sim.balls.len(), 16);
+            assert_eq!(controls.zoom, 0.6);
             frame(&mut commands, &review, "free-opening".into());
         }
         1 => {
             buttons.press(MouseButton::Left);
-            motion.delta = Vec2::new(80., 320.);
+            motion.delta = Vec2::new(80., -320.);
             frame(&mut commands, &review, "free-half".into());
         }
         2 | 3 => {
@@ -354,11 +394,13 @@ fn free_play(
             let ball = Vec3::new(cue.x, table.height_m + table.ball_radius_m, cue.z);
             let distance = camera.1.translation().distance(ball);
             if review.snapshots == 2 {
+                assert_eq!(controls.zoom, 0.5);
                 assert!((lens.fov.to_degrees() - 25.).abs() < 0.01);
                 assert!((distance - 2. * controls.distance).abs() < 1e-4);
                 // Drag from 0.5x through 1x to sqrt(2)x.
-                motion.delta = Vec2::new(80., -480.);
+                motion.delta = Vec2::new(80., 480.);
             } else {
+                assert!((controls.zoom - std::f32::consts::SQRT_2).abs() < 1e-5);
                 assert!((17.0..18.0).contains(&lens.fov.to_degrees()));
                 assert!((distance - controls.distance).abs() < 1e-4);
                 frame(&mut commands, &review, "free-zoom".into());
@@ -811,8 +853,8 @@ fn stroke_review(
     review.snapshots += 1;
 }
 
-// Enter the player with R during a real shot. Capture the normal replay
-// controls, including both camera presets and the transition back to live play.
+// Each layout starts without a previous shot. Press R after the first shot
+// settles, then capture both camera presets and the return to live play.
 #[cfg(feature = "review-replay")]
 fn replay_review(
     mut review: ResMut<Review>,
@@ -844,8 +886,11 @@ fn replay_review(
             keys.press(KeyCode::KeyT);
             review.stage = Stage::Strike;
         }
+        Stage::Strike if session.phase() == SessionPhase::InMotion => {
+            assert!(review.timer < 25., "shot never settled");
+        }
         Stage::Strike => {
-            assert_eq!(session.phase(), SessionPhase::InMotion);
+            assert!(session.last_report().is_some());
             keys.press(KeyCode::KeyR);
             review.stage = Stage::Observe;
         }
@@ -899,9 +944,99 @@ fn replay_review(
     }
 }
 
+// Real input and wall time, without the readbacks or fixed frame durations
+// used to compare images. Exercise the moving placement preview and replay UI.
+#[cfg(feature = "review-replay")]
+fn play_benchmark(
+    mut review: ResMut<Review>,
+    mut session: ResMut<Session>,
+    mut controls: ResMut<controls::Controls>,
+    mut motion: ResMut<AccumulatedMouseMotion>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut buttons: ResMut<ButtonInput<MouseButton>>,
+    mut window: Single<&mut Window, With<PrimaryWindow>>,
+    camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>,
+    sim: Res<SimState>,
+    replay: Res<crate::replay::Replay>,
+) {
+    if review.mode != "benchplay" || !review.full_size {
+        return;
+    }
+    keys.reset_all();
+    let t = (review.bench_seconds - 8.) as f32;
+    if review.snapshots == 0 {
+        assert!(session.select(5));
+        review.snapshots = 1;
+    }
+    if t < 0. {
+        controls.overview = (-5.0..-1.5).contains(&t);
+    } else if t < 15. {
+        let target = if t < 7.5 {
+            4. * (t * 1.6).sin()
+        } else {
+            420. * ((t - 7.5) * 4.).sin()
+        };
+        motion.delta.x = target - review.pan;
+        review.pan = target;
+    } else if t < 22.5 {
+        if !controls.overview {
+            keys.press(KeyCode::KeyO);
+            return;
+        }
+        let cue = sim.balls["cue"].position;
+        let first = review.snapshots == 1;
+        let p = if first {
+            cue
+        } else {
+            Point::new(-0.45 + 0.35 * (t * 3.).sin(), 0.35 * (t * 2.).cos())
+        };
+        let pos = Vec3::new(p.x, session.setup().table.height_m, p.z);
+        window.set_cursor_position(Some(camera.0.world_to_viewport(camera.1, pos).unwrap()));
+        buttons.press(MouseButton::Left);
+        review.snapshots += 1;
+        if t > 16. {
+            assert!(controls.placement.is_some(), "missing placement preview");
+        }
+    } else {
+        match review.stage {
+            Stage::Load => {
+                buttons.release(MouseButton::Left);
+                controls.overview = false;
+                assert!(session.select(4));
+                review.stage = Stage::Aim;
+            }
+            Stage::Aim if t > 23. => {
+                keys.press(KeyCode::KeyT);
+                review.stage = Stage::Strike;
+            }
+            Stage::Strike if session.phase() == SessionPhase::InMotion => {
+                assert!(t < 26., "shot never settled");
+            }
+            Stage::Strike => {
+                assert!(session.last_report().is_some());
+                keys.press(KeyCode::KeyR);
+                review.stage = Stage::Observe;
+            }
+            Stage::Observe if replay.active().is_some() => {
+                println!("QA replay active at {t:.5}");
+                review.stage = Stage::Finish;
+            }
+            Stage::Observe => assert!(t < 26., "replay never opened"),
+            Stage::Finish => {
+                let (_, player) = replay.active().unwrap();
+                if player.paused {
+                    keys.press(KeyCode::KeyV);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn input(
     mut review: ResMut<Review>,
     time: Res<Time<Real>>,
+    atlases: Res<bevy::text::FontAtlasSet>,
     mut window: Single<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mut motion: ResMut<AccumulatedMouseMotion>,
@@ -962,9 +1097,11 @@ fn input(
     review.full_size = window.0.resolution.physical_size() == UVec2::new(1920, 1080);
     if !review.full_size {
         // Never include minimized/small-window samples in the 1080p measurements.
-        if review.mode == "bench" || review.mode == "bench16" {
+        if matches!(review.mode.as_str(), "bench" | "bench16" | "benchplay") {
             review.samples.clear();
             review.elapsed = 0.;
+            review.bench_seconds = 0.;
+            review.snapshots = 0;
             review.stage = Stage::Load;
         }
         return;
@@ -1046,29 +1183,51 @@ fn input(
     review.elapsed += dt;
     review.timer += dt;
     // Count real, unfiltered wall-clock intervals; do not capture while benchmarking.
-    if matches!(review.mode.as_str(), "bench" | "bench16") && review.elapsed > 8. {
-        review.samples.push(time.delta_secs_f64() * 1000.);
-        if review.elapsed > 38. {
+    if matches!(review.mode.as_str(), "bench" | "bench16" | "benchplay") {
+        // Keep the four phases aligned with the CSV even after a 15-minute run.
+        review.bench_seconds += time.delta_secs_f64();
+        // The same HUD strings recur every cycle. A fresh atlas page for each
+        // repeat can exhaust VRAM even when all mesh counts are stable.
+        let pages = || atlases.values().map(Vec::len).sum::<usize>();
+        if review.bench_seconds > 8. {
+            if review.samples.is_empty() {
+                info!("QA measurement start font_pages={}", pages());
+            } else if review.bench_cycles > 1 {
+                let elapsed = review.bench_seconds - 8.;
+                let cycle = (elapsed / 30.) as u32;
+                if cycle < review.bench_cycles
+                    && elapsed - time.delta_secs_f64() < 30. * f64::from(cycle)
+                {
+                    info!("QA cycle {cycle} font_pages={}", pages());
+                }
+            }
+            review.samples.push(time.delta_secs_f64() * 1000.);
+        }
+        if review.bench_seconds > 8. + 30. * f64::from(review.bench_cycles) {
+            info!("QA measurement end font_pages={}", pages());
             let csv = review
                 .samples
                 .iter()
                 .map(|ms| format!("{ms:.5}"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            let name = if review.mode == "bench16" {
-                "frame-ms-16.csv"
-            } else {
-                "frame-ms.csv"
+            let name = match review.mode.as_str() {
+                "bench16" => "frame-ms-16.csv",
+                "benchplay" => "frame-ms-play.csv",
+                _ => "frame-ms.csv",
             };
             fs::write(review.output.join(name), csv).unwrap();
             exit.write(AppExit::Success);
             return;
         }
     }
+    if review.mode == "benchplay" {
+        return;
+    }
     if review.mode == "bench16" {
         // Warm up with a full rack. Four equal 7.5 s intervals alternate
         // between the break and open play, in both player and overhead views.
-        let sample_time = (review.elapsed - 8.).max(0.);
+        let sample_time = (review.bench_seconds - 8.).max(0.) as f32;
         let pass = (sample_time / 7.5) as usize;
         let t = sample_time - 7.5 * pass as f32;
         if review.snapshots == 0 || review.layout != pass {
@@ -1081,7 +1240,7 @@ fn input(
         }
         // Exercise both projections during warmup, including on builds where
         // orthographic meshes get a separate set of pipelines.
-        controls.overview = (3.0..6.5).contains(&review.elapsed) || pass >= 2;
+        controls.overview = (3.0..6.5).contains(&review.elapsed) || pass % 4 >= 2;
         keys.reset_all();
         if t < 1.5 {
             let next = (std::f32::consts::PI * (t / 1.4).min(1.)).sin() * 30.;
@@ -1334,7 +1493,11 @@ fn input(
                         .count();
                     assert!(hits >= 12, "incomplete break: {report:?}");
                     let ticks = report.facts.last().unwrap().tick as usize;
-                    let stride = if cfg!(feature = "review-flight") {55} else {45};
+                    let stride = if cfg!(feature = "review-flight") {
+                        55
+                    } else {
+                        45
+                    };
                     assert_eq!(review.trajectory.len(), ticks * 16 * stride);
                     fs::write(
                         review.output.join(format!("{}.bin", review.mode)),

@@ -1,4 +1,5 @@
 mod placement;
+mod retry;
 mod stroke;
 
 pub use placement::{Placement, TableInput};
@@ -20,11 +21,12 @@ use billiards_domain::{
     CueTipOffset, DEFAULT_ELEVATION_RAD, MAX_ELEVATION_RAD, Point, ShotCommand,
 };
 use billiards_game::{Session, SessionPhase};
-use billiards_sim::SimState;
+use billiards_sim::{SimSet, SimState};
 
 // At 1x the eye is about 1.08 m behind the cue ball and 0.25 m above the cloth.
 const DEFAULT_ELEVATION: f32 = 11.7_f32.to_radians();
 const DEFAULT_DISTANCE: f32 = 1.10;
+const DEFAULT_ZOOM: f32 = 0.6;
 
 pub struct ControlsPlugin;
 
@@ -34,6 +36,9 @@ impl Plugin for ControlsPlugin {
         // available physics tick. This also works on frames with no fixed step.
         app.init_resource::<Controls>()
             .init_resource::<Clearance>()
+            .init_resource::<retry::Retry>()
+            .add_systems(FixedUpdate, retry::restore.before(SimSet::Input))
+            .add_systems(FixedUpdate, retry::complete.after(SimSet::Output))
             .add_message::<WindowEvent>()
             .add_message::<MouseMotion>()
             .add_systems(
@@ -207,6 +212,7 @@ pub struct Controls {
     pub fine: bool,
     filter: AimFilter,
     pub last_shot: Option<ShotCommand>,
+    pub retry_notice: f32,
     pub finish: Option<FollowThrough>,
     tip: CueTipOffset,
     tip_edit: Option<TipEdit>,
@@ -225,7 +231,7 @@ impl Default for Controls {
             yaw: 0.0,
             elevation: DEFAULT_ELEVATION,
             distance: DEFAULT_DISTANCE,
-            zoom: 1.0,
+            zoom: DEFAULT_ZOOM,
             zooming: false,
             placement: None,
             overview: false,
@@ -236,6 +242,7 @@ impl Default for Controls {
             fine: false,
             filter: AimFilter::default(),
             last_shot: None,
+            retry_notice: 0.,
             finish: None,
             tip: CueTipOffset::CENTER,
             tip_edit: None,
@@ -400,6 +407,7 @@ impl Controls {
         self.stop_aiming();
         self.placement = None;
         self.last_shot = None;
+        self.retry_notice = 0.;
         self.finish = None;
         self.tip = CueTipOffset::CENTER;
         self.cue_angle = DEFAULT_ELEVATION_RAD;
@@ -480,7 +488,11 @@ fn read_input(
         fixed,
     }: InputTime,
     window: Single<(&Window, &mut CursorOptions), With<PrimaryWindow>>,
-    (mut controls, mut clearance): (ResMut<Controls>, ResMut<Clearance>),
+    (mut controls, mut clearance, mut retry): (
+        ResMut<Controls>,
+        ResMut<Clearance>,
+        ResMut<retry::Retry>,
+    ),
     mut settings: ResMut<Settings>,
     (mut session, mut replay, mut impacts, mut sounds): (
         ResMut<Session>,
@@ -501,6 +513,7 @@ fn read_input(
     replay.sync(session.generation());
     let dt = time.delta_secs().min(0.25);
     replay.notice = (replay.notice - dt).max(0.);
+    controls.retry_notice = (controls.retry_notice - dt).max(0.);
     let configuring = settings.draft.is_some() || settings.consumed;
     controls.calibrating = settings.calibration.is_some();
     let left_click = input.buttons.just_pressed(MouseButton::Left);
@@ -522,14 +535,32 @@ fn read_input(
         controls.engaged = true;
     }
     let request = input.keys.just_pressed(KeyCode::KeyR);
-    let queued = replay.queued && session.phase() != SessionPhase::InMotion;
     if controls.engaged && !configuring && !recapture {
+        if !was_replaying
+            && !escape
+            && session.phase() == SessionPhase::Ready
+            && !table.sim.moving
+            && (retry.requested || input.keys.just_pressed(KeyCode::F1))
+        {
+            replay.notice = 0.;
+            if retry.request() {
+                // A soft shot may have settled while S is still held. Finish
+                // the recorded gesture before returning to the saved address.
+                controls.release_cue(replay, now);
+                cursor.grab_mode = CursorGrabMode::Locked;
+                cursor.visible = false;
+                return;
+            }
+            controls.retry_notice = 1.8;
+        }
         if was_replaying && (request || escape) {
-            replay.player = None;
-        } else if !was_replaying && (request || queued) {
+            replay.exit(&session);
+        } else if request {
+            controls.retry_notice = 0.;
             replay.request(&session);
         }
     }
+    retry.requested = false;
     let replaying = replay.player.is_some();
     let toggle_view = !was_replaying
         && !replaying
@@ -606,7 +637,7 @@ fn read_input(
         controls.stop_aiming();
         controls.placement = None;
         controls.help = replaying && controls.engaged && input.keys.pressed(KeyCode::KeyH);
-        if let (Some(player), Some(clip)) = (&mut replay.player, &replay.clip) {
+        if let Some((clip, player)) = replay.active_mut() {
             if !window.focused {
                 player.paused = true;
             } else if was_replaying && controls.engaged && !recapture && !grab_changed {
@@ -805,7 +836,7 @@ fn read_input(
         controls.stop_aiming();
         controls.zooming = input.buttons.pressed(MouseButton::Left);
         if controls.zooming {
-            controls.zoom = (controls.zoom * (-delta.y / 320.0).exp2()).clamp(0.5, 2.0);
+            controls.zoom = (controls.zoom * (delta.y / 320.0).exp2()).clamp(0.5, 2.0);
         }
         return;
     }
@@ -862,7 +893,10 @@ fn read_input(
             squirt_scale: aim.squirt_scale,
         };
         let (skip, start) = strike_tick(&clock, &fixed, hit.map_or(0., |h| h.phase));
+        let table_before = session.practice_snapshot(&table.sim);
         if session.shoot_after_ticks(shot, skip) {
+            retry.prepare(table_before, &controls, &settings, session.generation());
+            controls.retry_notice = 0.;
             if settings.quick_break == QuickBreak::Armed {
                 settings.quick_break = QuickBreak::InPlay;
             }
@@ -913,6 +947,8 @@ fn read_input(
 #[cfg(test)]
 mod tests {
     mod clearance;
+    mod replay;
+    mod retry;
     use super::*;
 
     use crate::settings::{CueKind, CueProfile, CueSpeeds, TipHardness};
@@ -1982,6 +2018,10 @@ mod tests {
     #[test]
     fn space_only_skips_the_stationary_tail_of_a_real_side_shot() {
         let mut player = Player::new();
+        player.push(200.);
+        player.frame(&[], false, Vec2::ZERO);
+        player.settle();
+        let first = player.clip().impact;
         let mut session = player.app.world_mut().resource_mut::<Session>();
         let mut cloth = session.original_cloth();
         cloth.roll_friction = 0.03;
@@ -2000,6 +2040,12 @@ mod tests {
         }
         assert!(player.app.world().resource::<SimState>().only_spinning());
         let at = player.ball("cue");
+        player.key(KeyCode::KeyR);
+        let (clip, _) = player.app.world().resource::<Replay>().active().unwrap();
+        assert_eq!(clip.impact, first);
+        player.key(KeyCode::Space);
+        player.key(KeyCode::Escape);
+        assert!(player.app.world().resource::<SimState>().only_spinning());
         player.key(KeyCode::Space);
         player.frame(&[], false, Vec2::ZERO);
         assert_eq!(
@@ -2007,6 +2053,10 @@ mod tests {
             SessionPhase::Ready
         );
         assert_eq!(player.ball("cue"), at);
+        player.key(KeyCode::KeyR);
+        let (clip, _) = player.app.world().resource::<Replay>().active().unwrap();
+        assert_ne!(clip.impact, first);
+        assert_eq!(clip.impact, player.clip().impact);
     }
 
     #[test]
@@ -2051,19 +2101,20 @@ mod tests {
     #[test]
     fn drag_zoom_preserves_aim_and_ignores_recapture_clicks_and_strokes() {
         let mut player = Player::new();
+        assert_eq!(player.controls().zoom, 0.6);
         player.key(KeyCode::Escape);
         player.frame(&[], true, Vec2::splat(25.0));
         assert!(player.controls().engaged);
-        assert_eq!(player.controls().zoom, 1.);
+        assert_eq!(player.controls().zoom, DEFAULT_ZOOM);
         player.frame(&[], false, Vec2::ZERO);
         player.frame(&[KeyCode::ControlLeft], true, Vec2::ZERO);
-        assert_eq!(player.controls().zoom, 1.);
-        player.frame(&[], true, Vec2::new(150., -160.));
+        assert_eq!(player.controls().zoom, DEFAULT_ZOOM);
+        player.frame(&[], true, Vec2::new(150., 160.));
         let mid = player.controls().zoom;
-        assert!((mid - std::f32::consts::SQRT_2).abs() < 1e-5);
-        player.frame(&[], true, Vec2::new(0., -400.));
+        assert!((mid - DEFAULT_ZOOM * std::f32::consts::SQRT_2).abs() < 1e-5);
+        player.frame(&[], true, Vec2::new(0., 400.));
         assert_eq!(player.controls().zoom, 2.);
-        player.frame(&[], true, Vec2::new(100., 920.));
+        player.frame(&[], true, Vec2::new(100., -920.));
         assert_eq!(player.controls().zoom, 0.5);
         player.frame(&[], false, Vec2::ZERO);
         assert_eq!(player.controls().yaw, 0.);
@@ -2075,6 +2126,21 @@ mod tests {
         player.frame(&[], true, Vec2::splat(100.));
         player.key(KeyCode::KeyO);
         assert_eq!(player.controls().zoom, 0.5);
+    }
+
+    #[test]
+    fn scroll_changes_distance_without_resetting_drag_zoom() {
+        let mut player = Player::new();
+        player.frame(&[], true, Vec2::Y * 320.);
+        player.frame(&[], false, Vec2::ZERO);
+        assert_eq!(player.controls().zoom, 2. * DEFAULT_ZOOM);
+        let world = player.app.world_mut();
+        let mut scroll = world.resource_mut::<AccumulatedMouseScroll>();
+        scroll.unit = MouseScrollUnit::Line;
+        scroll.delta = Vec2::Y;
+        player.frame(&[], false, Vec2::ZERO);
+        assert_eq!(player.controls().distance, DEFAULT_DISTANCE - 0.065);
+        assert_eq!(player.controls().zoom, 2. * DEFAULT_ZOOM);
     }
 
     #[test]
@@ -2495,18 +2561,18 @@ mod tests {
         player.key(KeyCode::KeyR);
         assert_eq!(player.ball("cue"), initial);
         assert!(player.app.world().resource::<Replay>().active().is_none());
+        assert!(player.app.world().resource::<Replay>().notice > 0.);
         player.key(KeyCode::KeyT);
-        player.key(KeyCode::KeyR);
-        assert!(player.app.world().resource::<Replay>().queued);
-        player.key(KeyCode::KeyR);
-        assert!(!player.app.world().resource::<Replay>().queued);
-        player.key(KeyCode::KeyR);
-        for _ in 0..250 {
-            player.frame(&[], false, Vec2::ZERO);
-            if player.app.world().resource::<Replay>().active().is_some() {
-                break;
-            }
+        for _ in 0..3 {
+            player.key(KeyCode::KeyR);
+            let replay = player.app.world().resource::<Replay>();
+            assert!(replay.active().is_none() && replay.notice > 0.);
         }
+        player.settle();
+        player.frame(&[], false, Vec2::ZERO);
+        let replay = player.app.world().resource::<Replay>();
+        assert!(replay.active().is_none() && replay.notice == 0.);
+        player.key(KeyCode::KeyR);
         let world = player.app.world();
         let report = world.resource::<Session>().last_report().unwrap().clone();
         assert_eq!(world.resource::<Session>().generation(), 0);
@@ -2682,7 +2748,7 @@ mod tests {
         assert!(!player.app.world().resource::<SimState>().balls["9"].pocketed);
         assert!((player.ball("9") - target).length() < 1e-5);
         assert_eq!(player.ball("12"), other);
-        assert_eq!(player.controls().zoom, 1.);
+        assert_eq!(player.controls().zoom, DEFAULT_ZOOM);
     }
 
     #[test]

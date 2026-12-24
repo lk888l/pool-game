@@ -5,7 +5,7 @@ use crate::{
     ball_set,
     cue::CueSections,
     scene::{BallVisual, Cue},
-    studio::{CANOPY, ENVIRONMENT_SCALE},
+    studio::{BelowFixture, CANOPY, ENVIRONMENT_SCALE},
 };
 use bevy::{prelude::*, render::storage::ShaderBuffer};
 use billiards_domain::{Pocket, TableGeometry};
@@ -84,11 +84,11 @@ fn bin(tiles: &mut [[f32; 4]], half: Vec2, center: Vec2, height: f32, index: usi
 
 pub fn upload(
     (session, openings): (Res<Session>, Single<&Openings>),
-    profiles: Query<(&CueSections, &Visibility)>,
+    profiles: Query<(&CueSections, &Visibility), BelowFixture>,
     light: Res<TableLight>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
-    balls: Query<(&BallVisual, &Transform, &Visibility)>,
-    cue: Single<(&Transform, &Visibility), With<Cue>>,
+    balls: Query<(&BallVisual, &Transform, &Visibility), BelowFixture>,
+    cue: Single<(&Transform, &Visibility), (With<Cue>, BelowFixture)>,
     mut rows: Local<Vec<[f32; 4]>>,
 ) {
     let table = &session.setup().table;

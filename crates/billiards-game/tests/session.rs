@@ -488,6 +488,67 @@ fn pocketed_targets_can_be_played_again_and_invalid_edits_are_atomic() {
 }
 
 #[test]
+fn restoring_a_practice_keeps_earlier_pots_and_only_undoes_the_last_shot() {
+    let mut app = host(three_ball_catalog(), TrainingRules, 4);
+    let start = Point::new(0., 0.28);
+    let target = Point::new(0., 0.46);
+    assert!(place(&mut app, "white", start));
+    assert!(place(&mut app, "first", target));
+    shoot(&mut app, 1.);
+    finish_shot(&mut app);
+
+    // Neither edit has reached Rapier yet. Capture exactly what is visible.
+    assert!(place(&mut app, "white", start));
+    assert!(place(&mut app, "second", target));
+    let sim = app.world().resource::<SimState>();
+    let parked = sim.poses("first").unwrap()[1];
+    let saved = app
+        .world()
+        .resource::<Session>()
+        .practice_snapshot(sim)
+        .unwrap();
+    shoot(&mut app, 1.);
+    assert!(
+        !app.world_mut()
+            .resource_mut::<Session>()
+            .restore_practice(&saved)
+    );
+    finish_shot(&mut app);
+    assert_eq!(app.world().resource::<SimState>().returns.len(), 2);
+
+    // Switch drills, restore the old one and then tune its cloth for a retry.
+    assert!(app.world_mut().resource_mut::<Session>().select(1));
+    app.update();
+    assert!(
+        app.world_mut()
+            .resource_mut::<Session>()
+            .restore_practice(&saved)
+    );
+    app.update();
+    let session = app.world().resource::<Session>();
+    assert_eq!(session.practice_index(), 0);
+    let mut cloth = session.original_cloth();
+    cloth.roll_friction *= 1.25;
+    let sim = app.world().resource::<SimState>();
+    assert_eq!(sim.poses("first"), Some([parked; 2]));
+    assert!(sim.balls["first"].pocketed);
+    assert_eq!(sim.returns.len(), 1);
+    assert!(!sim.balls["second"].removed());
+    assert_eq!(sim.balls["second"].position, target);
+    assert_eq!(sim.balls["white"].position, start);
+    assert_eq!(sim.tick(), 0);
+
+    let mut session = app.world_mut().resource_mut::<Session>();
+    assert!(session.set_cloth(cloth.clone()));
+    assert!(session.restore_practice(&saved));
+    assert_eq!(session.setup().cloth, cloth);
+    // A shot queued before the first tick must use the restored bodies.
+    shoot(&mut app, 1.);
+    finish_shot(&mut app);
+    assert_eq!(app.world().resource::<SimState>().returns.len(), 2);
+}
+
+#[test]
 fn shuffles_keep_the_actual_cue_and_publish_legal_stationary_positions() {
     let mut app = host(catalog(), TrainingRules, 4);
     let cue = Point::new(0.41, -0.22);

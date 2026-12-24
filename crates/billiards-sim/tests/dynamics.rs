@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use bevy::prelude::*;
-use bevy_rapier3d::prelude::{PhysicsSet, RapierBevyComponentApply, Velocity};
+use bevy_rapier3d::prelude::{PhysicsSet, RapierBevyComponentApply, RigidBody, Velocity};
 use billiards_domain::{
     BallFriction, BallRole, Catalog, CueTipOffset, FactKind, Point, Setup, ShotCommand,
 };
@@ -97,10 +97,146 @@ impl Table {
     fn state(&self) -> &SimState {
         self.app.world().resource()
     }
+
+    fn live_bodies(&mut self) -> usize {
+        let world = self.app.world_mut();
+        world
+            .query::<&RigidBody>()
+            .iter(world)
+            .filter(|b| **b == RigidBody::Dynamic)
+            .count()
+    }
 }
 
 const AWAY: Point = Point::new(-0.8, -0.42);
 const EAST: Point = Point::new(1.0, 0.0);
+
+#[test]
+fn restoring_a_layout_keeps_parked_balls_and_pending_placements() {
+    assert!(SimState::default().resting_layout().is_none());
+    let setup = equipment();
+    let mut table = Table::level(
+        setup.clone(),
+        Point::new(0., 0.35),
+        Point::new(0., 0.50),
+        Point::new(0., 1.),
+        1.5,
+    );
+    for _ in 0..1200 {
+        table.tick();
+        if !table.state().moving {
+            break;
+        }
+        assert!(table.state().resting_layout().is_none());
+    }
+    let parked = table.state().returns[0].pose;
+    assert_eq!(table.state().returns[0].id, table.object);
+    assert!(table.state().returns[0].parked());
+    let world = table.app.world_mut();
+    let mut sim = world.resource_mut::<SimState>();
+    assert!(sim.place_ball(&table.cue, AWAY));
+    let cue = sim.poses(&table.cue).unwrap()[1];
+    assert_ne!(cue.rotation, Quat::IDENTITY);
+    let layout = sim.resting_layout().unwrap();
+    assert!(sim.place_ball(&table.object, Point::default()));
+    assert!(sim.returns.is_empty());
+    table.tick();
+
+    let mut control = table.app.world_mut().resource_mut::<SimControl>();
+    control.strike(ShotCommand::centered(EAST, 1.));
+    assert!(control.restore(setup.clone(), layout.clone()));
+    table.tick();
+    let sim = table.state();
+    assert_eq!(sim.tick(), 0);
+    assert!(!sim.moving && !sim.returning());
+    assert!(sim.facts.is_empty() && sim.impacts.is_empty());
+    assert_eq!(sim.mechanical_energy_j(&setup.table), 0.);
+    assert_eq!(sim.poses(&table.cue), Some([cue; 2]));
+    assert_eq!(sim.poses(&table.object), Some([parked; 2]));
+    assert!(sim.balls[&table.object].pocketed);
+    assert_eq!(table.live_bodies(), 1);
+    table
+        .app
+        .world_mut()
+        .resource_mut::<SimControl>()
+        .strike(ShotCommand::centered(EAST, 1.));
+    table.tick();
+    assert_eq!(table.state().poses(&table.cue).unwrap()[0], cue);
+    assert!(table.state().moving);
+    assert_eq!(table.state().poses(&table.object), Some([parked; 2]));
+
+    // A new rack supersedes an unconsumed restore, even on the same table.
+    let mut control = table.app.world_mut().resource_mut::<SimControl>();
+    assert!(control.restore(setup.clone(), layout.clone()));
+    control.reset(setup.clone());
+    let mut other = setup.clone();
+    other.practice.balls.pop();
+    assert!(!control.restore(other, layout.clone()));
+    other = setup.clone();
+    other.table.width_m += 0.1;
+    assert!(!control.restore(other, layout.clone()));
+    other = setup;
+    for ball in &mut other.practice.balls {
+        ball.role = if ball.role == BallRole::Cue {
+            BallRole::Object
+        } else {
+            BallRole::Cue
+        };
+    }
+    assert!(!control.restore(other, layout));
+    table.tick();
+    assert!(table.state().returns.is_empty());
+    assert!(!table.state().balls[&table.object].removed());
+}
+
+#[test]
+fn restoring_an_off_table_ball_preserves_its_absence() {
+    let setup = equipment();
+    let shot = ShotCommand {
+        elevation_rad: 30_f32.to_radians(),
+        ..ShotCommand::centered(Point::new(0., 1.), 4.5)
+    };
+    let at = Point::new(0.4, 0.5 * setup.table.width_m - 0.30);
+    let mut table = Table::play(setup.clone(), AWAY, at, shot);
+    // Transfer the jump velocity to the object ball just before the sweep.
+    let jump =
+        billiards_sim::launch_velocity(shot, setup.table.ball_radius_m, &setup.cloth).unwrap();
+    table.app.add_systems(
+        FixedUpdate,
+        (move |mut balls: Query<&mut Velocity>| {
+            for mut ball in &mut balls {
+                *ball = if ball.linear == Vec3::ZERO {
+                    jump
+                } else {
+                    Velocity::zero()
+                };
+            }
+        })
+        .run_if(run_once)
+        .in_set(PhysicsSet::SyncBackend)
+        .before(RapierBevyComponentApply),
+    );
+    for _ in 0..200 {
+        table.tick();
+        if !table.state().moving {
+            break;
+        }
+    }
+    let layout = table.state().resting_layout().unwrap();
+    assert!(table.state().balls[&table.object].out_of_bounds);
+    let world = table.app.world_mut();
+    assert!(
+        world
+            .resource_mut::<SimState>()
+            .place_ball(&table.object, Point::default())
+    );
+    assert!(world.resource_mut::<SimControl>().restore(setup, layout));
+    table.tick();
+    assert!(table.state().balls[&table.object].out_of_bounds);
+    assert!(table.state().poses(&table.object).is_none());
+    assert!(table.state().returns.is_empty());
+    assert_eq!(table.live_bodies(), 1);
+}
 
 #[test]
 fn follow_and_draw_work_through_a_real_contact_and_long_draw_wears_off() {

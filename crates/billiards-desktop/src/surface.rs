@@ -22,7 +22,9 @@ use billiards_sim::pocket::PocketPath;
 use crate::{
     gt7::TableColorGrade,
     mesh::{SurfaceMesh, Tubes},
-    shaders::{BaizeExtension, BaizeMaterial, ResinBallMaterial, polished_resin},
+    shaders::{
+        BaizeExtension, BaizeMaterial, NetExtension, NetMaterial, ResinBallMaterial, polished_resin,
+    },
     studio::{ROOM_DIFFUSE as BALL_ROOM_DIFFUSE, ROOM_SPECULAR as BALL_ROOM_SPECULAR},
 };
 
@@ -107,8 +109,6 @@ impl Palette {
         let cloth_base = StandardMaterial {
             base_color_texture: Some(texture(server, "materials/baize-color.ktx2", true)),
             normal_map_texture: Some(texture(server, "materials/baize-normal.ktx2", false)),
-            metallic_roughness_texture: Some(baize_orm.clone()),
-            occlusion_texture: Some(baize_orm),
             perceptual_roughness: 1.0,
             metallic: 0.0,
             reflectance: 0.16,
@@ -146,11 +146,15 @@ impl Palette {
                     base_color: Color::srgb(0.98, 1.0, 0.97),
                     ..cloth_base.clone()
                 },
-                extension: BaizeExtension::cushion(scene.clone(), ball_irradiance.clone()),
+                extension: BaizeExtension::cushion(
+                    scene.clone(),
+                    ball_irradiance.clone(),
+                    baize_orm.clone(),
+                ),
             }),
             cloth: baize_materials.add(ExtendedMaterial {
                 base: cloth_base,
-                extension: BaizeExtension::bed(scene.clone(), ball_irradiance.clone()),
+                extension: BaizeExtension::bed(scene.clone(), ball_irradiance.clone(), baize_orm),
             }),
             cushion_ao: materials.add(StandardMaterial {
                 base_color: Color::WHITE,
@@ -226,13 +230,7 @@ impl Palette {
             collar: materials.add(finish([215, 168, 95], 0.26, 0.82)),
             thread: materials.add(finish([127, 91, 56], 0.83, 0.0)),
             // JOY Q8 crisp white braided cotton drop pocket net (白色棉线网兜).
-            cord: materials.add(StandardMaterial {
-                base_color: Color::srgb_u8(242, 238, 230),
-                perceptual_roughness: 0.88,
-                metallic: 0.0,
-                reflectance: 0.18,
-                ..default()
-            }),
+            cord: materials.add(cotton()),
             // Warm rose-champagne gold matching the JOY Q8 legs & upper trim band.
             brass: materials.add(StandardMaterial {
                 base_color: Color::srgb_u8(232, 186, 126),
@@ -853,12 +851,24 @@ pub(crate) fn cue_obstacles(table: &TableSpec) -> Vec<[Vec3; 3]> {
     .collect()
 }
 
+fn cotton() -> StandardMaterial {
+    StandardMaterial {
+        base_color: Color::srgb_u8(242, 238, 230),
+        perceptual_roughness: 0.88,
+        metallic: 0.0,
+        reflectance: 0.18,
+        ..default()
+    }
+}
+
 pub fn build_surface(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     palette: &Palette,
     parent: Entity,
     table: &TableSpec,
+    nets: &mut Assets<NetMaterial>,
+    contacts: &mut Assets<ShaderBuffer>,
 ) {
     let geo = table.geometry();
     commands
@@ -891,12 +901,25 @@ pub fn build_surface(
     });
     for (path, net, distant) in s.nets {
         let far = meshes.add(distant.finish());
+        let net = pockets::Net::new(
+            path,
+            table.height_m,
+            meshes.add(net.finish()),
+            far.clone(),
+            contacts,
+        );
+        let material = nets.add(ExtendedMaterial {
+            base: cotton(),
+            extension: NetExtension {
+                contacts: net.contacts.clone(),
+            },
+        });
         commands.spawn((
             Name::new("Knotted cotton pocket"),
             ChildOf(parent),
-            pockets::Net::new(path, table.height_m, net.finish(), far.clone(), meshes),
+            net,
             Mesh3d(far),
-            MeshMaterial3d(palette.cord.clone()),
+            MeshMaterial3d(material),
             NotShadowCaster,
         ));
     }
@@ -951,10 +974,16 @@ pub fn build_surface(
             "Cushion contact occlusion",
         ),
     ] {
+        // Index identical attributes once. The three graded meshes above
+        // remain unindexed for the GT7 coverage pass.
+        let mesh = geometry
+            .finish()
+            .with_merge_duplicate_vertices()
+            .expect("unindexed surface triangles");
         commands.spawn((
             Name::new(name),
             ChildOf(parent),
-            Mesh3d(meshes.add(geometry.finish())),
+            Mesh3d(meshes.add(mesh)),
             MeshMaterial3d(material.clone()),
             NotShadowCaster,
         ));

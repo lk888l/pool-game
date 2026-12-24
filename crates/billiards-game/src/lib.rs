@@ -7,9 +7,11 @@ use std::sync::Arc;
 
 use bevy::prelude::*;
 use billiards_domain::{
-    Catalog, ClothSpec, FactKind, Point, Setup, ShotCommand, ShotFact, TableSpec,
+    Catalog, ClothSpec, FactKind, Point, PracticeSpec, Setup, ShotCommand, ShotFact, TableSpec,
 };
-use billiards_sim::{Impact, ImpactKind, SimControl, SimSet, SimState, SimulationPlugin};
+use billiards_sim::{
+    Impact, ImpactKind, RestingLayout, SimControl, SimSet, SimState, SimulationPlugin,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionPhase {
@@ -56,6 +58,22 @@ impl RuleSet for TrainingRules {
     }
 }
 
+#[derive(Clone)]
+enum Layout {
+    Opening,
+    Saved(Box<RestingLayout>),
+}
+
+/// A practice and its actual resting poses. Table calibration and match
+/// adjudication are deliberately outside the scope of a practice snapshot.
+pub struct PracticeSnapshot {
+    catalog: Arc<Catalog>,
+    index: usize,
+    practice: PracticeSpec,
+    rack: Option<Rack>,
+    layout: Layout,
+}
+
 #[derive(Resource)]
 pub struct Session {
     catalog: Arc<Catalog>,
@@ -66,7 +84,7 @@ pub struct Session {
     last_report: Option<ShotReport>,
     /// Changes when a new layout is requested, including a reset of the same layout.
     generation: u64,
-    reset_pending: bool,
+    pending_layout: Option<Layout>,
     queued_shot: Option<(ShotCommand, u32)>,
     active_shot: Option<ShotReport>,
 }
@@ -82,7 +100,7 @@ impl Session {
             phase: SessionPhase::Ready,
             last_report: None,
             generation: 0,
-            reset_pending: true,
+            pending_layout: Some(Layout::Opening),
             queued_shot: None,
             active_shot: None,
         }
@@ -109,7 +127,7 @@ impl Session {
     /// Rebuild the actual set of bodies, including the cue and any potted
     /// balls. Omitted numbers are out of play, never marked as pocketed.
     pub fn rerack(&mut self, rack: Rack) -> bool {
-        if self.rack.is_none() || self.phase != SessionPhase::Ready || self.reset_pending {
+        if self.rack.is_none() || self.phase != SessionPhase::Ready || self.reset_pending() {
             return false;
         }
         let Some(practice) = rack.arrange(&self.setup.practice, &self.setup.table) else {
@@ -152,7 +170,46 @@ impl Session {
 
     /// Until the next fixed tick, the published poses still belong to the old layout.
     pub fn reset_pending(&self) -> bool {
-        self.reset_pending
+        self.pending_layout.is_some()
+    }
+
+    /// Capture the layout a shot would use now, including a rack requested
+    /// on a frame that hasn't run a fixed step yet.
+    pub fn practice_snapshot(&self, sim: &SimState) -> Option<PracticeSnapshot> {
+        if self.phase != SessionPhase::Ready {
+            return None;
+        }
+        let layout = match &self.pending_layout {
+            Some(pending) => pending.clone(),
+            None => Layout::Saved(Box::new(
+                sim.resting_layout()
+                    .filter(|layout| layout.matches(&self.setup))?,
+            )),
+        };
+        Some(PracticeSnapshot {
+            catalog: Arc::clone(&self.catalog),
+            index: self.index,
+            practice: self.setup.practice.clone(),
+            rack: self.rack,
+            layout,
+        })
+    }
+
+    /// Start a fresh practice at the saved positions on the next fixed tick.
+    /// Like reracking, this resets any state owned by the host's rules.
+    pub fn restore_practice(&mut self, snapshot: &PracticeSnapshot) -> bool {
+        if self.phase != SessionPhase::Ready || !Arc::ptr_eq(&self.catalog, &snapshot.catalog) {
+            return false;
+        }
+        if self.index != snapshot.index {
+            self.index = snapshot.index;
+            self.setup = self.catalog.setup(self.index).expect("saved practice");
+        }
+        self.setup.practice.clone_from(&snapshot.practice);
+        self.rack = snapshot.rack;
+        self.reset();
+        self.pending_layout = Some(snapshot.layout.clone());
+        true
     }
 
     pub fn last_report(&self) -> Option<&ShotReport> {
@@ -172,12 +229,12 @@ impl Session {
 
     /// Edits are only allowed between strokes on the currently published table.
     pub fn place_ball(&self, sim: &mut SimState, id: &str, at: Point) -> bool {
-        self.phase == SessionPhase::Ready && !self.reset_pending && sim.place_ball(id, at)
+        self.phase == SessionPhase::Ready && !self.reset_pending() && sim.place_ball(id, at)
     }
 
     /// Scatter every target, including pocketed balls, around the stationary cue.
     pub fn shuffle_objects(&self, sim: &mut SimState) -> bool {
-        if self.phase != SessionPhase::Ready || self.reset_pending {
+        if self.phase != SessionPhase::Ready || self.reset_pending() {
             return false;
         }
         let table = &self.setup.table;
@@ -226,7 +283,7 @@ impl Session {
 
     /// Restore the selected practice, cancelling in-flight and unconsumed commands.
     pub fn reset(&mut self) {
-        self.reset_pending = true;
+        self.pending_layout = Some(Layout::Opening);
         self.queued_shot = None;
         self.active_shot = None;
         self.last_report = None;
@@ -288,9 +345,17 @@ fn submit<R: RuleSet>(
     mut control: ResMut<SimControl>,
     mut rules: ResMut<Rules<R>>,
 ) {
-    if std::mem::take(&mut session.reset_pending) {
+    if let Some(layout) = session.pending_layout.take() {
         rules.0.reset(&session.setup);
-        control.reset(session.setup.clone());
+        match layout {
+            Layout::Opening => control.reset(session.setup.clone()),
+            Layout::Saved(saved) => {
+                assert!(
+                    control.restore(session.setup.clone(), *saved),
+                    "snapshot validated against its own practice"
+                );
+            }
+        }
     }
     if let Some((_, ticks)) = &mut session.queued_shot
         && *ticks > 0

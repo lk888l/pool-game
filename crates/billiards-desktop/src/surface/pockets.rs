@@ -1,7 +1,9 @@
 //! Open cotton bags and the actual hardware followed by the return solver.
 use std::f32::consts::{FRAC_PI_2, TAU};
 
-use bevy::{mesh::VertexAttributeValues, prelude::*};
+#[cfg(test)]
+use bevy::mesh::VertexAttributeValues;
+use bevy::{prelude::*, render::storage::ShaderBuffer};
 use billiards_domain::Pocket;
 use billiards_sim::pocket::PocketPath;
 
@@ -268,91 +270,54 @@ pub struct Net {
     bed: f32,
     near: Handle<Mesh>,
     far: Handle<Mesh>,
-    rest: Vec<[f32; 3]>,
-    light: Vec<f32>,
-    last: Vec<Vec3>,
+    pub(super) contacts: Handle<ShaderBuffer>,
 }
 
 impl Net {
     pub(super) fn new(
         path: PocketPath,
         bed: f32,
-        mesh: Mesh,
+        near: Handle<Mesh>,
         far: Handle<Mesh>,
-        meshes: &mut Assets<Mesh>,
+        buffers: &mut Assets<ShaderBuffer>,
     ) -> Self {
-        let Some(VertexAttributeValues::Float32x3(rest)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)
-        else {
-            unreachable!()
-        };
-        let Some(VertexAttributeValues::Float32x4(color)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR)
-        else {
-            unreachable!()
-        };
+        let header = [bed, path.neck.y, path.ball_radius, 0.];
         Self {
             path,
             bed,
-            rest: rest.clone(),
-            light: color.iter().map(|v| v[0]).collect(),
-            near: meshes.add(mesh),
+            near,
             far,
-            last: Vec::new(),
+            contacts: buffers.add(ShaderBuffer::from(vec![header])),
         }
     }
 
-    fn deform(&mut self, nearby: Vec<Vec3>, meshes: &mut Assets<Mesh>) {
-        let r = self.path.ball_radius;
-        if self.last == nearby {
-            return;
-        }
-        let Some(mut mesh) = meshes.get_mut(&self.near) else {
-            return;
-        };
-        let Some(VertexAttributeValues::Float32x3(vertices)) =
-            mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
-        else {
-            return;
-        };
-        for (vertex, &rest) in vertices.iter_mut().zip(&self.rest) {
-            let p = Vec3::from(rest);
-            let t = ((p.y - self.bed) / self.path.neck.y).clamp(0., 1.);
-            let mut at = p;
-            for &center in &nearby {
-                let delta = p - center;
-                let distance = delta.length();
-                let proximity = (1. - distance / (r * 2.4)).max(0.);
-                let weight = 4. * t * (1. - t) * proximity * proximity;
-                at += (delta.with_y(0.).normalize_or_zero() * 0.68 - Vec3::Y * 0.50) * (r * weight);
-                let contact = at - center;
-                if contact.length_squared() < r * r {
-                    at = center + contact.normalize_or_zero() * (r * 1.002);
-                }
-            }
-            *vertex = at.to_array();
-        }
-        // Contact occlusion stays on the moving weave instead of leaving
-        // the ball brightly lit through the threads just above its surface.
-        if let Some(VertexAttributeValues::Float32x4(colours)) =
-            mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR)
+    fn update(&self, nearby: &[[f32; 4]], buffers: &mut Assets<ShaderBuffer>) {
+        // The header's first three fields are immutable for this pocket.
+        let cache = buffers.get(&self.contacts).expect("net contacts");
+        if cache
+            .cast_slice::<[f32; 4]>()
+            .is_some_and(|rows| rows[1..] == *nearby)
         {
-            for ((c, &light), &p) in colours.iter_mut().zip(&self.light).zip(&self.rest) {
-                let mut value = light;
-                for &center in &nearby {
-                    let d = Vec3::from(p).distance_squared(center) / (r * r);
-                    value *= 0.32 + 0.68 * ((d - 1.) / 2.7).clamp(0., 1.);
-                }
-                *c = [value, value, value, 1.];
-            }
+            return;
         }
-        self.last = nearby;
+        let mut buffer = buffers.get_mut(&self.contacts).expect("net contacts");
+        buffer.clear();
+        buffer.extend_from_slice(&[[
+            self.bed,
+            self.path.neck.y,
+            self.path.ball_radius,
+            nearby.len() as f32,
+        ]]);
+        buffer.extend_from_slice(nearby);
     }
 }
 
 pub fn flex_nets(
-    mut nets: Query<(&mut Net, &mut Mesh3d)>,
+    mut nets: Query<(&Net, &mut Mesh3d)>,
     camera: Single<(&Transform, &Projection), With<Camera3d>>,
     balls: Query<(&Transform, &Visibility), With<BallVisual>>,
-    mut meshes: ResMut<Assets<Mesh>>,
+    mut buffers: ResMut<Assets<ShaderBuffer>>,
+    mut nearby: Local<Vec<[f32; 4]>>,
 ) {
     let (view, projection) = *camera;
     let fov = match projection {
@@ -360,7 +325,7 @@ pub fn flex_nets(
         Projection::Perspective(lens) => Some(lens.fov),
         _ => None,
     };
-    for (mut net, mut handle) in &mut nets {
+    for (net, mut handle) in &mut nets {
         let r = net.path.ball_radius;
         let at = net.path.center + Vec3::Y * net.bed;
         let cutoff = if handle.0 == net.near { 16. } else { 14. };
@@ -369,13 +334,14 @@ pub fn flex_nets(
         {
             if handle.0 != net.far {
                 handle.0 = net.far.clone();
+                net.update(&[], &mut buffers);
             }
             continue;
         }
         if handle.0 != net.near {
             handle.0 = net.near.clone();
         }
-        let mut nearby = Vec::new();
+        nearby.clear();
         for (pose, visible) in &balls {
             let p = pose.translation;
             if *visible != Visibility::Hidden
@@ -383,10 +349,10 @@ pub fn flex_nets(
                 && p.y > net.bed + net.path.neck.y - r
                 && p.xz().distance_squared(net.path.center.xz()) < (3.2 * r).powi(2)
             {
-                nearby.push(p);
+                nearby.push(p.extend(0.).to_array());
             }
         }
-        net.deform(nearby, &mut meshes);
+        net.update(&nearby, &mut buffers);
     }
 }
 
@@ -446,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn pause_seek_and_rewind_restore_the_same_weave_and_contact_shadows() {
+    fn pause_seek_and_rewind_restore_the_same_weave_and_shadow_inputs() {
         let table: TableSpec = ron::from_str(include_str!(
             "../../../../assets/tables/chinese-nine-foot.ron"
         ))
@@ -464,42 +430,46 @@ mod tests {
             let (path, near, far) = surface.nets.pop().unwrap();
             let mut meshes = Assets::<Mesh>::default();
             let far = meshes.add(far.finish());
-            let mut net = Net::new(path, table.height_m, near.finish(), far, &mut meshes);
-            let handle = net.near.clone();
-            let snapshot = |meshes: &Assets<Mesh>| {
-                let mesh = meshes.get(&handle).unwrap();
-                let Some(VertexAttributeValues::Float32x3(vertices)) =
-                    mesh.attribute(Mesh::ATTRIBUTE_POSITION)
-                else {
-                    unreachable!()
-                };
-                let Some(VertexAttributeValues::Float32x4(colors)) =
-                    mesh.attribute(Mesh::ATTRIBUTE_COLOR)
-                else {
-                    unreachable!()
-                };
-                (vertices.clone(), colors.clone())
+            let mut buffers = Assets::default();
+            let net = Net::new(
+                path,
+                table.height_m,
+                meshes.add(near.finish()),
+                far,
+                &mut buffers,
+            );
+            let handle = net.contacts.clone();
+            let snapshot = |buffers: &Assets<ShaderBuffer>| {
+                buffers
+                    .get(&handle)
+                    .unwrap()
+                    .cast_slice::<[f32; 4]>()
+                    .unwrap()
+                    .to_vec()
             };
+            let initial = snapshot(&buffers);
+            assert_eq!(
+                initial,
+                [[table.height_m, path.neck.y, path.ball_radius, 0.]]
+            );
             let (centre, radius) = path.section(0.45);
             let at = Vec3::Y * table.height_m + centre + path.outward * (radius - path.ball_radius);
-            let rest = snapshot(&meshes);
-            net.deform(vec![at], &mut meshes);
-            let loaded = snapshot(&meshes);
-            assert_ne!(rest.0, loaded.0);
-            assert_ne!(rest.1, loaded.1);
-            assert!(
-                loaded
-                    .0
-                    .iter()
-                    .all(|p| Vec3::from(*p).distance(at) >= path.ball_radius)
-            );
-            net.deform(vec![at], &mut meshes);
-            assert_eq!(loaded, snapshot(&meshes));
-            net.deform(vec![at - Vec3::Y * 0.05], &mut meshes);
-            net.deform(vec![at], &mut meshes);
-            assert_eq!(loaded, snapshot(&meshes));
-            net.deform(vec![], &mut meshes);
-            assert_eq!(rest, snapshot(&meshes));
+            let first = at.extend(0.).to_array();
+            let second = (at - Vec3::Y * 0.05).extend(0.).to_array();
+            net.update(&[first], &mut buffers);
+            let loaded = snapshot(&buffers);
+            assert_eq!(loaded[0][3], 1.);
+            assert_eq!(loaded[1], first);
+            net.update(&[first], &mut buffers);
+            assert_eq!(snapshot(&buffers), loaded);
+            net.update(&[first, second], &mut buffers);
+            let both = snapshot(&buffers);
+            assert_eq!(both[0][3], 2.);
+            assert_eq!(both[1..], [first, second]);
+            net.update(&[first], &mut buffers);
+            assert_eq!(snapshot(&buffers), loaded);
+            net.update(&[], &mut buffers);
+            assert_eq!(snapshot(&buffers), initial);
         }
     }
 }

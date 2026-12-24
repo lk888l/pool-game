@@ -58,6 +58,26 @@ fn bundled_file(name: &str) -> PathBuf {
         .join(relative)
 }
 
+/// Physics is an ordered chain and there is just one 3D view. Dispatching
+/// each short system to a worker costs more than running it inline here.
+/// Update, the render thread and GPU still run concurrently.
+fn configure_schedules(app: &mut App) {
+    use bevy::{
+        core_pipeline::schedule::Core3d,
+        ecs::schedule::SingleThreadedExecutor,
+        render::{ExtractSchedule, Render, RenderApp, renderer::RenderGraph},
+    };
+    let inline = |schedule: &mut Schedule| {
+        schedule.set_executor(SingleThreadedExecutor::new());
+    };
+    app.edit_schedule(FixedUpdate, inline);
+    app.sub_app_mut(RenderApp)
+        .edit_schedule(ExtractSchedule, inline)
+        .edit_schedule(Render, inline)
+        .edit_schedule(RenderGraph, inline)
+        .edit_schedule(Core3d, inline);
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args_os()
         .nth(1)
@@ -79,11 +99,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..default()
     };
     window.set_maximized(true);
+    // A single table has many short tasks. More compute workers increased
+    // frame-time spikes during aiming and panning without improving throughput.
+    // Leave IO, async compute and the separate render thread at their defaults.
+    let mut pools = bevy::app::TaskPoolPlugin::default();
+    pools.task_pool_options.compute.max_threads = 2;
     App::new()
         .insert_resource(skins)
         .insert_resource(player)
         .add_plugins(
             DefaultPlugins
+                .set(pools)
                 .set(AssetPlugin {
                     file_path: art_root.to_string_lossy().into_owned(),
                     ..default()
@@ -101,31 +127,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             shaders::BilliardsMaterialsPlugin,
             gt7::Gt7Plugin,
             hud::warmup::WarmupPlugin,
+            configure_schedules,
         ))
         .add_systems(Startup, (studio::spawn, scene::equipment, hud::spawn))
         .add_systems(
             Update,
             (
                 toggle_fullscreen,
-                scene::update_table,
-                scene::spawn_balls,
-                scene::update_balls,
-                scene::update_view,
-                surface::flex_nets,
-                cue::select,
-                cue::clip_near_eye,
-                table_light::upload,
                 studio::finish_gallery,
-                studio::fixture_visibility,
+                // Apply scene spawns before interpolating. Lighting and the
+                // fixture must see the same ball, camera and cue poses.
+                (
+                    scene::update_table,
+                    scene::spawn_balls,
+                    (scene::update_balls, scene::update_view, cue::select),
+                    (surface::flex_nets, cue::clip_near_eye),
+                    (table_light::upload, studio::fixture_visibility),
+                )
+                    .chain(),
                 hud::refresh,
                 hud::update_racks,
                 hud::timeline,
                 hud::update_tip,
                 hud::update_elevation,
-                panel::refresh,
-                hud::drop_ring,
-            )
-                .chain(),
+                panel::refresh.after(toggle_fullscreen),
+                hud::drop_ring
+                    .after(panel::refresh)
+                    .after(scene::update_view),
+            ),
         )
         .run();
     Ok(())

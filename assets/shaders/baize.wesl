@@ -4,7 +4,7 @@ import bevy_pbr::render::{
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::main_pass_post_lighting_processing,
 };
-import package::shaders::table_light::{scene, DYE, CLOTH, strip_response, strip_delta, strip_axis, cue_radius, chalk_mark, room_light};
+import package::shaders::table_light::{scene, DYE, CLOTH, CUE_BOUND, strip_response, strip_delta, strip_axis, cue_radius, chalk_mark, room_light};
 
 struct BaizeParams {
     pile: vec4<f32>,
@@ -16,6 +16,10 @@ struct BaizeParams {
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100)
 var<uniform> baize: BaizeParams;
+@group(constants::MATERIAL_BIND_GROUP) @binding(104)
+var pile_orm: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(105)
+var pile_sampler: sampler;
 
 // Hash integer cells, including negative UVs. Taking fract after a large
 // floating-point multiply used to repeat patches at millimetre scales.
@@ -88,43 +92,32 @@ fn cue_shadow(p: vec3<f32>, light: vec3<f32>, rect: vec4<f32>) -> f32 {
     let front = start.xz - ray_slope*start.y;
     let t = -dot(projected,front)/max(dot(projected,projected),0.01);
     let h = start.y + axis.y*t;
-    let radius = cue_radius(t);
     let side = normalize(vec2<f32>(-projected.y,projected.x));
     let gap = abs(dot(front,side));
-    let half_width = radius * sqrt(1.+pow(abs(dot(ray_slope,side)),2.));
+    let scale = sqrt(1.+pow(abs(dot(ray_slope,side)),2.));
     // Combine emitter width with a small diffuse spread at the fibre tips.
     let penumbra = length(vec2<f32>(dot(abs(side),rect.zw)*h/light.y,0.0025));
+    // Only search the taper where its widest possible projection can overlap.
+    if t <= -penumbra || t >= scene.axis.w+penumbra || gap-penumbra >= CUE_BOUND*scale { return 0.; }
+    let radius = cue_radius(t);
+    let half_width = radius * scale;
     let overlap = min(gap+penumbra,half_width) - max(gap-penumbra,-half_width);
     let tip = smoothstep(-penumbra,penumbra,t);
     let end = 1.-smoothstep(scene.axis.w-penumbra,scene.axis.w+penumbra,t);
     return saturate(overlap/(2.*penumbra)) * tip * end * smoothstep(-radius,radius,h);
 }
 
-fn sphere_visibility(p: vec3<f32>, light: vec3<f32>, rect: vec4<f32>, mask: u32, pixel: f32) -> f32 {
+// All seven strips share a plane. Reuse the same distance and caster
+// bounds for their shadows and for the indirect, near-contact lobe.
+fn sphere_shadow(d: vec3<f32>, dist: f32, p: vec3<f32>, rect: vec4<f32>, pixel: f32) -> f32 {
+    let light = strip_delta(p,rect);
+    if dot(d,light) <= 0. { return 0.; }
     let axis = strip_axis(rect);
     let half_axis = axis*max(rect.z,rect.w);
     let side = normalize(cross(light,axis));
     let ends = mat2x3<f32>(cross(side,normalize(light-half_axis)),cross(side,normalize(light+half_axis)));
-    var visibility = 1.;
-    var bits = mask;
-    var overflow = 32u;
-    let total = u32(scene.counts.w);
-    while bits!=0u || overflow<total {
-        var index = overflow;
-        if bits!=0u {
-            index = countTrailingZeros(bits);
-            bits = bits & (bits-1u);
-        } else { overflow++; }
-        let ball = scene.balls[index].sphere;
-        let d = (ball.xyz-p)/ball.w;
-        let d2 = dot(d,d);
-        // Use the actual elevation for the penumbra reach. The CPU tile
-        // bins expand with height, while contact AO stays local.
-        if d2 > 20.*max(1.,d.y*d.y) || dot(d,light) <= 0. || ball.y < scene.bed.z || ball.y > scene.bed.z + light.y { continue; }
-        let blur = clamp(pixel + min(rect.z,rect.w)*sqrt(d2)/light.y, 0.093,0.33);
-        visibility *= 1.-hidden(d,side,ends,blur);
-    }
-    return visibility;
+    let blur = clamp(pixel + min(rect.z,rect.w)*dist/light.y, 0.093,0.33);
+    return hidden(d,side,ends,blur);
 }
 
 @fragment
@@ -135,6 +128,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var swatch = in;
     swatch.uv.y += tuft.bend_m * .7;
     let pbr = pbr_input_from_standard_material(swatch, is_front);
+    // The two channels share the same bent UVs, mip bias and 16x sampler.
+    let uv = (pbr.material.uv_transform * vec3<f32>(swatch.uv, 1.)).xy;
+    let orm = textureSampleBias(pile_orm, pile_sampler, uv, bindings::view.mip_bias).rg;
     let p = pbr.world_position.xyz;
     let n = pbr.N;
     let t = normalize(in.world_tangent.xyz);
@@ -161,31 +157,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let foot = d + scene.axis.xyz*clamp(-dot(d,scene.axis.xyz),0.,scene.axis.w);
         cue = dot(foot,foot)<0.15;
     }
-    var lambert = 0.;
-    var velvet = 0.;
-    let rough = baize.pile.w * pbr.material.perceptual_roughness / .89;
-    let inv_alpha = 1. / max(rough*rough,.04);
-    for (var i=0u; i<7u; i++) {
-        let rect = scene.strip[i];
-        let delta = strip_delta(p,rect);
-        let inv_distance = inverseSqrt(dot(delta,delta));
-        let l = delta * inv_distance;
-        let response = strip_response(delta,n,rect);
-        let nl = saturate(response.y * inv_distance);
-        var weight = response.x;
-        if mask!=0u || scene.counts.w>32. {
-            weight *= sphere_visibility(p,delta,rect,mask,pixel);
-        }
-        if cue { weight *= 1.-cue_shadow(p,delta,rect); }
-        lambert += weight;
-        // Charlie's cloth distribution with Neubelt visibility.
-        let nh = saturate(dot(fibre,normalize(l+view)));
-        let d = (2.+inv_alpha)*pow(max(1.-nh*nh,0.),.5*inv_alpha);
-        velvet += weight * d * .125 / max(nl+nv-nl*nv,0.001);
-    }
     // Transfer some light returned by the underside of a nearby ball. Its
     // projected solid angle simultaneously displaces the room illumination.
     // Limit this to the indirect lobe, never tinting the direct shadow.
+    var visibility = array<f32,7>(1.,1.,1.,1.,1.,1.,1.);
     var ambient = 1.;
     var bounce = vec3<f32>(0.);
     var bits = mask;
@@ -199,17 +174,44 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let ball = scene.balls[index];
         let sphere = ball.sphere;
         let d = (sphere.xyz-p)/sphere.w;
-        let d2 = max(1.,dot(d,d));
+        let dist2 = dot(d,d);
+        if dist2 <= 20.*max(1.,d.y*d.y) && sphere.y >= scene.bed.z && sphere.y <= scene.bed.z+(scene.lamp.w-p.y) {
+            let dist = sqrt(dist2);
+            for (var i=0u; i<7u; i++) {
+                visibility[i] *= 1.-sphere_shadow(d,dist,p,scene.strip[i],pixel);
+            }
+        }
+        if dist2 >= 20. { continue; }
+        let d2 = max(1.,dist2);
         let occlusion = saturate(dot(n,d)*inverseSqrt(d2)) * (1.-smoothstep(12.,20.,d2)) / d2;
         let average = mix(ball.pigment.rgb,vec3<f32>(.94,.92,.85),select(.07,.47,ball.pigment.w>8.));
         bounce += average * occlusion * smoothstep(1.,1.6,d2);
         ambient *= 1.-0.94*occlusion;
     }
+    var lambert = 0.;
+    var velvet = 0.;
+    let rough = baize.pile.w * orm.g / .89;
+    let inv_alpha = 1. / max(rough*rough,.04);
+    for (var i=0u; i<7u; i++) {
+        let rect = scene.strip[i];
+        let delta = strip_delta(p,rect);
+        let inv_distance = inverseSqrt(dot(delta,delta));
+        let l = delta * inv_distance;
+        let response = strip_response(delta,n,rect);
+        let nl = saturate(response.y * inv_distance);
+        var weight = response.x * visibility[i];
+        if cue { weight *= 1.-cue_shadow(p,delta,rect); }
+        lambert += weight;
+        // Charlie's cloth distribution with Neubelt visibility.
+        let nh = saturate(dot(fibre,normalize(l+view)));
+        let d = (2.+inv_alpha)*pow(max(1.-nh*nh,0.),.5*inv_alpha);
+        velvet += weight * d * .125 / max(nl+nv-nl*nv,0.001);
+    }
     let room = room_light(n) + CLOTH*170.*(1.-n.y);
     let grazing = pow(1.-nv,3.) * (0.90+0.10*along);
     // The baked ORM is smoother at cut tips and rougher in hollows. Its
     // mip chain already filters this finer detail independently of the tufts.
-    let tips = clamp((.89-pbr.material.perceptual_roughness)*16.,-1.,1.);
+    let tips = clamp((.89-orm.g)*16.,-1.,1.);
     let tip_light = 1. + tuft.density*baize.tuft_response.z + tips*baize.tuft_strength*baize.tuft_response.w;
     var fuzz = vec3<f32>(0.019,0.021,0.018)*grazing*tip_light;
     // Match the baked occlusion already applied to the cushion dye.
@@ -219,6 +221,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let direct = scene.lamp.rgb * (lambert*(reflectance+fuzz) + velvet*sheen);
     var out: FragmentOutput;
     out.color = main_pass_post_lighting_processing(pbr,vec4<f32>(
-        bindings::view.exposure * (direct + indirect) * pbr.diffuse_occlusion,1.));
+        bindings::view.exposure * (direct + indirect) * min(pbr.diffuse_occlusion,vec3<f32>(orm.r)),1.));
     return out;
 }

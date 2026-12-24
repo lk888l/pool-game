@@ -1,5 +1,8 @@
 // Shared by the resin and baize shaders. All vectors are world space, metres.
 // Data is packed once per rendered pose in table_light.rs.
+// Conservative for the thickest end of every lathed shaft and butt.
+const CUE_BOUND: f32 = .016;
+
 struct Ball {
     sphere: vec4<f32>,     // centre, radius
     pigment: vec4<f32>,    // linear dye, number

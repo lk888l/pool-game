@@ -426,6 +426,7 @@ fn visible_length(eye: Vec3, cue: &Transform) -> f32 {
 type SectionFilter = (
     Without<Camera3d>,
     Without<crate::scene::Cue>,
+    Without<crate::scene::BallVisual>,
     Without<CueKind>,
 );
 
@@ -452,7 +453,7 @@ pub fn select(
     settings: Res<crate::settings::Settings>,
     controls: Res<crate::controls::Controls>,
     replay: Res<crate::replay::Replay>,
-    mut cues: Query<(&CueKind, &mut Visibility)>,
+    mut cues: Query<(&CueKind, &mut Visibility), Without<crate::scene::Cue>>,
 ) {
     let selected = if let Some((clip, _)) = replay.active() {
         clip.impact.cue
@@ -475,6 +476,15 @@ pub fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_tapers_fit_the_shader_shadow_and_reflection_bound() {
+        for kind in CueKind::ALL {
+            for s in sections(kind) {
+                assert!(s.radius.max(s.bottom) <= 0.016);
+            }
+        }
+    }
 
     #[test]
     fn eye_clearance_only_clips_the_part_of_the_shaft_near_the_lens() {

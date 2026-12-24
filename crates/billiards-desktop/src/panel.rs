@@ -10,11 +10,19 @@ use crate::{
 };
 
 enum Field {
-    Scalar(fn(&mut Draft) -> &mut f32),
+    Scalar(fn(&Draft) -> f32, fn(&mut Draft, f32)),
     BallGrip,
     CueSpeed(CueKind),
     Shaft,
     Volume,
+}
+
+// Generate both accessors from one field path. Rendering a slider only
+// needs shared access to Settings, even when the editor is open.
+macro_rules! scalar {
+    ($($field:tt)+) => {
+        Field::Scalar(|d| d.$($field)+, |d, value| d.$($field)+ = value)
+    };
 }
 
 struct Slider {
@@ -26,9 +34,9 @@ struct Slider {
 }
 
 impl Slider {
-    fn value(&self, d: &mut Draft) -> f32 {
+    fn value(&self, d: &Draft) -> f32 {
         match self.field {
-            Field::Scalar(field) => *field(d),
+            Field::Scalar(read, _) => read(d),
             Field::BallGrip if d.cloth.ball_friction == BallFriction::Frictionless => 0.0,
             Field::BallGrip => d.cloth.ball_friction_scale,
             Field::CueSpeed(cue) => d.cue_speeds_mps.limit(cue, d.cloth.max_speed_mps),
@@ -44,7 +52,7 @@ impl Slider {
             ((value / self.step).round() * self.step).clamp(self.min, self.max)
         };
         match self.field {
-            Field::Scalar(field) => *field(d) = rounded,
+            Field::Scalar(_, write) => write(d, rounded),
             Field::BallGrip => {
                 d.cloth.ball_friction = BallFriction::Alciatore;
                 d.cloth.ball_friction_scale = rounded;
@@ -86,35 +94,35 @@ const PAGES: [&[Slider]; 3] = [
             min: 0.40,
             max: 0.95,
             step: 0.005,
-            field: Field::Scalar(|d| &mut d.cloth.rail_restitution),
+            field: scalar!(cloth.rail_restitution),
         },
         Slider {
             label: ["重碰库降幅", "Hard rail loss"],
             min: 0.,
             max: 0.35,
             step: 0.005,
-            field: Field::Scalar(|d| &mut d.cloth.rail_restitution_drop),
+            field: scalar!(cloth.rail_restitution_drop),
         },
         Slider {
             label: ["库布摩擦", "Rail friction"],
             min: 0.,
             max: 0.30,
             step: 0.005,
-            field: Field::Scalar(|d| &mut d.cloth.rail_friction),
+            field: scalar!(cloth.rail_friction),
         },
         Slider {
             label: ["球球回弹", "Ball rebound"],
             min: 0.8,
             max: 1.,
             step: 0.005,
-            field: Field::Scalar(|d| &mut d.cloth.ball_restitution),
+            field: scalar!(cloth.ball_restitution),
         },
         Slider {
             label: ["重碰球降幅", "Hard ball loss"],
             min: 0.,
             max: 0.15,
             step: 0.005,
-            field: Field::Scalar(|d| &mut d.cloth.ball_restitution_drop),
+            field: scalar!(cloth.ball_restitution_drop),
         },
         Slider {
             label: ["球间摩擦倍率", "Ball grip"],
@@ -130,42 +138,42 @@ const PAGES: [&[Slider]; 3] = [
             min: 0.08,
             max: 0.4,
             step: 0.005,
-            field: Field::Scalar(|d| &mut d.cloth.slide_friction),
+            field: scalar!(cloth.slide_friction),
         },
         Slider {
             label: ["滚动阻力", "Roll drag"],
             min: 0.005,
             max: 0.03,
             step: 0.0005,
-            field: Field::Scalar(|d| &mut d.cloth.roll_friction),
+            field: scalar!(cloth.roll_friction),
         },
         Slider {
             label: ["侧旋衰减 rad/s²", "Spin rad/s²"],
             min: 0.1,
             max: 30.,
             step: 0.1,
-            field: Field::Scalar(|d| &mut d.cloth.spin_decel_rad_s2),
+            field: scalar!(cloth.spin_decel_rad_s2),
         },
         Slider {
             label: ["碰库前后旋衰减", "Roll loss at rail"],
             min: 0.10,
             max: 2.00,
             step: 0.05,
-            field: Field::Scalar(|d| &mut d.cloth.rail_roll_loss_scale),
+            field: scalar!(cloth.rail_roll_loss_scale),
         },
         Slider {
             label: ["开始降弹 m/s", "Loss start m/s"],
             min: 0.,
             max: 2.,
             step: 0.05,
-            field: Field::Scalar(|d| &mut d.cloth.impact_range_mps[0]),
+            field: scalar!(cloth.impact_range_mps[0]),
         },
         Slider {
             label: ["最大降弹 m/s", "Loss end m/s"],
             min: 2.5,
             max: 6.5,
             step: 0.05,
-            field: Field::Scalar(|d| &mut d.cloth.impact_range_mps[1]),
+            field: scalar!(cloth.impact_range_mps[1]),
         },
     ],
     &[
@@ -174,42 +182,42 @@ const PAGES: [&[Slider]; 3] = [
             min: 0.1,
             max: 3.,
             step: 0.01,
-            field: Field::Scalar(|d| &mut d.aim.yaw_mrad),
+            field: scalar!(aim.yaw_mrad),
         },
         Slider {
             label: ["纵向 mrad/px", "Pitch mrad/px"],
             min: 0.1,
             max: 3.,
             step: 0.01,
-            field: Field::Scalar(|d| &mut d.aim.pitch_mrad),
+            field: scalar!(aim.pitch_mrad),
         },
         Slider {
             label: ["精瞄倍率", "Fine aim"],
             min: 0.02,
             max: 1.,
             step: 0.01,
-            field: Field::Scalar(|d| &mut d.aim.fine_scale),
+            field: scalar!(aim.fine_scale),
         },
         Slider {
             label: ["平滑时间 ms", "Smoothing ms"],
             min: 0.,
             max: 60.,
             step: 1.,
-            field: Field::Scalar(|d| &mut d.aim.smoothing_ms),
+            field: scalar!(aim.smoothing_ms),
         },
         Slider {
             label: ["运杆行程倍率", "Cue travel"],
             min: 0.25,
             max: 2.,
             step: 0.01,
-            field: Field::Scalar(|d| &mut d.aim.stroke_scale),
+            field: scalar!(aim.stroke_scale),
         },
         Slider {
             label: ["出杆偏移倍率", "Squirt scale"],
             min: 0.0,
             max: ShotCommand::MAX_SQUIRT_SCALE,
             step: 0.05,
-            field: Field::Scalar(|d| &mut d.aim.squirt_scale),
+            field: scalar!(aim.squirt_scale),
         },
     ],
 ];
@@ -583,8 +591,10 @@ pub fn input(
     window: Single<&Window, With<PrimaryWindow>>,
     actions: Query<(&Action, &RelativeCursorPosition)>,
 ) {
-    settings.consumed = false;
-    if !window.focused || replay.player.is_some() || replay.queued {
+    if settings.consumed {
+        settings.consumed = false;
+    }
+    if !window.focused || replay.player.is_some() {
         settings.calibration = None;
         if let Some(d) = &mut settings.draft {
             d.dragging = None;
@@ -716,7 +726,7 @@ pub fn input(
 }
 
 pub fn refresh(
-    mut settings: ResMut<Settings>,
+    settings: Res<Settings>,
     lang: Res<Language>,
     mut parts: Query<(&Part, &mut Node)>,
     mut captions: Query<(&Caption, &mut Text, &mut TextColor)>,
@@ -731,7 +741,7 @@ pub fn refresh(
         scale.0 = fit;
     }
     let calibrating = settings.calibration.is_some();
-    let Some(d) = &mut settings.draft else {
+    let Some(d) = &settings.draft else {
         for (part, mut node) in &mut parts {
             if matches!(part, Part::Root) && node.display != Display::None {
                 node.display = Display::None;
@@ -745,39 +755,24 @@ pub fn refresh(
     let limit = d.cue_speeds_mps.limit(d.cue, d.cloth.max_speed_mps);
     let speeds = preview_speeds(d.cue, profile, limit);
     for (part, mut node) in &mut parts {
-        match *part {
-            Part::Root => {
-                node.display = if calibrating {
-                    Display::None
-                } else {
-                    Display::Flex
+        let show = match *part {
+            Part::Root => !calibrating,
+            Part::Calibration => d.page == CUE_PAGE,
+            Part::Feel => d.page == FEEL_PAGE,
+            Part::Row(i) => i < page.len(),
+            Part::Fill(i) => {
+                if let Some(slider) = page.get(i) {
+                    let width = percent(100. * slider.fraction(slider.value(d)));
+                    if node.width != width {
+                        node.width = width;
+                    }
                 }
+                continue;
             }
-            Part::Calibration => {
-                node.display = if d.page == CUE_PAGE {
-                    Display::Flex
-                } else {
-                    Display::None
-                }
-            }
-            Part::Feel => {
-                node.display = if d.page == FEEL_PAGE {
-                    Display::Flex
-                } else {
-                    Display::None
-                };
-            }
-            Part::Row(i) => {
-                node.display = if i < page.len() {
-                    Display::Flex
-                } else {
-                    Display::None
-                }
-            }
-            Part::Fill(i) if i < page.len() => {
-                node.width = percent(100. * page[i].fraction(page[i].value(d)))
-            }
-            _ => (),
+        };
+        let display = if show { Display::Flex } else { Display::None };
+        if node.display != display {
+            node.display = display;
         }
     }
     for (action, cursor, mut color) in &mut actions {
@@ -791,18 +786,18 @@ pub fn refresh(
             Action::Apply => true,
             _ => false,
         };
-        color.0 = if cursor.cursor_over() {
+        color.set_if_neq(BackgroundColor(if cursor.cursor_over() {
             Color::srgb(0.23, 0.43, 0.39)
         } else if active {
             ACTIVE
         } else {
             BASE
-        };
+        }));
     }
     for (caption, mut text, mut color) in &mut captions {
         let value = match *caption {
             Caption::Label(i) if i < page.len() => {
-                color.0 = if d.row == i { MINT } else { PAPER };
+                color.set_if_neq(TextColor(if d.row == i { MINT } else { PAPER }));
                 page[i].label[usize::from(!lang.chinese)].to_owned()
             }
             Caption::Value(i) if i < page.len() && matches!(page[i].field, Field::Volume) => {
@@ -829,7 +824,7 @@ pub fn refresh(
             ),
             Caption::Summary if d.page == FEEL_PAGE => profile.description(d.cue, lang.chinese),
             Caption::Tip if d.page == FEEL_PAGE => {
-                color.0 = if d.row == 1 { MINT } else { PAPER };
+                color.set_if_neq(TextColor(if d.row == 1 { MINT } else { PAPER }));
                 continue;
             }
             Caption::Preview(i) if d.page == FEEL_PAGE => format!("{:.3}", speeds[i]),
@@ -947,14 +942,14 @@ mod tests {
         };
         draft.cloth.ball_friction = BallFriction::Frictionless;
         let grip = PAGES[0].last().unwrap();
-        assert_eq!(grip.value(&mut draft), 0.);
+        assert_eq!(grip.value(&draft), 0.);
         grip.change(&mut draft, 0.5);
         assert_eq!(draft.cloth.ball_friction, BallFriction::Alciatore);
-        assert_eq!(grip.value(&mut draft), 0.5);
+        assert_eq!(grip.value(&draft), 0.5);
         let spin = &PAGES[1][2];
         spin.change(&mut draft, 0.);
         assert_eq!(draft.cloth.spin_decel_rad_s2, 0.1);
-        let next = spin.value(&mut draft) + spin.step;
+        let next = spin.value(&draft) + spin.step;
         spin.change(&mut draft, next);
         assert_eq!(draft.cloth.spin_decel_rad_s2, 0.2);
         let cues = cue_sliders(draft.cloth.max_speed_mps);
@@ -962,7 +957,7 @@ mod tests {
             for slider in PAGES.into_iter().flatten().chain(&cues) {
                 let endpoint = if high { slider.max } else { slider.min };
                 slider.change(&mut draft, endpoint);
-                assert!((slider.value(&mut draft) - endpoint).abs() < 1e-5);
+                assert!((slider.value(&draft) - endpoint).abs() < 1e-5);
                 draft.cloth.validate().unwrap();
             }
         }

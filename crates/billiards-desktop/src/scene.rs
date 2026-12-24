@@ -54,6 +54,8 @@ pub struct TableArt<'w> {
     server: Res<'w, AssetServer>,
     patches: Res<'w, ContactPatches>,
     materials: ResMut<'w, Assets<StandardMaterial>>,
+    net_materials: ResMut<'w, Assets<crate::shaders::NetMaterial>>,
+    contacts: ResMut<'w, Assets<bevy::render::storage::ShaderBuffer>>,
 }
 
 impl TableSkins {
@@ -178,7 +180,15 @@ pub fn update_table(
             Visibility::Inherited,
         ))
         .id();
-    surface::build_surface(&mut commands, &mut meshes, &palette, parent, table);
+    surface::build_surface(
+        &mut commands,
+        &mut meshes,
+        &palette,
+        parent,
+        table,
+        &mut art.net_materials,
+        &mut art.contacts,
+    );
     if let Some(skin) = art.skins.0.get(&table.id) {
         let scale = Vec3::new(table.length_m, table.height_m, table.width_m)
             / Vec3::from_array(skin.reference_m);
@@ -265,6 +275,7 @@ pub fn spawn_balls(
     palette: Res<Palette>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut practice: Local<Option<(usize, Entity)>>,
+    mut spheres: Local<BTreeMap<u32, Handle<Mesh>>>,
 ) {
     if practice
         .as_ref()
@@ -284,13 +295,18 @@ pub fn spawn_balls(
         .id();
     let setup = session.setup();
     let center_y = setup.table.height_m + setup.table.ball_radius_m;
-    let sphere = meshes.add(
-        Sphere::new(setup.table.ball_radius_m)
-            .mesh()
-            .uv(96, 64)
-            .with_generated_tangents()
-            .expect("ball sphere generates tangents"),
-    );
+    // The catalog has a fixed set of radii. Keep the GPU mesh and its tangent
+    // frame alive across layout changes, including the trip back to a table.
+    let radius = setup.table.ball_radius_m;
+    let sphere = spheres.entry(radius.to_bits()).or_insert_with(|| {
+        meshes.add(
+            Sphere::new(radius)
+                .mesh()
+                .uv(96, 64)
+                .with_generated_tangents()
+                .expect("ball sphere generates tangents"),
+        )
+    });
     let mut ordinal = 0;
     for ball in &setup.practice.balls {
         let number = crate::ball_set::number(ball.role, &ball.id, ordinal);
@@ -328,6 +344,9 @@ pub fn spawn_balls(
     *practice = Some((session.practice_index(), parent));
 }
 
+// Disjoint from the view, cue root and cue selection systems.
+type BallFilter = (Without<Cue>, Without<Camera3d>, Without<CueKind>);
+
 /// Render at a constant offset of one fixed tick. Sampling both ends of the
 /// step avoids extrapolating the cue ball through a cushion on a fast rebound.
 pub fn update_balls(
@@ -336,7 +355,7 @@ pub fn update_balls(
     sim: Res<SimState>,
     replay: Res<Replay>,
     fixed: Res<Time<Fixed>>,
-    mut balls: Query<(&BallVisual, &mut Transform, &mut Visibility)>,
+    mut balls: Query<(&BallVisual, &mut Transform, &mut Visibility), BallFilter>,
 ) {
     let table = &session.setup().table;
     let alpha = if sim.moving {
@@ -390,8 +409,10 @@ pub fn update_balls(
             })
         };
         if let Some((position, rotation)) = pose {
-            transform.translation = position;
-            transform.rotation = rotation;
+            if transform.translation != position || transform.rotation != rotation {
+                transform.translation = position;
+                transform.rotation = rotation;
+            }
             visible.set_if_neq(Visibility::Visible);
         } else {
             visible.set_if_neq(Visibility::Hidden);
@@ -570,7 +591,7 @@ pub fn update_view(
     } else {
         camera_view(table, state.anchor, &controls)
     };
-    *camera = pose;
+    camera.set_if_neq(pose);
     let (mut cue, mut visible) = cue.into_inner();
     let radius = table.ball_radius_m;
     let (anchor, line, pose) = if let Some((clip, player)) = replay.active() {
@@ -635,9 +656,15 @@ pub fn update_view(
             advance = line.clear_ball(advance, ball.position + Vec3::Y * table.height_m - anchor);
         }
     }
-    cue.translation = anchor + line.apex(line.above_cloth(advance));
+    let translation = anchor + line.apex(line.above_cloth(advance));
     let side = Vec3::Y.cross(axis).normalize();
-    cue.rotation = Quat::from_mat3(&Mat3::from_cols(axis.cross(side), axis, side));
+    let rotation = Quat::from_mat3(&Mat3::from_cols(axis.cross(side), axis, side));
+    let scale = cue.scale;
+    cue.set_if_neq(Transform {
+        translation,
+        rotation,
+        scale,
+    });
 }
 
 #[cfg(test)]
@@ -759,11 +786,16 @@ mod view_tests {
             table.height_m + table.ball_radius_m,
             0.0,
         );
+        let (eye, Lens::Cue { fov, .. }) = camera_view(&table, ball, &controls) else {
+            panic!("expected the cue view at startup");
+        };
+        assert!((eye.translation.distance(ball) - 1.10 / controls.zoom).abs() < 1e-5);
+        assert!((fov.to_degrees() - 25.0).abs() < 1e-4);
         let clip = clip_from_world(&table, ball, &controls, viewport);
         let center = clip.project_point3(ball);
         let edge = clip.project_point3(ball + Vec3::Z * table.ball_radius_m);
         let ball_diameter_in_frame_heights = (edge.x - center.x).abs() * viewport.x / viewport.y;
-        assert!((0.11..0.13).contains(&ball_diameter_in_frame_heights));
+        assert!((0.065..0.075).contains(&ball_diameter_in_frame_heights));
         assert!((-0.55..-0.1).contains(&center.y));
         for kind in CueKind::ALL {
             let line = CueLine::new(
@@ -781,6 +813,10 @@ mod view_tests {
             let far = clip.project_point3(Vec3::new(table.length_m / 2.0, ball.y, z));
             assert!(far.x.abs() < 1.0 && (center.y..1.0).contains(&far.y));
         }
+        // At 1x and above, changing the lens keeps the ball at its 1x height.
+        controls.zoom = 1.0;
+        let normal = clip_from_world(&table, ball, &controls, viewport);
+        let center = normal.project_point3(ball);
         for distance in [0.70, 2.60] {
             controls.distance = distance;
             for zoom in [1.0, 1.5, 2.0] {
@@ -798,8 +834,9 @@ mod view_tests {
         let mut controls = Controls::default();
         let viewport = Vec2::new(1920.0, 1080.0);
         let edge = Vec3::Z * table.ball_radius_m;
+        controls.zoom = 1.0;
         let normal = clip_from_world(&table, Vec3::ZERO, &controls, viewport);
-        for expected in [0.5, 0.68, 0.95, 1.0, 1.21, 1.61, 2.0] {
+        for expected in [0.5, 0.6, 0.68, 0.95, 1.0, 1.21, 1.61, 2.0] {
             controls.zoom = expected;
             let zoomed = clip_from_world(&table, Vec3::ZERO, &controls, viewport);
             let scale = zoomed.project_point3(edge).x / normal.project_point3(edge).x;
@@ -863,6 +900,7 @@ mod view_tests {
         let table = table();
         let mut controls = Controls::default();
         let viewport = Vec2::new(1920.0, 1080.0);
+        controls.zoom = 1.0;
         let normal = clip_from_world(&table, Vec3::ZERO, &controls, viewport);
         controls.zoom = 0.5;
         let pulled_back = clip_from_world(&table, Vec3::ZERO, &controls, viewport);

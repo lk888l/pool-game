@@ -18,7 +18,7 @@ use bevy::{ecs::system::SystemParam, prelude::*};
 use bevy_rapier3d::{prelude::*, rapier::geometry::is_bouncy};
 use billiards_domain::{
     BallFriction, BallId, BallRole, BallSpec, ClothSpec, FactKind, Pocket, Point, RailId, Setup,
-    ShotCommand, ShotFact, TableGeometry,
+    ShotCommand, ShotFact, TableGeometry, TableSpec,
 };
 
 pub const HZ: f64 = 240.0;
@@ -119,6 +119,29 @@ impl Impact {
     }
 }
 
+/// A stationary table including any balls parked on the return wires.
+/// Calibration and the next strike are supplied separately at restore time.
+#[derive(Clone, Debug)]
+pub struct RestingLayout {
+    table: TableSpec,
+    balls: BTreeMap<BallId, BallState>,
+    returns: Vec<ReturnedBall>,
+}
+
+impl RestingLayout {
+    /// The table and all ball IDs must agree. A scratch needs re-spotting
+    /// before the layout can be used as the starting point of another shot.
+    pub fn matches(&self, setup: &Setup) -> bool {
+        let specs = &setup.practice.balls;
+        self.table == setup.table
+            && self.balls.len() == specs.len()
+            && specs.iter().all(|spec| self.balls.contains_key(&spec.id))
+            && specs
+                .iter()
+                .any(|spec| spec.role == BallRole::Cue && !self.balls[&spec.id].removed())
+    }
+}
+
 #[derive(Resource, Default)]
 pub struct SimState {
     pub balls: BTreeMap<BallId, BallState>,
@@ -134,15 +157,41 @@ pub struct SimState {
     // The cloth can become still while balls are still travelling beneath it.
     cloth_moving: bool,
     tick: u64,
-    bed: Option<(TableGeometry, f32)>,
+    bed: Option<(TableGeometry, TableSpec)>,
     placed: BTreeSet<BallId>,
     skip_spin: bool,
 }
 
 impl SimState {
+    /// Include committed placements even before the next fixed tick has
+    /// synchronized their bodies. A ball still rolling in the tray is moving.
+    pub fn resting_layout(&self) -> Option<RestingLayout> {
+        let (_, table) = self.bed.as_ref()?;
+        if self.moving || self.returning() {
+            return None;
+        }
+        let mut balls = self.balls.clone();
+        for ball in balls.values_mut() {
+            // The final step can still have a nonzero incoming velocity.
+            *ball = BallState {
+                height: ball.height,
+                previous_height: ball.height,
+                support: ball.support,
+                pocketed: ball.pocketed,
+                out_of_bounds: ball.out_of_bounds,
+                ..BallState::at_rest(ball.position, ball.rotation)
+            };
+        }
+        Some(RestingLayout {
+            table: table.clone(),
+            balls,
+            returns: self.returns.iter().map(ReturnedBall::at_rest).collect(),
+        })
+    }
+
     /// Energy of live balls above the slate in joules. Does not include
     /// balls already handed to the pocket, where they lose potential energy.
-    pub fn mechanical_energy_j(&self, table: &billiards_domain::TableSpec) -> f64 {
+    pub fn mechanical_energy_j(&self, table: &TableSpec) -> f64 {
         let mass = table.ball_mass_kg as f64;
         let r = table.ball_radius_m as f64;
         self.compression_j
@@ -186,7 +235,7 @@ impl SimState {
             let returned = self.returns.iter().find(|b| b.id == id)?;
             return Some([returned.previous, returned.pose]);
         }
-        let r = self.bed.as_ref()?.1;
+        let r = self.bed.as_ref()?.1.ball_radius_m;
         let pose = |p: Point, h: f32, q| BallPose {
             position: Vec3::new(p.x, r + h, p.z),
             rotation: Quat::from_array(q),
@@ -227,11 +276,12 @@ impl SimState {
     }
 
     fn fits(&self, at: Point, mut occupied: impl Iterator<Item = Point>) -> bool {
-        let Some((geometry, radius)) = &self.bed else {
+        let Some((geometry, table)) = &self.bed else {
             return false;
         };
+        let radius = table.ball_radius_m;
         occupied.all(|other| (at - other).length() >= 2.0 * radius)
-            && geometry.supports_ball(at, *radius)
+            && geometry.supports_ball(at, radius)
     }
 
     pub fn can_place(&self, id: &str, at: Point) -> bool {
@@ -296,15 +346,28 @@ impl SimState {
 #[derive(Resource, Default)]
 pub struct SimControl {
     setup: Option<Setup>,
+    layout: Option<RestingLayout>,
     shot: Option<ShotCommand>,
     cloth: Option<ClothSpec>,
 }
 
 impl SimControl {
     pub fn reset(&mut self, setup: Setup) {
-        self.setup = Some(setup);
-        self.shot = None;
-        self.cloth = None;
+        *self = Self {
+            setup: Some(setup),
+            ..default()
+        };
+    }
+
+    /// Rebuild a saved layout on the next fixed step. Reject a mismatched
+    /// table or ball set without cancelling any commands already queued.
+    pub fn restore(&mut self, setup: Setup, layout: RestingLayout) -> bool {
+        if !layout.matches(&setup) {
+            return false;
+        }
+        self.reset(setup);
+        self.layout = Some(layout);
+        true
     }
 
     /// Swap calibration at the next shot boundary, preserving all ball poses.
@@ -591,11 +654,19 @@ fn reset(
         .iter()
         .map(|p| PocketPath::new(&setup.table, p))
         .collect();
-    state.bed = Some((geometry, radius));
+    state.bed = Some((geometry, setup.table.clone()));
+    if let Some(layout) = control.layout.take() {
+        state.balls = layout.balls;
+        state.returns = layout.returns;
+    }
     for spec in &setup.practice.balls {
-        let pose = BallState::at_rest(spec.position, Quat::IDENTITY.to_array());
-        spawn_ball(&mut commands, &setup, spec, &pose);
-        state.balls.insert(spec.id.clone(), pose);
+        let pose = state
+            .balls
+            .entry(spec.id.clone())
+            .or_insert_with(|| BallState::at_rest(spec.position, Quat::IDENTITY.to_array()));
+        if !pose.removed() {
+            spawn_ball(&mut commands, &setup, spec, pose);
+        }
     }
     commands.insert_resource(ActiveTable { setup });
 }
@@ -740,7 +811,7 @@ fn remember_incoming(
                 impact.free_end = None;
                 impact.initial = *velocity;
                 if velocity.linear.y != 0.
-                    || pose.translation.y > state.bed.as_ref().unwrap().1 + 1e-6
+                    || pose.translation.y > state.bed.as_ref().unwrap().1.ball_radius_m + 1e-6
                 {
                     impact.support = Support::Air;
                 } else {
@@ -853,9 +924,10 @@ fn publish(
     let Some(table) = table else { return };
     let setup = &table.setup;
     let state = &mut *state;
-    let Some((geometry, r)) = &state.bed else {
+    let Some((geometry, _)) = &state.bed else {
         return;
     };
+    let r = setup.table.ball_radius_m;
     if state.moving {
         pocket::advance(&mut state.returns, &state.paths);
         // Keep the actual orientation when dragging a parked ball back out
@@ -879,7 +951,7 @@ fn publish(
         }
         for other in &mut state.returns {
             let before = velocity.linear;
-            if other.pose.position.y > -*r
+            if other.pose.position.y > -r
                 && let Some(impulse) = other.meet_near_mouth(
                     &state.paths[other.pocket],
                     &mut transform.translation,
@@ -963,7 +1035,7 @@ fn publish(
         *velocity = end.v;
         impact.end_support = end.support;
         entry.position = point(transform.translation);
-        entry.height = transform.translation.y - *r;
+        entry.height = transform.translation.y - r;
         entry.vertical_speed = velocity.linear.y;
         if let Some(landing) = impact.landing {
             state
@@ -1031,7 +1103,7 @@ fn publish(
                 },
             });
         } else if flight::beyond(transform.translation, &setup.table)
-            || entry.height < -*r
+            || entry.height < -r
             || (entry.support == Support::RailTop && velocity.linear == Vec3::ZERO)
         {
             entry.out_of_bounds = true;

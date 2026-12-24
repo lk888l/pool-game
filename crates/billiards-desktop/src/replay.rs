@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use bevy::prelude::*;
 use billiards_domain::{BallId, FactKind, TableSpec};
-use billiards_game::{Session, SessionPhase};
+use billiards_game::Session;
 use billiards_sim::{
     HZ, Impact, SimSet, SimState,
     pocket::{BallPose, PocketPath},
@@ -165,9 +165,11 @@ struct PendingStroke {
 
 #[derive(Resource, Default)]
 pub struct Replay {
+    /// Latest live shot, including work in progress.
     pub clip: Option<Clip>,
+    /// Last completed shot while recording, retained until its viewer exits.
+    previous: Option<Clip>,
     pub player: Option<Player>,
-    pub queued: bool,
     pub notice: f32,
     pending: Option<PendingStroke>,
     generation: Option<u64>,
@@ -188,6 +190,7 @@ fn record(
     let shot = report.command;
     let tick = sim.tick();
     let setup = session.setup();
+    let replaying = replay.player.is_some();
     if tick == 1 {
         let (impact, hand) = if let Some(pending) = replay.pending.take() {
             // Session normalizes the direction when accepting the command.
@@ -211,7 +214,9 @@ fn record(
                 None,
             )
         };
-        impacts.write(impact);
+        if !replaying {
+            impacts.write(impact);
+        }
         let mut tracks = BTreeMap::new();
         for id in sim.balls.keys() {
             let mut track = Track::default();
@@ -221,7 +226,9 @@ fn record(
         let cue = setup.practice.cue_ball();
         let anchor =
             sim.poses(&cue.id).expect("cue at strike")[0].position + Vec3::Y * setup.table.height_m;
-        replay.clip = Some(Clip {
+        // R can already be playing this clip if the shot was reserved on
+        // a frame without a fixed step. Move the tracks intact in either case.
+        replay.previous = replay.clip.replace(Clip {
             hand,
             impact,
             launch_speed_mps: report.launch_speed_mps,
@@ -235,7 +242,9 @@ fn record(
     let Some(clip) = &mut replay.clip else { return };
     clip.ticks = tick;
     clip.contacts.extend_from_slice(&sim.impacts);
-    sounds.write_batch(sim.impacts.iter().cloned().map(TableImpact));
+    if !replaying {
+        sounds.write_batch(sim.impacts.iter().cloned().map(TableImpact));
+    }
     for (id, track) in &mut clip.tracks {
         track.push(tick, sim.poses(id).map(|poses| poses[1]));
     }
@@ -247,6 +256,16 @@ fn record(
                 time: clip.strike_time() + tick as f64 / HZ,
                 path,
             });
+        }
+    }
+    if sim
+        .facts
+        .iter()
+        .any(|f| matches!(f.kind, FactKind::Settled))
+    {
+        replay.notice = 0.;
+        if !replaying {
+            replay.previous = None;
         }
     }
 }
@@ -303,15 +322,31 @@ impl Replay {
     }
 
     pub fn active(&self) -> Option<(&Clip, &Player)> {
-        Some((self.clip.as_ref()?, self.player.as_ref()?))
+        let clip = self.previous.as_ref().or(self.clip.as_ref())?;
+        Some((clip, self.player.as_ref()?))
+    }
+
+    pub fn active_mut(&mut self) -> Option<(&Clip, &mut Player)> {
+        let clip = self.previous.as_ref().or(self.clip.as_ref())?;
+        Some((clip, self.player.as_mut()?))
+    }
+
+    pub fn exit(&mut self, session: &Session) {
+        self.player = None;
+        if session.active_report().is_none() {
+            self.previous = None;
+        }
     }
 
     pub fn request(&mut self, session: &Session) {
-        if session.phase() == SessionPhase::InMotion {
-            self.queued = !self.queued;
-        } else if self.clip.is_some() && !session.reset_pending() {
+        // Until the first fixed step, clip still holds the completed shot.
+        let completed = if session.active_report().is_some() {
+            &self.previous
+        } else {
+            &self.clip
+        };
+        if completed.is_some() && !session.reset_pending() {
             self.player = Some(Player::new(&session.setup().table));
-            self.queued = false;
             self.notice = 0.;
         } else {
             self.notice = 1.8;

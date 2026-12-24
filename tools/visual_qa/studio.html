@@ -16,7 +16,7 @@ select,button,a{font:inherit;font-size:14px;color:inherit;background:#1c2623;bor
 button,a{cursor:pointer}button:hover,a:hover,select:hover{background:#263e35} :focus-visible{outline:2px solid var(--sage)}
 button.current{background:var(--sage);color:#0e2319;font-weight:600}
 nav{display:flex;gap:7px;overflow:auto;padding:16px 0 10px;scrollbar-width:thin}
-nav button{white-space:nowrap;font-size:13px;padding:6px 11px}
+nav button{white-space:nowrap;font-size:13px;padding:6px clamp(6px,calc(3vw - 34px),11px)}
 main{max-width:min(100%,max(740px,calc((100vh - 252px)*16 / 9)));margin:auto}
 .legend{margin:4px 0 9px}.legend strong{color:#e8eee9}.legend b{color:var(--sage)}
 figure{position:relative;margin:0;aspect-ratio:16/9;background:#080c0a;overflow:hidden;border-radius:6px;--cut:45%;user-select:none}
@@ -95,24 +95,48 @@ const shots = [
 const get=id=>document.getElementById(id);
 const items=get('views'),slider=get('slider');
 const gt7=location.pathname.endsWith('/gt7.html');
+const fps=location.pathname.endsWith('/fps90.html');
 const base=location.pathname.includes('/tools/visual_qa/')?'../../target/visual-qa/':'';
-const newLabel=gt7?'全场 GT7':'写实版';
+const newLabel=fps?'优化后':gt7?'全场 GT7':'写实版';
 // The portable review includes a movie and report. A source checkout only needs PNGs.
-get('movie').hidden=get('report').hidden=!!base||gt7;
-if(gt7){
- document.title=document.querySelector('h1').textContent='中式台球 · GT7 色调映射对照';
- document.querySelector('.legend strong').textContent='左　TonyMcMapface';
+get('movie').hidden=get('report').hidden=!!base||gt7||fps;
+if(gt7||fps){
+ const timing=gt7?'两次实时采集的时间可能略有偏差。':'';
+ document.title=document.querySelector('h1').textContent=fps?'中式台球 · 性能优化前后画质对照':'中式台球 · GT7 色调映射对照';
+ document.querySelector('.legend strong').textContent=fps?'左　优化前':'左　TonyMcMapface';
  document.querySelector('.legend b').textContent=newLabel+'　右';
  shots.push(
   ['side-vertical','中袋木纹','观察沿木纹分布的漆面高光和黄铜定位点。'],
   ['corner-vertical','角袋俯视','观察库鼻、袋口和木沿的交界。'],
   ['free-opening','杆后开球','比较瞄准时母球的反光和台呢颜色。'],
   ['switch-10','视角切换','从杆后切换到正俯视开球，观察深红木沿和包布库鼻。',24],
-  ['pan-08','镜头横移','观察移动时木沿和台面的边缘。两次实时采集的时间可能略有偏差。',16],
-  ['roll-03','滚动近景','比较运动中球与台面的边缘。两次实时采集的时间可能略有偏差。',20],
+  ['pan-08','镜头横移','观察移动时木沿和台面的边缘。'+timing,16],
+  ['roll-03','滚动近景','比较运动中球与台面的边缘。'+timing,20],
   ['replay-side-039','中袋慢放','逐帧检查进袋时球体与库鼻、袋口的交界。',138],
   ['replay-corner-039','角袋慢放','对照回放中 10 号球和袋口的亮暗层次。',138]
  );
+}
+if(fps){
+ shots.push(
+  ['break-12','十六球开球','对照固定时刻的球体、球影和反射。',30],
+  ['power-005','大力开球','开球杆中杆 11 m/s。逐帧检查母球离台、触球和落回台面时的阴影。',125],
+  ['follow-006','高杆开球','开球杆高杆 11 m/s。观察球体倒影、滚动和台呢上的动态遮挡。',125],
+  ['side-bed','中袋台面','对照袋边的绒毛和缝线。'],
+  ['corner-bed','角袋台面','检查库边与皮革衔接处的阴影。'],
+  ['side-return','中袋回球','查看编织线与回球轨道。'],
+  ['corner-return','角袋回球','查看袋网、支架和回球轨道。'],
+  ['side-flap','中袋皮革','对照缝线与袋口内衬。'],
+  ['corner-flap','角袋皮革','对照翻边与接触阴影。'],
+  ['corner-end','角袋端部','对照角袋末端的编织与金属细节。'],
+  ['free-half','自由练习','观察台呢中段的细节。'],
+  ['free-zoom','自由练习近景','观察放大后的台呢纹理。'],
+  ['free-move','移动母球','比较移动母球时的球影和摆放提示。'],
+  ['free-pocket','自由练习落袋','检查球栏和散球位置。'],
+  ['free-drag','俯视拖球','查看从球栏取出的号码球和放置位置。'],
+  ['free-return','取回母球','观察复位后的台面和球栏。']
+ );
+}
+if(gt7){
  const mask=document.createElement('a');
  mask.id='mask';mask.target='_blank';mask.textContent='校色遮罩 ↗';
  get('right').after(mask);
@@ -160,7 +184,7 @@ function change(i){
 }
 shots.forEach(([file,title],i)=>{
  items.add(new Option(String(i+1).padStart(2,'0')+'　'+title,i));
- if(i<11||(gt7&&shots[i][3])){
+ if(i<11||((gt7||fps)&&shots[i][3])){
   const b=document.createElement('button');
   b.dataset.view=i;
   b.textContent=title;b.onclick=()=>change(i);get('nav').append(b);

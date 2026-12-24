@@ -5,7 +5,7 @@ import bevy_pbr::render::{
     pbr_functions::{calculate_F0_dielectric, main_pass_post_lighting_processing},
     pbr_lighting as lighting,
 };
-import package::shaders::table_light::{scene, Ball, CLOTH, canopy, chalk_mark, room_sampler, room_light};
+import package::shaders::table_light::{scene, Ball, CLOTH, CUE_BOUND, canopy, chalk_mark, room_sampler, room_light};
 
 struct ResinBallParams {
     markings: vec4<f32>,
@@ -83,6 +83,7 @@ fn ink(local: vec3<f32>, base: vec3<f32>, number: f32, aa: f32) -> vec3<f32> {
     let dist = length(disk);
     let band = 1. - smoothstep(.56-aa,.56+aa,abs(local.y));
     let body = mix(IVORY,base,select(1.,band,number>8.));
+    if dist >= .418+aa { return body; }
     let tile = vec2<f32>(number % 4., floor(number * .25));
     let coord = clamp(.5+disk/.69,vec2<f32>(.01),vec2<f32>(.99));
     let sdf = (textureSampleLevel(numerals,numeral_sampler,(tile+coord)*.25,0.).r-.5)*.5;
@@ -103,6 +104,7 @@ fn reflected_pigment(ball: Ball, normal: vec3<f32>, aa: f32) -> vec3<f32> {
         return mix(vec3<f32>(.604,.005,.007),IVORY,smoothstep(.136-aa,.136+aa,angle));
     }
     let coarse = mix(ball.pigment.rgb,IVORY,select(.069,.51,num>8.));
+    if aa >= .27 { return coarse; }
     return mix(ink(local,ball.pigment.rgb,num,aa),coarse,smoothstep(.065,.27,aa));
 }
 
@@ -219,8 +221,8 @@ fn cue_hit(p: vec3<f32>, r: vec3<f32>, limit: f32, footprint: f32,
     let s = clamp((h-z*dot(rel,r))/max(1.-z*z,1e-7),0.,scene.axis.w);
     let offset = s*a-rel;
     let depth = dot(offset,r);
-    let miss = length(offset-r*depth);
-    if depth < -.016 || miss > .016 { return background; }
+    let miss = offset-r*depth;
+    if depth < -CUE_BOUND || dot(miss,miss) > CUE_BOUND*CUE_BOUND { return background; }
     let radial = rel-h*a;
     let dr = r-z*a;
     var nearest = limit;
@@ -269,19 +271,24 @@ fn reflections(p: vec3<f32>, centre: vec3<f32>, normal: vec3<f32>,
     var hit = -1;
     var fraction = 0.;
     let radius = scene.bed.w;
+    let radius2 = radius*radius;
+    let self_limit = .45*radius;
     for (var i=0u; i<u32(scene.counts.w); i++) {
         let ball = scene.balls[i].sphere;
-        if distance(centre,ball.xyz)<.45*radius { continue; }
+        let separation = centre-ball.xyz;
+        if dot(separation,separation)<self_limit*self_limit { continue; }
         let delta = ball.xyz-p;
-        let d2 = max(dot(delta,delta),radius*radius);
+        let d2 = max(dot(delta,delta),radius2);
         let cosine = saturate(dot(normal,delta)*inverseSqrt(d2));
         visibility *= 1.-.86*cosine*radius*radius/d2;
         let t = dot(delta,r);
         if t<=0. || t-radius>=closest { continue; }
-        let miss = length(delta-r*t);
+        let offset = delta-r*t;
+        let miss2 = dot(offset,offset);
         let blur = clamp(t*footprint,.003*radius,.58*radius);
-        if miss>=radius+blur { continue; }
-        let depth = t - sqrt(max(radius*radius-miss*miss,0.));
+        if miss2 >= (radius+blur)*(radius+blur) { continue; }
+        let miss = sqrt(miss2);
+        let depth = t - sqrt(max(radius2-miss*miss,0.));
         if depth>0. && depth<closest {
             closest=depth;
             hit=i32(i);

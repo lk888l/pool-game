@@ -8,27 +8,27 @@ import argparse
 import ctypes as c
 import hashlib
 import json
+import os
 import subprocess
 import time
 from contextlib import contextmanager
 from statistics import median
 
-from run import TEMP, run_pass
+from run import TEMP, read_trajectory, run_pass
 
 
 def compare_trajectories(folder, *, require_opening=False):
     """Flag differences in full-rack shots before comparing moving scenes."""
     checks = {}
-    for name in ("opening", "repeat", "break"):
+    for name in ("opening", "repeat", "break", "power", "follow"):
         paths = [folder.parent / f"studio-{v}" / f"{name}.bin" for v in ("before", "after")]
         if not all(path.is_file() for path in paths):
             if require_opening and name == "opening":
                 raise FileNotFoundError("Capture --modes opening for both builds before benchmarking")
             continue
-        before, after = (path.read_bytes() for path in paths)
-        stride = 16 * (11 * 4 + 1)
-        if not before or not after or len(before) % stride or len(after) % stride:
-            raise ValueError(f"Incomplete 16-ball trace for {name}")
+        (before, stride), (after, other_stride) = map(read_trajectory, paths)
+        if stride != other_stride:
+            raise ValueError(f"Different trace formats for {name}")
         matching = before == after
         checks[name] = {
             "matching": matching,
@@ -121,20 +121,25 @@ def nvidia(adapter):
             memory = (c.c_uint64 * 3)()  # total, free, used
             load = (c.c_uint * 2)()
             temp = c.c_uint()
+            clock = c.c_uint()
+            power = c.c_uint()
             if (
                 lib.nvmlDeviceGetMemoryInfo(handle, c.byref(memory))
                 or lib.nvmlDeviceGetUtilizationRates(handle, c.byref(load))
                 or lib.nvmlDeviceGetTemperature(handle, 0, c.byref(temp))
             ):
                 raise RuntimeError("NVML sampling failed")
-            return {"board_mib": round(memory[2] / 2**20), "gpu_pct": load[0], "gpu_c": temp.value}
+            mhz = None if lib.nvmlDeviceGetClockInfo(handle, 0, c.byref(clock)) else clock.value
+            watts = None if lib.nvmlDeviceGetPowerUsage(handle, c.byref(power)) else power.value / 1000
+            return {"board_mib": round(memory[2] / 2**20), "gpu_pct": load[0], "gpu_c": temp.value,
+                    "graphics_mhz": mhz, "power_w": watts}
 
         yield sample
     finally:
         lib.nvmlShutdown()
 
 
-def observe(process, sample_board, samples):
+def observe(process, sample_board, samples, timeout=150):
     start = time.monotonic()
     # Wait for WDDM to register this PID before creating the query.
     try:
@@ -146,8 +151,8 @@ def observe(process, sample_board, samples):
         idle, total = processor_times()
         while process.poll() is None:
             elapsed = time.monotonic() - start
-            if elapsed > 150:
-                raise TimeoutError("Benchmark exceeded 150 s")
+            if elapsed > timeout:
+                raise TimeoutError(f"Benchmark exceeded {timeout} s")
             idle_now, total_now = processor_times()
             if total_now > total:
                 busy = 100 * (1 - (idle_now - idle) / (total_now - total))
@@ -170,13 +175,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adapter", default="RTX 3050")
     parser.add_argument("--pairs", default=3, type=int)
-    parser.add_argument("--gt7", action="store_true", help="use GT7 review builds and verify activation")
-    parser.add_argument("--modes", choices=["bench", "bench16"], nargs="+", default=["bench", "bench16"])
+    mapping = parser.add_mutually_exclusive_group()
+    mapping.add_argument("--gt7", action="store_true", help="use Tony and GT7 review builds")
+    mapping.add_argument("--same-gt7", action="store_true", help="verify active GT7 on both builds")
+    parser.add_argument("--soak", action="store_true", help="follow the comparison with 15 minutes of bench16")
+    parser.add_argument("--modes", choices=["bench", "bench16", "benchplay"], nargs="+",
+                        default=["bench", "bench16"])
     args = parser.parse_args()
-    root = TEMP / "gt7" if args.gt7 else TEMP
+    if args.same_gt7:
+        os.environ["WGPU_BACKEND"] = "vulkan"
+    if args.pairs < 0 or (args.pairs == 0 and (not args.soak or args.gt7)):
+        parser.error("use at least one pair or run --same-gt7 --pairs 0 --soak")
+    root = TEMP / "gt7" if args.gt7 else TEMP / "fps90" if args.same_gt7 else TEMP
     folder = root / "studio-bench"
     folder.mkdir(exist_ok=True, parents=True)
-    compare_trajectories(folder, require_opening=args.gt7)
+    compare_trajectories(folder, require_opening=args.gt7 or args.same_gt7)
     executables = {
         version: root / f"studio-{version}-workspace" / "review.exe" for version in ("before", "after")
     }
@@ -185,10 +198,14 @@ def main():
             raise FileNotFoundError(exe)
     results = {}
     with nvidia(args.adapter) as sample_board:
-        (folder / "initial.json").write_text(json.dumps(sample_board(), indent=2), encoding="utf-8")
+        if args.pairs:
+            (folder / "initial.json").write_text(json.dumps(sample_board(), indent=2), encoding="utf-8")
         for i in range(1, args.pairs + 1):
             for mode in args.modes:
-                for version, exe in executables.items():
+                order = list(executables.items())
+                if args.same_gt7 and i % 2 == 0:
+                    order.reverse()
+                for version, exe in order:
                     name = f"{mode}-{version}"
                     out = folder / f"{i}-{name}"
                     samples = []
@@ -199,11 +216,15 @@ def main():
                         mode,
                         args.adapter,
                         monitor=lambda p, series=samples: observe(p, sample_board, series),
-                        mapping=("gt7" if version == "after" else "before") if args.gt7 else None,
+                        mapping="gt7" if args.same_gt7 else (
+                            ("gt7" if version == "after" else "before") if args.gt7 else None
+                        ),
                     )
                     (out / "device.json").write_text(json.dumps(samples, indent=2))
-                    filename = "perf-16.json" if mode == "bench16" else "perf.json"
+                    filename = {"bench": "perf.json", "bench16": "perf-16.json", "benchplay": "perf-play.json"}[mode]
                     frame = json.loads((out / filename).read_text())
+                    if args.same_gt7 and frame.get("backend") != "Vulkan":
+                        raise RuntimeError(f"Expected Vulkan in {out}")
                     frame["run"] = i
                     for field, reduce in [
                         ("cpu_pct", median),
@@ -211,6 +232,8 @@ def main():
                         ("board_mib", max),
                         ("game_mib", max),
                         ("gpu_c", max),
+                        ("graphics_mhz", median),
+                        ("power_w", median),
                     ]:
                         data = [s[field] for s in samples if s[field] is not None]
                         frame[field] = reduce(data) if data else None
@@ -220,9 +243,25 @@ def main():
                         key: round(median(r[key] for r in group["runs"]), 3)
                         for key in ("average_fps", "p50_ms", "p95_ms", "p99_ms")
                     }
-                    if args.gt7 and all(r["game_mib"] is not None for r in group["runs"]):
+                    for section in ("periods", "views"):
+                        if section not in frame:
+                            continue
+                        group["median"][section] = {
+                            period: {
+                                key: round(median(r[section][period][key] for r in group["runs"]), 3)
+                                for key in ("average_fps", "p50_ms", "p95_ms", "p99_ms")
+                            } for period in frame[section]
+                        }
+                    if all(r["game_mib"] is not None for r in group["runs"]):
                         group["median"]["game_mib"] = median(r["game_mib"] for r in group["runs"])
                     (folder / "summary.json").write_text(json.dumps(results, indent=2))
+        if args.soak:
+            samples = []
+            out = folder / "soak"
+            run_pass(executables["after"], out, "bench16", args.adapter, cycles=30,
+                     mapping="gt7" if args.gt7 or args.same_gt7 else None,
+                     monitor=lambda p: observe(p, sample_board, samples, timeout=1050))
+            (out / "device.json").write_text(json.dumps(samples, indent=2))
     if args.gt7:
         passed = True
         for mode in args.modes:

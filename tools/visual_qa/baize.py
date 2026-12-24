@@ -13,7 +13,7 @@ import numpy as np
 from scipy.ndimage import gaussian_filter
 
 from gt7 import load
-from run import TEMP
+from run import TEMP, read_trajectory
 
 
 # Native pixels, away from balls, chalk, the shaft and cushion silhouettes.
@@ -57,9 +57,8 @@ def compare(root):
             active = set(re.findall(r"BILLIARDS_TONEMAP active=(\w+)", log))
             if active != {"gt7"} or re.search(r"BILLIARDS_TONEMAP .*fallback", log):
                 raise ValueError(f"Expected GT7 in {build}/{mode}.log")
-    old, new = ((root / build / "opening.bin").read_bytes() for build in builds)
-    stride = 16 * (11 * 4 + 1)
-    if not old or len(old) % stride or old != new:
+    (old, stride), (new, other_stride) = (read_trajectory(root / build / "opening.bin") for build in builds)
+    if stride != other_stride or old != new:
         raise ValueError("Opening trajectory incomplete or changed")
     samples = {}
     for view, boxes in REGIONS.items():

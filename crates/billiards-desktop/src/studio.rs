@@ -194,6 +194,9 @@ pub fn spawn(
     commands.spawn((
         Camera3d::default(),
         crate::gt7::Gt7Camera,
+        // The single table has few instances. Drawing the visible batches
+        // directly saves the per-view GPU binning and indirect argument passes.
+        bevy::render::view::NoIndirectDrawing,
         // From behind the cue, the bed covers most of the baked room. Resolve
         // visibility before evaluating lightmaps and multi-light materials.
         DepthPrepass,
@@ -326,7 +329,7 @@ pub fn finish_gallery(
     }
 }
 
-type BelowFixture = (Without<Ceiling>, Without<Fixture>);
+pub(crate) type BelowFixture = (Without<Ceiling>, Without<Fixture>);
 
 pub fn fixture_visibility(
     controls: Res<Controls>,

@@ -416,6 +416,17 @@ impl Settings {
         };
     }
 
+    /// Restore only the selection. F1 never writes preferences or rolls back
+    /// a calibration. A borrowed break cue still returns to the usual cue.
+    pub fn restore_cue(&mut self, cue: CueKind, borrowed: bool) {
+        if borrowed {
+            self.quick_break = QuickBreak::Armed;
+        } else {
+            self.quick_break = QuickBreak::Off;
+            self.saved.cue = cue;
+        }
+    }
+
     pub fn aim(&self) -> Aim {
         self.saved.aim
     }
