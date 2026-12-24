@@ -85,6 +85,7 @@ fn retry_brings_back_the_edited_nine_ball_rack_and_the_borrowed_break_cue() {
         p.key(F1);
         let world = p.app.world();
         assert_eq!(world.resource::<Session>().current_rack(), Some(Rack::Nine));
+        assert_eq!(world.resource::<Session>().rack_template(), None);
         assert_eq!(layout(&p), original);
         assert!(!p.controls().overview && p.cue_pose().is_some());
         assert!(world.resource::<Settings>().quick_break == QuickBreak::Armed);
@@ -210,6 +211,7 @@ fn retry_respects_the_new_rack_before_tick_one_and_keeps_it_after_a_cancelled_sh
     p.frame(&[], false, Vec2::ZERO);
     let world = p.app.world();
     assert_eq!(world.resource::<Session>().current_rack(), Some(Rack::Six));
+    assert_eq!(world.resource::<Session>().rack_template(), Some(Rack::Six));
     let sim = world.resource::<SimState>();
     assert_eq!(sim.balls.len(), 7);
     assert_eq!(sim.poses("cue"), Some([original; 2]));

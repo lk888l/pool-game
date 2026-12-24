@@ -36,7 +36,9 @@ CLIPS = {
     "replay": tuple((name, 138, 40) for name in ("replay-side", "replay-corner")),
 }
 FREE_VIEWS = ("opening", "half", "zoom", "move", "pocket", "drag", "return", "shuffle")
-RACK_VIEWS = ("nine", "six", "four", "eight", "cue", "draw", "observe", "settings")
+RACK_VIEWS = ("nine", "six", "four", "eight", "cue", "draw", "observe", "settings",
+              "detail", "scatter", "template", "settled",
+              "template-nine", "template-six", "no-template-four")
 SPIN_VIEWS = ("center", "high-right", "locked", "low-left", "limit", "backswing", "strike", "settings", "help")
 VIEW_NAMES = (
     "aim", "overview", "pocket", "corner", "side",
@@ -122,6 +124,9 @@ def prepare(source, work, binary="billiards-visual-review", *, vsync=False):
         manifest.write(f'\n[features]\ndefault=["{binary}"]\n{binary}=[]\n')
     desktop = work / "crates/billiards-desktop"
     entry = (desktop / "src/main.rs").read_text(encoding="utf-8")
+    # Separate invocations of opening/repeat/break must start from the same rack.
+    if "with_rack_seed" in (work / "crates/billiards-game/src/lib.rs").read_text(encoding="utf-8"):
+        entry = entry.replace("GamePlugin::new(catalog)", "GamePlugin::new(catalog).with_rack_seed(42)")
     entry, plugin_count = re.subn(
         r"\.run\(\);", ".add_plugins(visual_review::VisualReview)\n        .run();", entry
     )
@@ -373,7 +378,7 @@ def summarize(output, log, mode, *, vsync=False, cycles=1, fullscreen=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("label", choices=["before", "after", "review", "control", "feel", "physics", "free", "spin", "racks", "stroke", "studio-before", "studio-after", "studio-test", "pockets", "pockets-test", "stroke-before", "stroke-after", "profiles", "flight", "clearance"])
+    parser.add_argument("label", choices=["before", "after", "review", "control", "feel", "physics", "free", "spin", "racks", "template", "stroke", "studio-before", "studio-after", "studio-test", "pockets", "pockets-test", "stroke-before", "stroke-after", "profiles", "flight", "clearance"])
     parser.add_argument(
         "--modes", nargs="+", default=MODES,
         choices=(*MODES, "bench16", "benchplay", "break", "power", "follow", "opening", "repeat", "calibrate", "free", "racks", "spin", "spin-demo", "stroke", "switch", "replay", "resize", "delivery", "contact", "dry-run", "profiles", "flight", "clearance"),

@@ -4,7 +4,7 @@ import bevy_pbr::render::{
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::main_pass_post_lighting_processing,
 };
-import package::shaders::table_light::{scene, DYE, CLOTH, CUE_BOUND, strip_response, strip_delta, strip_axis, cue_radius, chalk_mark, room_light};
+import package::shaders::table_light::{scene, DYE, CLOTH, CUE_BOUND, strip_response, strip_delta, strip_axis, cue_radius, chalk_mark, room_light, paper_mask, PAPER_DYE};
 
 struct BaizeParams {
     pile: vec4<f32>,
@@ -142,7 +142,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let fibre = normalize(n+t*lay);
     // Mix chalk into the dyed fibres before lighting. Ball contact and
     // the cue shadow now cross the string without a bright overlay.
-    let mark = chalk_mark(p.xz,0.5*fwidth(p.xz)) * select(0.,1.,abs(p.y-scene.bed.z)<0.00005 && in.world_normal.y>.9);
+    let bed = select(0.,1.,abs(p.y-scene.bed.z)<0.00005 && in.world_normal.y>.9);
+    let width = .5*fwidth(p.xz);
+    let mark = chalk_mark(p.xz,width) * bed;
+    let paper = paper_mask(p.xz,max(width.x,width.y)) * bed;
     let dye = mix(pbr.material.base_color.rgb * DYE,vec3<f32>(0.76,0.80,0.70),mark);
     let sheen = mix(dye,sqrt(dye),0.22) * baize.pile.z;
     let nap = 1. + baize.pile.y*along + sweep*(0.019+0.017*along);
@@ -219,8 +222,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     fuzz *= in.color.rgb;
     let indirect = (ambient * room + bounce*vec3<f32>(39.,76.,39.)) * (reflectance+sheen*grazing);
     let direct = scene.lamp.rgb * (lambert*(reflectance+fuzz) + velvet*sheen);
+    // The paper receives the same ball shadows, interreflection and cue
+    // occlusion as the bed, without the grazing fuzz of the exposed cloth.
+    let sheet = (PAPER_DYE*(1.+.05*sweep) + vec3<f32>(.018*paper.y + .009*grazing)) *
+        (scene.lamp.rgb*lambert + ambient*room + bounce*vec3<f32>(39.,76.,39.));
+    let cloth = (direct + indirect) * min(pbr.diffuse_occlusion,vec3<f32>(orm.r));
     var out: FragmentOutput;
     out.color = main_pass_post_lighting_processing(pbr,vec4<f32>(
-        bindings::view.exposure * (direct + indirect) * min(pbr.diffuse_occlusion,vec3<f32>(orm.r)),1.));
+        bindings::view.exposure * mix(cloth,sheet,paper.x),1.));
     return out;
 }

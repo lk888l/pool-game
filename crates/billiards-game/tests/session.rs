@@ -12,7 +12,7 @@ use billiards_domain::{
 use billiards_game::{
     GamePlugin, Rack, RuleSet, Ruling, Session, SessionPhase, ShotReport, TrainingRules,
 };
-use billiards_sim::SimState;
+use billiards_sim::{SimControl, SimState, SimulationPlugin};
 
 fn catalog() -> Catalog {
     Catalog::load(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/catalog.ron")).unwrap()
@@ -21,7 +21,11 @@ fn catalog() -> Catalog {
 fn host<R: RuleSet + Clone>(catalog: Catalog, rules: R, steps_per_frame: u32) -> App {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
-        .add_plugins(GamePlugin::new(catalog).with_rules(rules))
+        .add_plugins(
+            GamePlugin::new(catalog)
+                .with_rack_seed(42)
+                .with_rules(rules),
+        )
         .insert_resource(TimeUpdateStrategy::ManualDuration(
             Duration::from_nanos(4_166_667) * steps_per_frame,
         ));
@@ -46,14 +50,14 @@ fn shoot(app: &mut App, speed: f32) -> ShotCommand {
 fn place(app: &mut App, id: &str, at: Point) -> bool {
     app.world_mut()
         .resource_scope(|world, mut sim: Mut<SimState>| {
-            world.resource::<Session>().place_ball(&mut sim, id, at)
+            world.resource_mut::<Session>().place_ball(&mut sim, id, at)
         })
 }
 
 fn shuffle(app: &mut App) -> bool {
     app.world_mut()
         .resource_scope(|world, mut sim: Mut<SimState>| {
-            world.resource::<Session>().shuffle_objects(&mut sim)
+            world.resource_mut::<Session>().shuffle_objects(&mut sim)
         })
 }
 
@@ -106,7 +110,7 @@ fn delayed_strikes_reserve_one_turn_and_preserve_the_physical_clock() {
 }
 
 #[test]
-fn invalid_offsets_and_squirt_are_rejected_before_queueing() {
+fn invalid_offsets_grip_and_squirt_are_rejected_before_queueing() {
     let mut app = host(catalog(), TrainingRules, 4);
     let mut session = app.world_mut().resource_mut::<Session>();
     let shot = ShotCommand::centered(Point::new(1., 0.), 1.);
@@ -120,6 +124,9 @@ fn invalid_offsets_and_squirt_are_rejected_before_queueing() {
             tip: CueTipOffset { side, height },
             ..shot
         }));
+    }
+    for tip_grip in [-0.1, 1.01, f32::NAN, f32::INFINITY] {
+        assert!(!session.shoot(ShotCommand { tip_grip, ..shot }));
     }
     for squirt_scale in [-0.1, 2.01, f32::NAN] {
         assert!(!session.shoot(ShotCommand {
@@ -148,6 +155,7 @@ fn skipping_residual_side_preserves_the_shot_and_adjudicates_exactly_once() {
             side: 0.48,
             height: -0.12,
         },
+        tip_grip: 1.,
         squirt_scale: 1.25,
     };
     assert!(!skip_spin(&mut app));
@@ -778,8 +786,69 @@ fn full_tv_rack_breaks_and_settles_without_losing_a_ball() {
 }
 
 #[test]
-fn reracking_after_a_break_repeats_the_same_motion_including_banks() {
+fn moving_the_cue_or_rejecting_an_edit_keeps_the_template_until_settled() {
     let mut app = host(catalog(), TrainingRules, 1);
+    let paper = |app: &App| app.world().resource::<Session>().rack_template();
+    let eight = app.world().resource::<SimState>().balls["8"].position;
+    assert_eq!(paper(&app), Some(Rack::ChineseEight));
+    assert!(place(&mut app, "cue", Point::new(-0.62, 0.04)));
+    assert!(!place(&mut app, "2", eight));
+    assert!(place(&mut app, "8", eight));
+    assert_eq!(paper(&app), Some(Rack::ChineseEight));
+    let shot = ShotCommand::centered(Point::new(1., 0.), 0.3);
+    assert!(
+        app.world_mut()
+            .resource_mut::<Session>()
+            .shoot_after_ticks(shot, 3)
+    );
+    for _ in 0..12 {
+        app.update();
+        assert_eq!(paper(&app), Some(Rack::ChineseEight));
+    }
+    finish_shot(&mut app);
+    assert_eq!(paper(&app), None);
+    app.world_mut().resource_mut::<Session>().reset();
+    app.update();
+    assert_eq!(paper(&app), Some(Rack::ChineseEight));
+    assert!(place(&mut app, "8", Point::default()));
+    assert_eq!(paper(&app), None);
+}
+
+#[test]
+fn centered_breaks_send_the_second_row_to_the_side_pockets_across_number_draws() {
+    let mut app = host(catalog(), TrainingRules, 1);
+    let mut scored = 0;
+    for _ in 0..16 {
+        let world = app.world_mut();
+        assert!(world.resource_mut::<Session>().rerack(Rack::ChineseEight));
+        let rack = &world.resource::<Session>().setup().practice.balls;
+        let second = [rack[2].id.clone(), rack[3].id.clone()];
+        shoot(&mut app, 11.);
+        // Watch just the opening spread, excluding later incidental pots.
+        for _ in 0..312 {
+            app.world_mut().run_schedule(FixedUpdate);
+        }
+        let mut session = app.world_mut().resource_mut::<Session>();
+        let made = session.active_report().unwrap().facts.iter().any(|fact| {
+            matches!(&fact.kind, FactKind::Pocketed { ball, pocket }
+                if second.contains(ball) && matches!(pocket.as_str(), "pocket-north-middle" | "pocket-south-middle"))
+        });
+        scored += usize::from(made);
+        session.reset();
+        app.world_mut().run_schedule(FixedUpdate);
+    }
+    assert!(scored >= 8, "only {scored}/16 second-row pots");
+}
+
+#[test]
+fn retry_restores_the_same_random_rack_and_motion_including_banks() {
+    let mut app = host(catalog(), TrainingRules, 1);
+    let world = app.world();
+    let original = world.resource::<Session>().setup().practice.clone();
+    let saved = world
+        .resource::<Session>()
+        .practice_snapshot(world.resource::<SimState>())
+        .unwrap();
     let run = |app: &mut App| {
         shoot(app, 11.);
         let mut frames = Vec::new();
@@ -811,11 +880,18 @@ fn reracking_after_a_break_repeats_the_same_motion_including_banks() {
         panic!("break did not settle");
     };
     let initial = run(&mut app);
+    assert_eq!(app.world().resource::<Session>().rack_template(), None);
     assert!(
         app.world_mut()
             .resource_mut::<Session>()
             .rerack(Rack::ChineseEight)
     );
+    app.update();
+    let mut session = app.world_mut().resource_mut::<Session>();
+    assert_ne!(session.setup().practice, original);
+    assert!(session.restore_practice(&saved));
+    assert_eq!(session.setup().practice, original);
+    assert_eq!(session.rack_template(), Some(Rack::ChineseEight));
     app.update();
     let repeated = run(&mut app);
     for (tick, (a, b)) in initial.iter().zip(&repeated).enumerate() {
@@ -834,8 +910,14 @@ fn reracking_after_a_break_repeats_the_same_motion_including_banks() {
 #[test]
 fn breaking_a_tight_rack_transfers_energy_across_the_table() {
     use std::collections::BTreeSet;
-    let mut app = host(catalog(), TrainingRules, 1);
-    let table = app.world().resource::<Session>().setup().table.clone();
+    // Retain an exactly symmetric reference for the coupled collision solver.
+    let setup = catalog().setup(0).unwrap();
+    let table = setup.table.clone();
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, SimulationPlugin));
+    app.finish();
+    app.cleanup();
+    app.update();
     // Include gravitational potential, vertical motion and any contact
     // spring still compressed across a step boundary.
     let energy = |sim: &SimState| 2. * sim.mechanical_energy_j(&table) as f32 / table.ball_mass_kg;
@@ -847,10 +929,10 @@ fn breaking_a_tight_rack_transfers_energy_across_the_table() {
         (11., -0.5),
         (11., 0.5),
     ] {
-        let mut session = app.world_mut().resource_mut::<Session>();
-        assert!(session.rerack(Rack::ChineseEight));
+        let mut control = app.world_mut().resource_mut::<SimControl>();
+        control.reset(setup.clone());
         let direction = Point::new(1., angle.to_radians().tan());
-        assert!(session.shoot(ShotCommand::centered(direction, speed)));
+        control.strike(ShotCommand::centered(direction, speed));
         let mut crossed = BTreeSet::new();
         let mut previous_energy = 0.;
         let mut first = None;
@@ -950,7 +1032,8 @@ fn opening_presets_replace_the_whole_set_and_only_shuffle_active_balls() {
             original.practice.cue_ball().position
         );
         let foot = original.table.length_m / 4.;
-        assert_eq!(sim.balls["1"].position, Point::new(foot, 0.));
+        let apex = &app.world().resource::<Session>().setup().practice.balls[1].id;
+        assert_eq!(sim.balls[apex].position, Point::new(foot, 0.));
         let mut rows = vec![0; widths.len()];
         let diameter = original.table.ball_radius_m * 2.;
         for n in 1..=count {
@@ -959,7 +1042,7 @@ fn opening_presets_replace_the_whole_set_and_only_shuffle_active_balls() {
             assert!(sim.can_place(&id, at));
             let i = ((at.x - foot) / (diameter * 0.866)).round() as usize;
             rows[i] += 1;
-            if n != 1 {
+            if &id != apex {
                 assert!(sim.balls.values().any(|b| {
                     b.position.x < at.x && (at - b.position).length() < diameter + 0.0002
                 }));
@@ -974,20 +1057,21 @@ fn opening_presets_replace_the_whole_set_and_only_shuffle_active_balls() {
         };
         assert_eq!(sim.balls[center].position.z, 0.);
         assert!((sim.balls[center].position.x - foot - diameter * 3_f32.sqrt()).abs() < 0.0004);
-        if rack == Rack::ChineseEight {
-            for ball in &original.practice.balls {
-                assert_eq!(sim.balls[&ball.id].position, ball.position);
-            }
-        }
+        let paper = (rack != Rack::Four).then_some(rack);
+        assert_eq!(app.world().resource::<Session>().rack_template(), paper);
         assert!(shuffle(&mut app));
+        assert_eq!(app.world().resource::<Session>().rack_template(), None);
         app.update();
         assert_eq!(app.world().resource::<SimState>().balls.len(), count + 1);
         assert!(app.world_mut().resource_mut::<Session>().rerack(rack));
         app.update();
+        let session = app.world().resource::<Session>();
+        let apex = &session.setup().practice.balls[1].id;
         assert_eq!(
-            app.world().resource::<SimState>().balls["1"].position,
+            app.world().resource::<SimState>().balls[apex].position,
             Point::new(foot, 0.)
         );
+        assert_eq!(session.rack_template(), paper);
     }
     let mut drill = host(three_ball_catalog(), TrainingRules, 4);
     let mut session = drill.world_mut().resource_mut::<Session>();
@@ -1011,6 +1095,10 @@ fn full_power_breaks_hit_every_rack_and_settle_before_the_next_rerack() {
         let shot = shoot(&mut app, speed);
         assert!(!app.world_mut().resource_mut::<Session>().rerack(Rack::Four));
         app.update();
+        assert_eq!(
+            app.world().resource::<Session>().rack_template(),
+            (rack != Rack::Four).then_some(rack)
+        );
         let setup = app.world().resource::<Session>().setup();
         let launch =
             billiards_sim::launch_velocity(shot, setup.table.ball_radius_m, &setup.cloth).unwrap();
@@ -1018,6 +1106,7 @@ fn full_power_breaks_hit_every_rack_and_settle_before_the_next_rerack() {
         assert!((cue.velocity.x - launch.linear.x).abs() < 1e-4);
         assert!(cue.vertical_speed > 0. && cue.height > 0.);
         let report = finish_shot(&mut app);
+        assert_eq!(app.world().resource::<Session>().rack_template(), None);
         assert_eq!(report.command, shot);
         let contacts = report
             .facts

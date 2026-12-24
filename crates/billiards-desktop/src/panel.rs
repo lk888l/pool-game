@@ -6,7 +6,7 @@ use billiards_game::{Session, SessionPhase};
 use crate::{
     controls::preview_speeds,
     hud::Language,
-    settings::{CueKind, CueProfile, Draft, Settings, TipHardness},
+    settings::{CueKind, CueProfile, Draft, Settings, SideSpinMode, TipHardness},
 };
 
 enum Field {
@@ -222,6 +222,8 @@ const PAGES: [&[Slider]; 3] = [
     ],
 ];
 
+const MOUSE_PAGE: usize = 2;
+const SIDE_SPIN_ROW: usize = PAGES[MOUSE_PAGE].len();
 const CUE_PAGE: usize = PAGES.len();
 const FEEL_PAGE: usize = CUE_PAGE + 1;
 const FEEL_SLIDERS: &[Slider] = &[Slider {
@@ -263,6 +265,7 @@ fn cue_sliders(cloth_limit: f32) -> [Slider; CueKind::ALL.len() + 1] {
 pub enum Action {
     Page(usize),
     Cue(CueKind),
+    SideSpin(SideSpinMode),
     Tip(TipHardness),
     ResetCue,
     Slide(usize),
@@ -276,6 +279,7 @@ pub enum Action {
 pub enum Part {
     Root,
     Row(usize),
+    SideSpin,
     Feel,
     Calibration,
     Fill(usize),
@@ -285,6 +289,7 @@ pub enum Part {
 pub enum Caption {
     Label(usize),
     Value(usize),
+    SideSpin,
     Reference,
     Tip,
     Preview(usize),
@@ -458,6 +463,30 @@ pub fn spawn(commands: &mut Commands, lang: &Language, font: impl Fn(f32, FontWe
                     ));
                 });
             }
+            p.spawn((Part::SideSpin, line(34.))).with_children(|p| {
+                p.spawn((
+                    Caption::SideSpin,
+                    Node {
+                        width: px(114),
+                        ..default()
+                    },
+                    Text::new(lang.text("左右加塞", "Side spin")),
+                    font(14., FontWeight::MEDIUM),
+                    TextColor(PAPER),
+                ));
+                for (mode, label) in [
+                    (
+                        SideSpinMode::BridgePivot,
+                        lang.text("手架旋转", "Bridge pivot"),
+                    ),
+                    (
+                        SideSpinMode::Parallel,
+                        lang.text("平行移动", "Parallel shift"),
+                    ),
+                ] {
+                    p.spawn(button(Action::SideSpin(mode), label.to_owned()));
+                }
+            });
             p.spawn((
                 Part::Feel,
                 Node {
@@ -672,6 +701,13 @@ pub fn input(
     if d.page == CUE_PAGE && (next_page.is_some() || d.cue != previous_cue) {
         d.row = CueKind::ALL.iter().position(|&cue| cue == d.cue).unwrap();
     }
+    if d.page == MOUSE_PAGE
+        && let Some(Action::SideSpin(mode)) = clicked
+    {
+        d.row = SIDE_SPIN_ROW;
+        d.dragging = None;
+        d.aim.side_spin_mode = mode;
+    }
     if d.page == FEEL_PAGE {
         match clicked {
             Some(Action::Tip(tip)) => {
@@ -688,7 +724,7 @@ pub fn input(
     }
     let cues = cue_sliders(d.cloth.max_speed_mps);
     let page = sliders(d.page, &cues);
-    let rows = page.len() + usize::from(d.page == FEEL_PAGE);
+    let rows = page.len() + usize::from(matches!(d.page, MOUSE_PAGE | FEEL_PAGE));
     if keys.just_pressed(KeyCode::ArrowDown) {
         d.row = (d.row + 1) % rows;
     } else if keys.just_pressed(KeyCode::ArrowUp) {
@@ -700,6 +736,12 @@ pub fn input(
         if let Some(slider) = page.get(d.row) {
             let next = slider.value(d) + change as f32 * slider.step;
             slider.change(d, next);
+        } else if d.page == MOUSE_PAGE {
+            d.aim.side_spin_mode = if change < 0 {
+                SideSpinMode::BridgePivot
+            } else {
+                SideSpinMode::Parallel
+            };
         } else {
             let profile = d.cue_profiles.edit(d.cue);
             let index = (profile.tip as i32 + change).clamp(0, TipHardness::ALL.len() as i32 - 1);
@@ -758,6 +800,7 @@ pub fn refresh(
         let show = match *part {
             Part::Root => !calibrating,
             Part::Calibration => d.page == CUE_PAGE,
+            Part::SideSpin => d.page == MOUSE_PAGE,
             Part::Feel => d.page == FEEL_PAGE,
             Part::Row(i) => i < page.len(),
             Part::Fill(i) => {
@@ -782,6 +825,7 @@ pub fn refresh(
         let active = match *action {
             Action::Page(i) => d.page == i,
             Action::Cue(kind) => d.cue == kind,
+            Action::SideSpin(mode) => d.aim.side_spin_mode == mode,
             Action::Tip(tip) => profile.tip == tip,
             Action::Apply => true,
             _ => false,
@@ -823,6 +867,10 @@ pub fn refresh(
                 speeds[1]
             ),
             Caption::Summary if d.page == FEEL_PAGE => profile.description(d.cue, lang.chinese),
+            Caption::SideSpin if d.page == MOUSE_PAGE => {
+                color.set_if_neq(TextColor(if d.row == SIDE_SPIN_ROW { MINT } else { PAPER }));
+                continue;
+            }
             Caption::Tip if d.page == FEEL_PAGE => {
                 color.set_if_neq(TextColor(if d.row == 1 { MINT } else { PAPER }));
                 continue;
@@ -872,18 +920,31 @@ pub fn refresh(
                     "More drag shortens roll. Loss uses normal speed.",
                 )
                 .to_owned(),
-            Caption::Summary if d.page == 2 && d.row == 4 => lang
+            Caption::Summary if d.page == MOUSE_PAGE && d.row == 4 => lang
                 .text(
                     "只改变球杆行程。按 K 校准自然前推的力度。",
                     "Travel only. Press K to calibrate shot power.",
                 )
                 .to_owned(),
-            Caption::Summary if d.page == 2 && d.row == 5 => lang
+            Caption::Summary if d.page == MOUSE_PAGE && d.row == 5 => lang
                 .text(
-                    "只调加塞时的初始偏角。设为 0 仍有回弯和碰球抛掷。",
-                    "Only scales deflection. At zero, swerve and throw still apply.",
+                    "只调母球相对杆轴的初偏。设为 0 仍有回弯和碰球抛掷。",
+                    "Scales deflection from the cue. Swerve and throw still apply.",
                 )
                 .to_owned(),
+            Caption::Summary if d.page == MOUSE_PAGE && d.row == SIDE_SPIN_ROW => {
+                match d.aim.side_spin_mode {
+                    SideSpinMode::BridgePivot => lang.text(
+                        "左右加塞时，球杆绕母球球心后方 25 cm 的手架转动。",
+                        "The cue pivots 25 cm behind the cue ball centre.",
+                    ),
+                    SideSpinMode::Parallel => lang.text(
+                        "左右加塞时，整支球杆平移，杆轴与瞄准线平行。",
+                        "The cue shifts sideways, parallel to the aim line.",
+                    ),
+                }
+                .to_owned()
+            }
             Caption::Summary => lang
                 .text(
                     "Shift 或右键锁定俯仰精瞄。平滑设为 0 可关闭。",
@@ -1055,8 +1116,17 @@ mod tests {
         }
         key(&mut app, KeyCode::ArrowLeft);
         key(&mut app, KeyCode::Tab);
+        let mode = |app: &App| app.world().resource::<Settings>().side_spin_mode();
+        assert_eq!(mode(&app), SideSpinMode::BridgePivot);
         key(&mut app, KeyCode::ArrowUp);
         key(&mut app, KeyCode::ArrowRight);
+        assert_eq!(mode(&app), SideSpinMode::Parallel);
+        key(&mut app, KeyCode::ArrowLeft);
+        assert_eq!(mode(&app), SideSpinMode::BridgePivot);
+        click(&mut app, Action::SideSpin(SideSpinMode::Parallel), 0.);
+        assert_eq!(mode(&app), SideSpinMode::Parallel);
+        key(&mut app, KeyCode::ArrowUp);
+        key(&mut app, KeyCode::ArrowRight); // Squirt remains independent
         key(&mut app, KeyCode::Tab);
         key(&mut app, KeyCode::ArrowLeft); // Selected snooker cue
         key(&mut app, KeyCode::ArrowUp);
@@ -1102,6 +1172,7 @@ mod tests {
         assert!((read(&app) - 0.625).abs() < 1e-6);
         let mut saved = Settings::load(&path);
         assert_eq!(saved.cue(), CueKind::Snooker);
+        assert_eq!(saved.side_spin_mode(), SideSpinMode::Parallel);
         assert_eq!(saved.profile(), custom);
         assert!((saved.aim().strike_volume - 0.60).abs() < 1e-6);
         assert!((saved.speed_limit(12.) - 6.4).abs() < 1e-6);
@@ -1120,7 +1191,9 @@ mod tests {
         assert!((cloth.rail_roll_loss_scale - 0.95).abs() < 1e-6);
         key(&mut app, KeyCode::F2);
         key(&mut app, KeyCode::Home);
+        assert_eq!(mode(&app), SideSpinMode::BridgePivot);
         key(&mut app, KeyCode::Escape);
+        assert_eq!(mode(&app), SideSpinMode::Parallel);
         assert!((app.world().resource::<Settings>().speed_limit(12.) - 6.4).abs() < 1e-6);
         assert_eq!(profile(&app), custom);
         key(&mut app, KeyCode::F2);
@@ -1132,6 +1205,7 @@ mod tests {
         let mut reset = Settings::load(&path);
         assert_eq!(reset.cue(), CueKind::Chinese);
         assert_eq!(reset.aim().squirt_scale, 1.);
+        assert_eq!(reset.side_spin_mode(), SideSpinMode::BridgePivot);
         reset.toggle_break();
         assert_eq!(reset.speed_limit(12.), 12.);
         reset.cycle_cue();

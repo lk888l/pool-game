@@ -1,6 +1,8 @@
+mod chalk;
 mod racks;
 mod tip;
 pub mod warmup;
+pub use chalk::update_chalk;
 pub use racks::{RackButton, update_racks};
 pub use tip::{update_elevation, update_tip};
 
@@ -210,25 +212,44 @@ pub fn spawn(
             Node {
                 top: px(12),
                 right: px(22),
-                align_items: AlignItems::End,
+                flex_direction: FlexDirection::Row,
+                column_gap: px(14),
+                align_items: AlignItems::Center,
                 ..panel_node.clone()
             },
             BackgroundColor(panel),
             panel_border,
         ))
         .with_children(|p| {
-            p.spawn((
-                Label::Phase,
-                Text::default(),
-                font(16.0, FontWeight::SEMIBOLD),
-                TextColor(ink(222, 184, 114)),
-            ));
-            p.spawn((
-                Label::Readout,
-                Text::default(),
-                font(12.5, FontWeight::NORMAL),
-                TextColor(ink(178, 184, 190)),
-            ));
+            p.spawn(Node {
+                flex_direction: FlexDirection::Column,
+                row_gap: px(3),
+                ..default()
+            })
+            .with_children(|p| {
+                p.spawn(Node {
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    column_gap: px(15),
+                    ..default()
+                })
+                .with_children(|p| {
+                    chalk::caption(p, font);
+                    p.spawn((
+                        Label::Phase,
+                        Text::default(),
+                        font(16.0, FontWeight::SEMIBOLD),
+                        TextColor(ink(222, 184, 114)),
+                    ));
+                });
+                p.spawn((
+                    Label::Readout,
+                    Text::default(),
+                    font(12.5, FontWeight::NORMAL),
+                    TextColor(ink(178, 184, 190)),
+                ));
+            });
+            chalk::icon(p, &mut images);
             tip::spawn(p, ivory.clone());
         });
     commands
@@ -551,6 +572,7 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
                 "O 俯视  ·  拖动桌上球或球盘里的球  ·  点选摆法或按 8 / 9 / 6 / 4 重摆\n",
                 "按住 V 自由观察  ·  鼠标转向  ·  WASD 移动  ·  Q / E 升降  ·  松开返回\n",
                 "按住 E 移动鼠标调打点  ·  Shift 微调  ·  右键回中  ·  松开 E 确认\n",
+                "G 给当前球杆补粉  ·  右上白圈标出皮头接触区，蓝色为巧粉，褐色为磨损\n",
                 "按住 S 后拉再前推，触球前松开取消，触球后可继续前推送杆，松开隐藏\n",
                 "避障优先保留打点，抬到 7° 仍受阻时上移打点  ·  仅剩原地侧旋时，按空格跳过余转\n",
                 "按住 B 向上抬杆、向下降杆  ·  Shift 微调  ·  右键复位  ·  松开 B 确认  ·  Esc 取消\n",
@@ -565,6 +587,7 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
                 "O  Overview. Drag balls from table or tray. Click a rack or press 8 / 9 / 6 / 4.\n",
                 "Hold V to look around. Mouse to turn, WASD to move, Q / E for height. Release to return.\n",
                 "Hold E and move to set spin. Shift for precision, RMB to center. Release E to confirm.\n",
+                "G  Chalk the current cue. The white ring marks contact. Blue is chalk, brown is exposed leather.\n",
                 "Hold S to stroke and follow through. Release early to cancel or after contact to hide.\n",
                 "Auto clearance raises the cue to 7° before raising the tip. Space skips spin in place.\n",
                 "Hold B and move up or down to elevate. Shift for precision, RMB resets. Release to confirm.\n",

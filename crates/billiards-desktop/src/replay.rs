@@ -4,13 +4,19 @@ use std::collections::{BTreeMap, VecDeque};
 
 use bevy::prelude::*;
 use billiards_domain::{BallId, FactKind, TableSpec};
-use billiards_game::Session;
+use billiards_game::{Rack, Session};
 use billiards_sim::{
     HZ, Impact, SimSet, SimState,
     pocket::{BallPose, PocketPath},
 };
 
-use crate::{controls::ADDRESS_GAP_M, delivery::Delivery, impact::CueImpact, settings::Settings};
+use crate::{
+    chalk::{Chalk, Face},
+    controls::ADDRESS_GAP_M,
+    delivery::Delivery,
+    impact::CueImpact,
+    settings::Settings,
+};
 
 pub const TEST_CUE_SECONDS: f64 = 0.4;
 
@@ -102,6 +108,8 @@ impl StrokeTrace {
 }
 
 pub struct Clip {
+    paper: Option<Rack>,
+    chalk: [Face; 2],
     pub impact: CueImpact,
     pub launch_speed_mps: f32,
     pub contacts: Vec<Impact>,
@@ -113,6 +121,15 @@ pub struct Clip {
 }
 
 impl Clip {
+    pub fn chalk_at(&self, time: f64) -> &Face {
+        &self.chalk[usize::from(time >= self.strike_time())]
+    }
+
+    pub fn rack_template(&self, time: f64) -> Option<Rack> {
+        self.paper
+            .filter(|_| time < self.strike_time() + self.ticks as f64 / HZ)
+    }
+
     pub fn delivery(&self) -> Option<&Delivery> {
         self.hand.as_ref().map(|hand| &hand.delivery)
     }
@@ -179,6 +196,7 @@ fn record(
     session: Res<Session>,
     sim: Res<SimState>,
     settings: Res<Settings>,
+    mut chalk: ResMut<Chalk>,
     mut replay: ResMut<Replay>,
     mut impacts: MessageWriter<CueImpact>,
     mut sounds: MessageWriter<TableImpact>,
@@ -229,6 +247,10 @@ fn record(
         // R can already be playing this clip if the shot was reserved on
         // a frame without a fixed step. Move the tracks intact in either case.
         replay.previous = replay.clip.replace(Clip {
+            paper: session.rack_template(),
+            // Only this live tick consumes chalk. Playback can emit the same
+            // sound event repeatedly, or be showing an entirely different cue.
+            chalk: chalk.strike(impact.cue, shot),
             hand,
             impact,
             launch_speed_mps: report.launch_speed_mps,
@@ -644,6 +666,8 @@ mod tests {
             (CueKind::Break, 11.),
         ] {
             let clip = Clip {
+                paper: None,
+                chalk: default(),
                 impact: test_impact(cue, speed),
                 contacts: Vec::new(),
                 launch_speed_mps: speed,
@@ -680,6 +704,8 @@ mod tests {
             })
             .collect();
         let clip = Clip {
+            paper: None,
+            chalk: default(),
             impact: test_impact(CueKind::default(), 2.),
             contacts: Vec::new(),
             launch_speed_mps: 2.,

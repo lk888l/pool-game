@@ -5,7 +5,7 @@ use bevy_rapier3d::prelude::{PhysicsSet, RapierBevyComponentApply, RigidBody, Ve
 use billiards_domain::{
     BallFriction, BallRole, Catalog, CueTipOffset, FactKind, Point, Setup, ShotCommand,
 };
-use billiards_sim::{BallState, HZ, SimControl, SimState, SimulationPlugin};
+use billiards_sim::{BallState, HZ, ImpactKind, SimControl, SimState, SimulationPlugin};
 
 fn equipment() -> Setup {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/catalog.ron");
@@ -110,6 +110,85 @@ impl Table {
 
 const AWAY: Point = Point::new(-0.8, -0.42);
 const EAST: Point = Point::new(1.0, 0.0);
+
+#[test]
+fn a_ball_can_rebound_into_another_ball_in_the_same_tick() {
+    let setup = equipment();
+    let rail = 0.5 * setup.table.length_m - setup.table.ball_radius_m;
+    let diameter = 2. * setup.table.ball_radius_m;
+    let mut table = Table::level(
+        setup.clone(),
+        Point::new(rail - 0.0005, 0.),
+        Point::new(rail - 0.045, 0.0372),
+        EAST,
+        2.,
+    );
+    table.tick();
+    let hits: Vec<_> = table
+        .state()
+        .impacts
+        .iter()
+        .filter(|hit| matches!(hit.kind, ImpactKind::Cushion | ImpactKind::Ball(_)))
+        .collect();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    assert_eq!(hits[0].kind, ImpactKind::Cushion);
+    assert_eq!(hits[1].kind, ImpactKind::Ball(table.object.clone()));
+    assert!(hits[0].time_in_tick < hits[1].time_in_tick);
+    assert!(hits[1].incoming.x < 0.);
+    for _ in 0..12 {
+        let state = table.state();
+        let target = &state.balls[&table.object];
+        assert!(target.velocity.z > 0.);
+        assert!((target.position - state.balls[&table.cue].position).length() >= diameter - 1e-6);
+        assert!(state.mechanical_energy_j(&setup.table) <= 2. * setup.table.ball_mass_kg as f64);
+        table.tick();
+    }
+}
+
+#[test]
+fn a_break_that_banks_the_cue_into_the_fourteen_stays_stable() {
+    // Regression from a loose back two rows. Missing the bank's second hit
+    // left two centres overlapping when a third ball reached them.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/catalog.ron");
+    let mut setup = Catalog::load(path).unwrap().setup(0).unwrap();
+    let back = [323., 18., 13., 319., 338., 336., 32., 332., 330.];
+    for (ball, um) in setup.practice.balls[7..].iter_mut().zip(back) {
+        ball.position.x = ((ball.position.x * 1e6).round() + um) / 1e6;
+    }
+    setup.practice.validate(&setup.table).unwrap();
+    let table = setup.table.clone();
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, SimulationPlugin));
+    app.finish();
+    app.cleanup();
+    app.update();
+    let world = app.world_mut();
+    world.resource_mut::<SimControl>().reset(setup);
+    world.run_schedule(FixedUpdate);
+    world
+        .resource_mut::<SimControl>()
+        .strike(ShotCommand::centered(EAST, 11.));
+    let mut bank = false;
+    for _ in 0..6000 {
+        world.run_schedule(FixedUpdate);
+        let sim = world.resource::<SimState>();
+        let mut rail = false;
+        for hit in sim.impacts.iter().filter(|hit| hit.ball == "cue") {
+            rail |= hit.kind == ImpactKind::Cushion;
+            bank |= rail && matches!(&hit.kind, ImpactKind::Ball(id) if id == "14");
+        }
+        assert!(
+            sim.mechanical_energy_j(&table) < 0.501 * table.ball_mass_kg as f64 * 11_f64.powi(2),
+            "energy gain at tick {}",
+            sim.tick()
+        );
+        if !sim.moving {
+            assert!(bank);
+            return;
+        }
+    }
+    panic!("break did not settle");
+}
 
 #[test]
 fn restoring_a_layout_keeps_parked_balls_and_pending_placements() {

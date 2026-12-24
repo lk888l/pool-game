@@ -512,7 +512,7 @@ fn rack_review(
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mut buttons: ResMut<ButtonInput<MouseButton>>,
     mut motion: ResMut<AccumulatedMouseMotion>,
-    controls: Res<controls::Controls>,
+    mut controls: ResMut<controls::Controls>,
     settings: Res<crate::settings::Settings>,
     session: Res<Session>,
     sim: Res<SimState>,
@@ -527,6 +527,16 @@ fn rack_review(
     }
     let i = review.snapshots;
     let mut capture = |name: &str| frame(&mut commands, &review, format!("racks-{name}"));
+    // Allow a rolling ball to move past the holes before the close-up.
+    let obscured = |depth: f32, half_width: f32| {
+        let start = session.setup().table.length_m * 0.25;
+        sim.tick() < 1200
+            && sim.balls.values().any(|b| {
+                !b.pocketed
+                    && (start - 0.05..start + depth + 0.05).contains(&b.position.x)
+                    && b.position.z.abs() < half_width + 0.05
+            })
+    };
     if !(19..=23).contains(&i) {
         keys.reset_all();
     }
@@ -562,7 +572,10 @@ fn rack_review(
                 }
             }
         }
-        13 => keys.press(KeyO),
+        13 => {
+            keys.press(KeyO);
+            capture("detail");
+        }
         14 => keys.press(F2),
         15 => capture("settings"),
         16 => keys.press(Escape),
@@ -595,12 +608,65 @@ fn rack_review(
             }
         }
         47 => motion.delta = Vec2::splat(150.),
-        _ => {
+        48 => capture("scatter"),
+        49 => {
+            if obscured(0.20, 0.115) {
+                return;
+            }
+            assert!(sim.moving);
+            capture("template");
+        }
+        50 => {
+            if session.phase() != SessionPhase::Ready {
+                return;
+            }
+            capture("settled");
+        }
+        51 => {
             assert!(controls.observer.is_none() && controls.yaw == 0.);
-            if session.phase() == SessionPhase::Ready
-                && review.output.join("racks-observe.rgba").exists()
-            {
-                assert_eq!(settings.cue(), CueKind::Chinese);
+            assert_eq!(settings.cue(), CueKind::Chinese);
+            commands.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(80),
+            ));
+            keys.press(KeyO);
+        }
+        52..=66 => {
+            let (key, name) = [
+                (Digit9, "template-nine"),
+                (Digit6, "template-six"),
+                (Digit4, "no-template-four"),
+            ][(i - 52) / 5];
+            match (i - 52) % 5 {
+                0 => keys.press(key),
+                1 => keys.press(KeyO),
+                2 => {
+                    // A dead straight nine-ball break leaves the two parked
+                    // on the far tip, hiding the last hole in this view.
+                    if key == Digit9 {
+                        controls.yaw = 0.15_f32.to_radians();
+                    }
+                    keys.press(KeyB);
+                    keys.press(ShiftLeft);
+                    keys.press(KeyT);
+                }
+                3 => {
+                    let depth = if key == Digit9 { 0.20 } else { 0.10 };
+                    if sim.tick() < 240 || obscured(depth, 0.058) {
+                        return;
+                    }
+                    assert!(sim.moving);
+                    capture(name);
+                }
+                _ => {
+                    if session.phase() != SessionPhase::Ready {
+                        return;
+                    }
+                    keys.press(KeyO);
+                }
+            }
+        }
+        _ => {
+            if review.output.join("racks-no-template-four.rgba").exists() {
                 exit.write(AppExit::Success);
             }
             return;
@@ -1725,6 +1791,23 @@ fn review_view(
             e if (11.5..13.5).contains(&e) => {
                 Some((Vec3::new(-2.8, 1.26, 2.65), Vec3::new(0., 0.55, 0.)))
             }
+            _ => None,
+        }
+    } else if review.mode == "racks" {
+        let table = &session.setup().table;
+        let rows = if review.snapshots >= 58 { 1. } else { 2. };
+        let center = Vec3::new(
+            table.length_m * 0.25 + 3.0_f32.sqrt() * rows * table.ball_radius_m,
+            table.height_m,
+            0.,
+        );
+        // PreUpdate has just advanced the counter for the requested frame.
+        match review.snapshots {
+            14 => Some((
+                center + Vec3::new(-0.34, 0.24, 0.09),
+                center + Vec3::Y * 0.025,
+            )),
+            49.. => Some((center + Vec3::new(-0.001, 0.38, 0.), center)),
             _ => None,
         }
     } else if review.mode == "contact"

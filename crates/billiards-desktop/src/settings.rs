@@ -102,10 +102,12 @@ impl CueKind {
         }
     }
 
-    /// The rounded chalked face is a spherical cap. The edge subtends just
-    /// over 30 degrees, enough for the full permitted contact circle.
+    /// Radius of curvature in units of the leather tip's radius. Both the
+    /// rendered crown and chalk contact map use this spherical cap.
+    pub const CROWN_RATIO: f32 = 1.8;
+
     pub fn crown_radius(self) -> f32 {
-        1.8 * self.tip_mm() * 0.0005
+        Self::CROWN_RATIO * self.tip_mm() * 0.0005
     }
 }
 
@@ -220,6 +222,13 @@ impl CueSpeeds {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SideSpinMode {
+    #[default]
+    BridgePivot,
+    Parallel,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Aim {
@@ -233,6 +242,7 @@ pub struct Aim {
     pub natural_cps: f32,
     pub strike_volume: f32,
     pub squirt_scale: f32,
+    pub side_spin_mode: SideSpinMode,
 }
 
 impl Default for Aim {
@@ -246,6 +256,7 @@ impl Default for Aim {
             natural_cps: 1085.089,
             strike_volume: 0.65,
             squirt_scale: 1.0,
+            side_spin_mode: SideSpinMode::default(),
         }
     }
 }
@@ -431,6 +442,13 @@ impl Settings {
         self.saved.aim
     }
 
+    /// Preview the shaft in the editor without committing other input settings.
+    pub fn side_spin_mode(&self) -> SideSpinMode {
+        self.draft
+            .as_ref()
+            .map_or(self.saved.aim.side_spin_mode, |d| d.aim.side_spin_mode)
+    }
+
     pub fn profile(&self) -> CueProfile {
         self.draft
             .as_ref()
@@ -551,6 +569,7 @@ mod tests {
         assert_eq!(legacy.aim.natural_cps, 1000. / 1.4);
         assert_eq!(legacy.aim.strike_volume, 0.65);
         assert_eq!(legacy.aim.squirt_scale, 1.);
+        assert_eq!(legacy.aim.side_spin_mode, SideSpinMode::BridgePivot);
         assert_eq!(legacy.aim.stroke_scale, 1.4);
         assert_eq!(legacy.cue, CueKind::Snooker);
         for (cue, hardness, tip) in [
@@ -572,6 +591,7 @@ mod tests {
         prefs.aim.natural_cps = 1712.;
         prefs.aim.strike_volume = 0.;
         prefs.aim.squirt_scale = 1.25;
+        prefs.aim.side_spin_mode = SideSpinMode::Parallel;
         *prefs.cue_profiles.edit(CueKind::Snooker) = CueProfile {
             hardness: 5,
             tip: TipHardness::Soft,

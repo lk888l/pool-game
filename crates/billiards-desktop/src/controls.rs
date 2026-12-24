@@ -6,10 +6,11 @@ pub use placement::{Placement, TableInput};
 pub(crate) use stroke::{ADDRESS_GAP_M, preview_speeds};
 use stroke::{Stroke, StrokeEvents, StrokeFrame};
 
+use crate::chalk::Chalk;
 use crate::cue::clearance::{Clearance, CueAim};
 use crate::impact::CueImpact;
 use crate::replay::{FreeCamera, Replay, TEST_CUE_SECONDS, TableImpact};
-use crate::settings::{Aim, QuickBreak, Settings};
+use crate::settings::{Aim, CueKind, QuickBreak, Settings};
 use bevy::{
     app::{RunFixedMainLoop, RunFixedMainLoopSystems},
     ecs::system::SystemParam,
@@ -35,6 +36,7 @@ impl Plugin for ControlsPlugin {
         // Consume the frame's input once, after UI focus and before the first
         // available physics tick. This also works on frames with no fixed step.
         app.init_resource::<Controls>()
+            .init_resource::<Chalk>()
             .init_resource::<Clearance>()
             .init_resource::<retry::Retry>()
             .add_systems(FixedUpdate, retry::restore.before(SimSet::Input))
@@ -213,6 +215,7 @@ pub struct Controls {
     filter: AimFilter,
     pub last_shot: Option<ShotCommand>,
     pub retry_notice: f32,
+    pub chalk_notice: Option<(CueKind, f64)>,
     pub finish: Option<FollowThrough>,
     tip: CueTipOffset,
     tip_edit: Option<TipEdit>,
@@ -243,6 +246,7 @@ impl Default for Controls {
             filter: AimFilter::default(),
             last_shot: None,
             retry_notice: 0.,
+            chalk_notice: None,
             finish: None,
             tip: CueTipOffset::CENTER,
             tip_edit: None,
@@ -259,8 +263,21 @@ impl Default for Controls {
 }
 
 impl Controls {
+    /// Player's sight line, also used for camera-relative ball placement.
     pub fn direction(&self) -> Vec3 {
         Vec3::new(self.yaw.cos(), 0.0, self.yaw.sin())
+    }
+
+    pub fn shaft_direction(&self, radius: f32, settings: &Settings) -> Vec3 {
+        // Clearance can raise the tip or the butt but always preserves side.
+        // Read the current edit even when resolving and striking in one frame.
+        crate::cue::shaft_direction(
+            self.direction(),
+            radius,
+            self.requested().tip.side,
+            settings.cue(),
+            settings.side_spin_mode(),
+        )
     }
 
     pub fn overhead(&self) -> bool {
@@ -296,6 +313,15 @@ impl Controls {
             .is_some_and(|finish| finish.metres_per_count.is_some())
     }
 
+    pub fn can_chalk(&self, session: &Session) -> bool {
+        self.engaged
+            && self.observer.is_none()
+            && self.stroke.is_none()
+            && !self.holding_cue()
+            // An accepted shot may still be waiting for its first fixed tick.
+            && (session.phase() == SessionPhase::Ready || session.active_report().is_some())
+    }
+
     fn release_cue(&mut self, replay: &mut Replay, now: f64) {
         if let Some(finish) = self.finish.take()
             && finish.metres_per_count.is_some()
@@ -325,7 +351,7 @@ impl Controls {
             session,
             sim,
             self.cue_origin(session, sim),
-            self.direction(),
+            self.shaft_direction(session.setup().table.ball_radius_m, settings),
             settings.cue(),
             self.requested(),
         );
@@ -493,7 +519,7 @@ fn read_input(
         ResMut<Clearance>,
         ResMut<retry::Retry>,
     ),
-    mut settings: ResMut<Settings>,
+    (mut settings, mut chalk): (ResMut<Settings>, ResMut<Chalk>),
     (mut session, mut replay, mut impacts, mut sounds): (
         ResMut<Session>,
         ResMut<Replay>,
@@ -689,6 +715,12 @@ fn read_input(
         return;
     }
     let test_stroke = input.keys.just_pressed(KeyCode::KeyT);
+    // Chalk between strokes, including while balls roll. Replaying an impact
+    // or cancelling a backswing never changes the live coat.
+    if input.keys.just_pressed(KeyCode::KeyG) && controls.can_chalk(&session) {
+        chalk.refill(settings.cue());
+        controls.chalk_notice = Some((settings.cue(), time.elapsed_secs_f64() + 0.85));
+    }
     if session.phase() != SessionPhase::Ready {
         if input.keys.just_pressed(KeyCode::Space) {
             session.skip_spin(&mut table.sim);
@@ -731,7 +763,12 @@ fn read_input(
         || (controls.overview && left_click)
     {
         controls.stop_aiming();
-        table.edit(&mut controls, &session, &input, window.cursor_position());
+        table.edit(
+            &mut controls,
+            &mut session,
+            &input,
+            window.cursor_position(),
+        );
         return;
     }
     if controls.overview && input.keys.just_pressed(KeyCode::KeyB) {
@@ -884,19 +921,21 @@ fn read_input(
         None
     };
     if let Some((speed, transfer)) = launch {
-        let dir = controls.direction();
+        let dir = controls.shaft_direction(session.setup().table.ball_radius_m, &settings);
         let shot = ShotCommand {
             direction: Point { x: dir.x, z: dir.z },
             speed_mps: speed,
             elevation_rad: controls.cue_angle(),
             tip,
+            tip_grip: chalk.face(cue).grip(tip),
             squirt_scale: aim.squirt_scale,
         };
         let (skip, start) = strike_tick(&clock, &fixed, hit.map_or(0., |h| h.phase));
         let table_before = session.practice_snapshot(&table.sim);
-        if session.shoot_after_ticks(shot, skip) {
+        if let Some(shot) = session.queue_shot(shot, skip) {
             retry.prepare(table_before, &controls, &settings, session.generation());
             controls.retry_notice = 0.;
+            controls.chalk_notice = None;
             if settings.quick_break == QuickBreak::Armed {
                 settings.quick_break = QuickBreak::InPlay;
             }
@@ -925,16 +964,17 @@ fn read_input(
             controls.cue_angle = DEFAULT_ELEVATION_RAD;
             controls.resolved = Some(controls.requested());
             info!(
-                "Strike practice={} cue={cue:?} hardness={} tip_hardness={:?} gain={:.5} speed_mps={speed:.4} elevation_deg={:.2} x={:.3} z={:.3} tip=({:.3},{:.3})",
+                "Strike practice={} cue={cue:?} hardness={} tip_hardness={:?} gain={:.5} speed_mps={speed:.4} elevation_deg={:.2} x={:.3} z={:.3} tip=({:.3},{:.3}) grip={:.3}",
                 session.setup().practice.id,
                 impact.profile.hardness,
                 impact.profile.tip,
                 impact.transfer_ratio,
                 shot.elevation_rad.to_degrees(),
-                dir.x,
-                dir.z,
+                shot.direction.x,
+                shot.direction.z,
                 tip.side,
-                tip.height
+                tip.height,
+                shot.tip_grip
             );
         }
         controls.filter = AimFilter::default();
@@ -946,9 +986,11 @@ fn read_input(
 
 #[cfg(test)]
 mod tests {
+    mod chalk;
     mod clearance;
     mod replay;
     mod retry;
+    mod side_spin;
     use super::*;
 
     use crate::settings::{CueKind, CueProfile, CueSpeeds, TipHardness};
@@ -968,22 +1010,24 @@ mod tests {
             let path = crate::bundled_file("catalog.ron");
             let catalog = billiards_domain::Catalog::load(&path).unwrap();
             let mut app = App::new();
-            app.add_plugins((MinimalPlugins, billiards_game::GamePlugin::new(catalog)))
-                .add_plugins(crate::replay::ReplayPlugin)
-                .add_plugins(ControlsPlugin)
-                .init_resource::<ButtonInput<KeyCode>>()
-                .init_resource::<ButtonInput<MouseButton>>()
-                .init_resource::<AccumulatedMouseMotion>()
-                .init_resource::<AccumulatedMouseScroll>()
-                .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
-                    std::time::Duration::from_millis(20),
-                ))
-                // The player's custom mouse calibration must not affect these gestures.
-                .insert_resource(Settings::load(
-                    &std::env::temp_dir()
-                        .join(format!("billiards-input-{}.ron", std::process::id())),
-                ))
-                .add_systems(Update, crate::scene::update_view);
+            app.add_plugins((
+                MinimalPlugins,
+                billiards_game::GamePlugin::new(catalog).with_rack_seed(42),
+            ))
+            .add_plugins(crate::replay::ReplayPlugin)
+            .add_plugins(ControlsPlugin)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .init_resource::<AccumulatedMouseScroll>()
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(20),
+            ))
+            // The player's custom mouse calibration must not affect these gestures.
+            .insert_resource(Settings::load(
+                &std::env::temp_dir().join(format!("billiards-input-{}.ron", std::process::id())),
+            ))
+            .add_systems(Update, crate::scene::update_view);
             let camera = app.world_mut().spawn(Camera3d::default()).id();
             let cue = app
                 .world_mut()
@@ -1257,8 +1301,12 @@ mod tests {
             );
             for p in [&mut a, &mut b] {
                 p.reset_layout();
+                // The two manual speeds left different scuffs. Isolate cue
+                // hardness in the fixed-speed comparison at equal grip.
+                p.key(KeyCode::KeyG);
                 p.app.world_mut().resource_mut::<Controls>().tip = tip;
                 p.key(KeyCode::KeyT);
+                assert_eq!(p.clip().impact.shot.tip_grip, 1.);
                 assert_eq!(p.clip().impact.shot.speed_mps, 2.);
                 assert_eq!(p.clip().impact.transfer_ratio, 1.);
             }
@@ -2371,9 +2419,17 @@ mod tests {
         player.frame(&[], false, Vec2::ZERO);
         assert_eq!(count(&player), 5);
         assert!(player.controls().overhead() && player.controls().last_shot.is_none());
+        assert_eq!(
+            player.app.world().resource::<Session>().rack_template(),
+            None
+        );
         player.key(KeyR);
         let (clip, _) = player.app.world().resource::<Replay>().active().unwrap();
         assert!(clip.pose("15", 0.).is_some());
+        let paper = Some(billiards_game::Rack::ChineseEight);
+        assert_eq!(clip.rack_template(clip.strike_time() + 0.1), paper);
+        assert_eq!(clip.rack_template(clip.duration()), None);
+        assert_eq!(clip.rack_template(0.), paper);
         player.key(Digit8);
         player.key(KeyR);
         assert_eq!(count(&player), 5);

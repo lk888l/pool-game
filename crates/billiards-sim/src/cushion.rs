@@ -112,10 +112,10 @@ fn air_touch(
 
 pub(super) struct Hit {
     pub at: f32,
-    pub position: Vec3,
+    /// Immediately after rubber contact, before any remaining travel.
+    pub exit: Step,
     pub impulse: f32,
     pub before: Vec3,
-    pub after: Vec3,
     pub jaw: bool,
 }
 
@@ -161,9 +161,8 @@ pub(super) fn rebound(
     let axis = (b - a) * (1. / (b - a).length());
     let hit = Hit {
         at,
-        position: p,
+        exit: step,
         before,
-        after: step.v.linear,
         impulse,
         jaw: point(n).dot(axis).abs() > 0.01,
     };

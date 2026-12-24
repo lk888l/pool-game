@@ -1,16 +1,42 @@
 //! Complete cues, in metres, with +Y pointing at the chalked face.
-//! Each crown is placed tangent to the selected point without moving the aim line.
+//! The rounded crown is tangent to the selected point in the shaft's frame.
 pub(crate) mod clearance;
 
-use crate::{settings::CueKind, surface::Palette};
+use crate::{
+    chalk::{Chalk, Face},
+    settings::{CueKind, SideSpinMode},
+    surface::Palette,
+};
 use bevy::{
     asset::RenderAssetUsages,
+    ecs::system::SystemParam,
     image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
     mesh::VertexAttributeValues,
     prelude::*,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
 use billiards_domain::CueTipOffset;
+
+/// Horizontal shaft direction before squirt. The camera stays on `aim`.
+pub(crate) fn shaft_direction(
+    aim: Vec3,
+    radius: f32,
+    side: f32,
+    kind: CueKind,
+    mode: SideSpinMode,
+) -> Vec3 {
+    const BRIDGE_DISTANCE_M: f32 = 0.25;
+    if mode == SideSpinMode::Parallel || side == 0. {
+        return aim;
+    }
+    // In plan view the crown centre is (ball + crown radius) * side
+    // off the ball centre, perpendicular to the new shaft. For that line
+    // to pass through the bridge, this offset must equal D * sin(yaw).
+    let offset = (radius + kind.crown_radius()) * side;
+    let sin = (offset / BRIDGE_DISTANCE_M).clamp(-1., 1.);
+    let cos = (1. - sin * sin).sqrt();
+    aim * cos + aim.cross(Vec3::Y) * sin
+}
 
 pub(crate) struct CueLine {
     pub(crate) axis: Vec3,
@@ -190,6 +216,32 @@ pub(crate) fn shaft_radius_at(kind: CueKind, depth: f32) -> Option<f32> {
 pub struct CueSections {
     pub tip: f32,
     pub pieces: Vec<[[f32; 4]; 2]>,
+    crown: Vec<Handle<Mesh>>,
+}
+
+fn crown_vertices(mesh: &Mesh) -> &[[f32; 3]] {
+    mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        .and_then(VertexAttributeValues::as_float3)
+        .expect("cue crown positions")
+}
+
+impl CueSections {
+    fn show_chalk(&self, face: &Face, meshes: &mut Assets<Mesh>) {
+        for handle in &self.crown {
+            let mut mesh = meshes.get_mut(handle).expect("cue crown mesh");
+            let colors: Vec<_> = crown_vertices(&mesh)
+                .iter()
+                .map(|&[x, _, z]| {
+                    // Local X is up and Z points to the player's left. Tint the
+                    // existing blue chalk texture towards bare brown leather.
+                    let level = face.level_at(Vec2::new(-z, x) / self.tip);
+                    let tint = Vec3::ONE.lerp(Vec3::new(2.5, 0.20, 0.06), 1. - level * level);
+                    tint.extend(1.).to_array()
+                })
+                .collect();
+            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+        }
+    }
 }
 
 /// The lathe's local +X is the top of the shaft. Intersect the taper with
@@ -317,6 +369,7 @@ pub fn spawn(
             .id();
         let tip = kind.tip_mm() * 0.0005;
         let mut pieces = Vec::new();
+        let mut crown = Vec::new();
         const SIDES: u32 = 48;
         for Section {
             start: position,
@@ -369,35 +422,46 @@ pub fn spawn(
             .mesh()
             .resolution(SIDES)
             .build();
-            // Longitudinal fibres span the joint between the two tapers.
-            // Use a single polar projection across all six chalk rings.
-            if let Some(VertexAttributeValues::Float32x2(uvs)) =
-                piece.attribute_mut(Mesh::ATTRIBUTE_UV_0)
+            if *material == palette.chalk {
+                // All six rings and the small disc closing the apex share one
+                // projection. Frustum cap UVs would repeat the entire texture.
+                let uvs: Vec<_> = crown_vertices(&piece)
+                    .iter()
+                    .map(|&[x, _, z]| [0.5 + x / (2. * tip), 0.5 - z / (2. * tip)])
+                    .collect();
+                piece.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+                // Include the vertex-colour pipeline in the initial GPU warmup.
+                piece.insert_attribute(
+                    Mesh::ATTRIBUTE_COLOR,
+                    vec![[1.0; 4]; piece.count_vertices()],
+                );
+            } else if *material == palette.graphite
+                && let Some(VertexAttributeValues::Float32x2(uvs)) =
+                    piece.attribute_mut(Mesh::ATTRIBUTE_UV_0)
             {
-                for [u, v] in uvs.iter_mut().take(2 * (SIDES as usize + 1)) {
-                    if *material == palette.graphite {
-                        *v = 1. - (end - *v * (end - position)) / 0.29;
-                    } else if *material == palette.chalk {
-                        let r = (bottom + *v * (radius - bottom)) / (2. * tip);
-                        let (sin, cos) = (*u * std::f32::consts::TAU).sin_cos();
-                        *u = 0.5 + r * cos;
-                        *v = 0.5 - r * sin;
-                    }
+                // Longitudinal fibres span the joint between the two tapers.
+                for [_, v] in uvs.iter_mut().take(2 * (SIDES as usize + 1)) {
+                    *v = 1. - (end - *v * (end - position)) / 0.29;
                 }
             }
-            let piece = piece.with_generated_tangents().expect("cue tangents");
+            let mesh = meshes.add(piece.with_generated_tangents().expect("cue tangents"));
+            if *material == palette.chalk {
+                crown.push(mesh.clone());
+            }
             commands.spawn((
                 ChildOf(cue),
                 Span {
                     start: position,
                     length: end - position,
                 },
-                Mesh3d(meshes.add(piece)),
+                Mesh3d(mesh),
                 MeshMaterial3d(material.clone()),
                 Transform::from_xyz(0., -(position + end) * 0.5, 0.),
             ));
         }
-        commands.entity(cue).insert(CueSections { tip, pieces });
+        commands
+            .entity(cue)
+            .insert(CueSections { tip, pieces, crown });
     }
 }
 
@@ -449,33 +513,102 @@ pub fn clip_near_eye(
     }
 }
 
-pub fn select(
-    settings: Res<crate::settings::Settings>,
-    controls: Res<crate::controls::Controls>,
-    replay: Res<crate::replay::Replay>,
-    mut cues: Query<(&CueKind, &mut Visibility), Without<crate::scene::Cue>>,
-) {
-    let selected = if let Some((clip, _)) = replay.active() {
-        clip.impact.cue
-    } else if controls.finish.is_some()
-        && let Some((impact, _)) = replay.latest()
-    {
-        impact.cue
-    } else {
-        settings.cue()
-    };
-    for (kind, mut visible) in &mut cues {
-        visible.set_if_neq(if selected == *kind {
-            Visibility::Inherited
+/// The mesh and the HUD must follow the same cue, including a borrowed
+/// break cue and playback of an earlier shot during a live roll.
+#[derive(SystemParam)]
+pub struct TipView<'w> {
+    settings: Res<'w, crate::settings::Settings>,
+    controls: Res<'w, crate::controls::Controls>,
+    replay: Res<'w, crate::replay::Replay>,
+    session: Res<'w, billiards_game::Session>,
+    chalk: Res<'w, Chalk>,
+}
+
+impl TipView<'_> {
+    pub fn current(&self) -> (CueKind, &Face, CueTipOffset) {
+        if let Some((clip, player)) = self.replay.active() {
+            (
+                clip.impact.cue,
+                clip.chalk_at(player.time),
+                clip.impact.shot.tip,
+            )
+        } else if (self.controls.finish.is_some()
+            || self.session.phase() == billiards_game::SessionPhase::InMotion)
+            && let Some((impact, _)) = self.replay.latest()
+        {
+            (impact.cue, self.chalk.face(impact.cue), impact.shot.tip)
         } else {
-            Visibility::Hidden
-        });
+            let cue = self.settings.cue();
+            (cue, self.chalk.face(cue), self.controls.tip())
+        }
+    }
+
+    pub fn can_chalk(&self) -> bool {
+        self.replay.player.is_none() && self.controls.can_chalk(&self.session)
+    }
+
+    pub fn just_chalked(&self, now: f64) -> bool {
+        self.controls
+            .chalk_notice
+            .is_some_and(|(cue, until)| cue == self.settings.cue() && now < until)
+    }
+}
+
+pub fn select(
+    view: TipView,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut shown: Local<[Option<Face>; CueKind::ALL.len()]>,
+    mut cues: Query<(&CueKind, &CueSections, &mut Visibility), Without<crate::scene::Cue>>,
+) {
+    let (selected, face, _) = view.current();
+    for (kind, profile, mut visible) in &mut cues {
+        if selected != *kind {
+            visible.set_if_neq(Visibility::Hidden);
+            continue;
+        }
+        visible.set_if_neq(Visibility::Inherited);
+        let last = &mut shown[*kind as usize];
+        if !last.as_ref().is_some_and(|old| face.unchanged(old)) {
+            profile.show_chalk(face, &mut meshes);
+            *last = Some(face.clone());
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use billiards_domain::{DEFAULT_ELEVATION_RAD, MAX_ELEVATION_RAD};
+
+    #[test]
+    fn side_spin_pivots_the_projected_shaft_at_the_bridge_for_every_cue() {
+        use SideSpinMode::*;
+        let radius = 0.028575;
+        for kind in CueKind::ALL {
+            for aim in [Vec3::X, Vec3::NEG_Z, Vec3::new(-0.8, 0., 0.6)] {
+                let right = aim.cross(Vec3::Y);
+                let bridge = -aim * 0.25;
+                for (side, height) in [(0.5, 0.), (-0.5, 0.), (0.3, -0.4), (-0.3, 0.4)] {
+                    let tip = CueTipOffset { side, height };
+                    let dir = shaft_direction(aim, radius, side, kind, BridgePivot);
+                    assert!(dir.is_normalized() && dir.dot(right) * side > 0.);
+                    assert_eq!(shaft_direction(aim, radius, side, kind, Parallel), aim);
+                    for angle in [0., DEFAULT_ELEVATION_RAD, MAX_ELEVATION_RAD] {
+                        let line = CueLine::new(dir, radius, tip, kind, angle);
+                        let parallel = CueLine::new(aim, radius, tip, kind, angle);
+                        // Intersect the actual shaft with the plane 25 cm behind the ball.
+                        let head = line.apex(0.);
+                        let depth = (head - bridge).dot(aim) / line.axis.dot(aim);
+                        assert!(line.apex(-depth).xz().abs_diff_eq(bridge.xz(), 1e-6));
+                        assert!(head.dot(right) * side > 0.);
+                        assert!(line.apex(-0.9).dot(right) * side < 0.);
+                        assert!((head.y - parallel.apex(0.).y).abs() < 1e-7);
+                        assert_eq!(line.axis.y, parallel.axis.y);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn all_tapers_fit_the_shader_shadow_and_reflection_bound() {

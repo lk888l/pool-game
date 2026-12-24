@@ -4,18 +4,20 @@
 use crate::{
     ball_set,
     cue::CueSections,
+    replay::Replay,
     scene::{BallVisual, Cue},
     studio::{BelowFixture, CANOPY, ENVIRONMENT_SCALE},
 };
 use bevy::{prelude::*, render::storage::ShaderBuffer};
-use billiards_domain::{Pocket, TableGeometry};
-use billiards_game::Session;
+use billiards_domain::{Pocket, TableGeometry, TableSpec};
+use billiards_game::{Rack, Session};
 
 // Storage layout matches assets/shaders/table_light.wesl. Each cell carries
 // one u32 bitset. This covers a full rack plus spare slots for custom layouts.
 const GRID: UVec2 = UVec2::new(32, 16);
 const POCKET_START: usize = 5 + 7;
-const TILE_START: usize = POCKET_START + 4;
+const PAPER: usize = POCKET_START + 4;
+const TILE_START: usize = PAPER + 1;
 const CUE_START: usize = TILE_START + 32 * 16 / 4;
 const MAX_SECTIONS: usize = 24;
 const FIRST_BALL: usize = CUE_START + 2 * MAX_SECTIONS;
@@ -82,8 +84,23 @@ fn bin(tiles: &mut [[f32; 4]], half: Vec2, center: Vec2, height: f32, index: usi
     }
 }
 
+/// Leave the template at the foot spot, independent of the moving balls.
+fn paper_geometry(rack: Option<Rack>, table: &TableSpec) -> [f32; 4] {
+    let Some(rack @ (Rack::ChineseEight | Rack::Six | Rack::Nine)) = rack else {
+        return [0.; 4];
+    };
+    let rows = rack.rows();
+    let widest = rows.iter().map(|r| r.len()).max().unwrap();
+    [
+        table.length_m * 0.25,
+        Rack::pitch(table),
+        (rows.len() - 1) as f32,
+        (widest - 1) as f32 * 0.5,
+    ]
+}
+
 pub fn upload(
-    (session, openings): (Res<Session>, Single<&Openings>),
+    (session, replay, openings): (Res<Session>, Res<Replay>, Single<&Openings>),
     profiles: Query<(&CueSections, &Visibility), BelowFixture>,
     light: Res<TableLight>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
@@ -121,7 +138,12 @@ pub fn upload(
     for (i, (x, z, w, d)) in CANOPY.strips.into_iter().enumerate() {
         rows[5 + i] = [x, z, 0.5 * w, 0.5 * d];
     }
-    rows[POCKET_START..TILE_START].copy_from_slice(&openings.0);
+    rows[POCKET_START..PAPER].copy_from_slice(&openings.0);
+    let paper = match replay.active() {
+        Some((clip, player)) => clip.rack_template(player.time),
+        None => session.rack_template(),
+    };
+    rows[PAPER] = paper_geometry(paper, table);
     let mut count = 0;
     for (ball, pose, vis) in &balls {
         if *vis == Visibility::Hidden {
@@ -165,6 +187,23 @@ pub fn upload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn templates_use_the_foot_spot_and_the_correct_outline() {
+        let table: TableSpec =
+            ron::from_str(include_str!("../../../assets/tables/chinese-nine-foot.ron")).unwrap();
+        let x = table.length_m * 0.25;
+        let pitch = Rack::pitch(&table);
+        for (rack, last, half) in [
+            (Rack::ChineseEight, 4., 2.),
+            (Rack::Nine, 4., 1.),
+            (Rack::Six, 2., 1.),
+        ] {
+            assert_eq!(paper_geometry(Some(rack), &table), [x, pitch, last, half]);
+        }
+        assert_eq!(paper_geometry(None, &table), [0.; 4]);
+        assert_eq!(paper_geometry(Some(Rack::Four), &table), [0.; 4]);
+    }
 
     #[test]
     fn reflected_openings_share_the_positions_and_curvature_of_all_six_cuts() {

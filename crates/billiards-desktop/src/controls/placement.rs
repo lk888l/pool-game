@@ -105,7 +105,7 @@ impl TableInput<'_, '_> {
     pub(super) fn edit(
         &mut self,
         controls: &mut Controls,
-        session: &Session,
+        session: &mut Session,
         input: &Pointer,
         cursor: Option<Vec2>,
     ) {

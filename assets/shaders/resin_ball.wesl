@@ -5,7 +5,7 @@ import bevy_pbr::render::{
     pbr_functions::{calculate_F0_dielectric, main_pass_post_lighting_processing},
     pbr_lighting as lighting,
 };
-import package::shaders::table_light::{scene, Ball, CLOTH, CUE_BOUND, canopy, chalk_mark, room_sampler, room_light};
+import package::shaders::table_light::{scene, Ball, CLOTH, CUE_BOUND, canopy, chalk_mark, room_sampler, room_light, paper_mask, PAPER_DYE};
 
 struct ResinBallParams {
     markings: vec4<f32>,
@@ -184,7 +184,8 @@ fn surroundings(p: vec3<f32>, centre: vec3<f32>, ray: ReflectionRay, lod: f32,
         let shade = mix(.13,1.,cover)*mix(.52,1.,smoothstep(.0,.04,gap));
         let spread = bed*max(0.5*(length(ray.dx)+length(ray.dy)),ray.alpha);
         let chalk = chalk_mark(xz,vec2<f32>(spread));
-        let colour = mix(bed_light,vec3<f32>(0.76,0.80,0.70)*(bed_light.g/CLOTH.g),chalk);
+        let marked = mix(bed_light,vec3<f32>(0.76,0.80,0.70)*(bed_light.g/CLOTH.g),chalk);
+        let colour = mix(marked,PAPER_DYE*(bed_light.g/CLOTH.g),paper_mask(xz,spread).x);
         if gap < .08 {
             let blur = max(spread,.0005);
             let cloth = smoothstep(-blur,blur,opening_gap(xz));

@@ -613,7 +613,7 @@ pub fn update_view(
         (finish.anchor, line, Some(pose))
     } else {
         let line = CueLine::new(
-            controls.direction(),
+            controls.shaft_direction(radius, &settings),
             radius,
             controls.tip(),
             settings.cue(),

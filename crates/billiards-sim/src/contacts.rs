@@ -10,12 +10,12 @@ type Body<'a> = (
     &'a mut Transform,
 );
 
-fn at_touch(
+fn first_pair(
     a: &ImpactState,
     b: &ImpactState,
     setup: &Setup,
     geometry: &TableGeometry,
-) -> Option<(f32, Vec3, Step, Step)> {
+) -> Option<PairHit> {
     let d = 2. * setup.table.ball_radius_m;
     let delta = b.start.translation - a.start.translation;
     let approach = a.incoming.linear - b.incoming.linear;
@@ -25,34 +25,86 @@ fn at_touch(
             return None;
         }
         let time = time.min(DT);
-        return Some((
+        return pair(
             time,
             normal,
             a.sample(time, setup, geometry),
             b.sample(time, setup, geometry),
-        ));
+            setup,
+            geometry,
+        );
     }
+    swept_pair(
+        0.,
+        delta,
+        |t| (a.sample(t, setup, geometry), b.sample(t, setup, geometry)),
+        setup,
+        geometry,
+    )
+}
+
+fn swept_pair(
+    start: f32,
+    mut separation: Vec3,
+    sample: impl Fn(f32) -> (Step, Step),
+    setup: &Setup,
+    geometry: &TableGeometry,
+) -> Option<PairHit> {
     // Split a curved sweep into 1/1920 s chords (max gravity sag 0.34 µm).
     // Sample the velocities at contact, not at the middle of the tick.
-    let mut separation = delta;
-    let dt = DT / SUBSTEPS as f32;
+    let d = 2. * setup.table.ball_radius_m;
+    let dt = (DT - start) / SUBSTEPS as f32;
+    if dt <= 0. {
+        return None;
+    }
     for i in 0..SUBSTEPS {
-        let t = i as f32 * dt;
-        let next = b.sample(t + dt, setup, geometry).pose.translation
-            - a.sample(t + dt, setup, geometry).pose.translation;
+        let t = start + i as f32 * dt;
+        let (a, b) = sample(t + dt);
+        let next = b.pose.translation - a.pose.translation;
         let dv = (separation - next) / dt;
         if let Some((at, _)) = sphere_touch(separation, dv, d)
             && (-dt..=dt + 1e-6).contains(&at)
         {
-            let time = (t + at).clamp(0., DT);
-            let first = a.sample(time, setup, geometry);
-            let second = b.sample(time, setup, geometry);
+            let time = (t + at).clamp(start, DT);
+            let (first, second) = sample(time);
             let n = (second.pose.translation - first.pose.translation).try_normalize()?;
-            return Some((time, n, first, second));
+            return pair(time, n, first, second, setup, geometry);
         }
         separation = next;
     }
     None
+}
+
+fn after_rail(
+    hit: &cushion::Hit,
+    other: &ImpactState,
+    setup: &Setup,
+    geometry: &TableGeometry,
+) -> Option<PairHit> {
+    let start = hit.at.max(0.);
+    let reach = 2. * setup.table.ball_radius_m
+        + (hit.exit.v.linear.length() + other.initial.linear.length() + GRAVITY * DT) * DT;
+    if other
+        .start
+        .translation
+        .distance_squared(hit.exit.pose.translation)
+        > reach * reach
+    {
+        return None;
+    }
+    let sample = |t| {
+        let mut step = hit.exit;
+        step.after_contact_until(setup, geometry, hit.at, t);
+        (step, other.sample(t, setup, geometry))
+    };
+    let (a, b) = sample(start);
+    swept_pair(
+        start,
+        b.pose.translation - a.pose.translation,
+        sample,
+        setup,
+        geometry,
+    )
 }
 
 struct PairHit {
@@ -66,13 +118,14 @@ struct PairHit {
 }
 
 fn pair(
-    a: &ImpactState,
-    b: &ImpactState,
+    at: f32,
+    n: Vec3,
+    mut one: Step,
+    mut two: Step,
     setup: &Setup,
     geometry: &TableGeometry,
 ) -> Option<PairHit> {
     let r = setup.table.ball_radius_m;
-    let (at, n, mut one, mut two) = at_touch(a, b, setup, geometry)?;
     let before = one.v.linear;
     let approach = before - two.v.linear;
     let closing = approach.dot(n);
@@ -143,11 +196,11 @@ pub(super) fn resolve(
             let reach = 2. * setup.table.ball_radius_m
                 + (x.initial.linear.length() + y.initial.linear.length() + GRAVITY * DT) * DT;
             if x.start.translation.distance_squared(y.start.translation) <= reach * reach
-                && let Some(hit) = pair(x, y, setup, geometry)
+                && let Some(hit) = first_pair(x, y, setup, geometry)
             {
                 *partners.entry(a).or_default() += 1;
                 *partners.entry(b).or_default() += 1;
-                pairs.push((a, b, hit));
+                pairs.push((a, b, hit, false));
             }
         }
     }
@@ -205,7 +258,33 @@ pub(super) fn resolve(
             }
         }
     }
-    for (a, b, hit) in pairs {
+    // The incoming sweep cannot see a ball behind a rebounding one. Check
+    // the remaining fraction of the tick before an isolated rail correction
+    // can overwrite the second collision. Leave simultaneous groups coupled.
+    let outgoing = pairs.len();
+    for (&(a, _), (_, solution)) in &rail_hits {
+        let Some((_, rail)) = solution else { continue };
+        if partners[&a] != 1 {
+            continue;
+        }
+        let next = bodies
+            .iter()
+            .filter(|(b, ..)| !partners.contains_key(b))
+            .filter_map(|&(b, _, other)| {
+                after_rail(rail, other, setup, geometry).map(|hit| (b, hit))
+            })
+            .min_by(|x, y| x.1.at.total_cmp(&y.1.at));
+        if let Some((b, hit)) = next {
+            pairs.push((a, b, hit, true));
+        }
+    }
+    // Count after collecting: two rebounds reaching the same ball must
+    // stay coupled regardless of which rail event was reported first.
+    for &(a, b, ..) in &pairs[outgoing..] {
+        *partners.entry(a).or_default() += 1;
+        *partners.entry(b).or_default() += 1;
+    }
+    for (a, b, hit, follows_rail) in pairs {
         let Ok(
             [
                 (_, one, mut x, mut va, mut pa),
@@ -215,7 +294,7 @@ pub(super) fn resolve(
         else {
             continue;
         };
-        let isolated = partners[&a] == 1 && partners[&b] == 1;
+        let isolated = partners[&a] == 1 + usize::from(follows_rail) && partners[&b] == 1;
         if isolated {
             x.finish(hit.one, &mut pa, &mut va);
             y.finish(hit.two, &mut pb, &mut vb);
@@ -254,19 +333,22 @@ pub(super) fn resolve(
             outgoing: v.linear,
             impulse_ns: estimated_impulse,
         };
-        if partners[&a] == 1
+        if (partners[&a] == 1 || impact.corrected)
             && let Some((end, hit)) = solution
         {
             contact.time_in_tick = hit.at.max(0.);
-            contact.position = hit.position;
+            contact.position = hit.exit.pose.translation;
             contact.incoming = hit.before;
-            contact.outgoing = hit.after;
+            contact.outgoing = hit.exit.v.linear;
             contact.impulse_ns = hit.impulse * mass;
             if hit.jaw {
                 contact.kind = ImpactKind::Jaw;
             }
-            impact.finish(end, &mut pose, &mut v);
-            impact.corrected = true;
+            // A later ball contact has already advanced the outgoing path.
+            if !impact.corrected {
+                impact.finish(end, &mut pose, &mut v);
+                impact.corrected = true;
+            }
         }
         let kind = FactKind::RailContact {
             ball: ball.id.clone(),

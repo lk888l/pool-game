@@ -1729,6 +1729,7 @@ dependencies = [
  "billiards-sim",
  "fastrand",
  "ron",
+ "serde",
  "tempfile",
 ]
 

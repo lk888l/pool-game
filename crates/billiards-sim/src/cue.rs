@@ -41,7 +41,8 @@ pub(super) fn launch(shot: ShotCommand, radius: f32, max_speed: f32) -> Option<V
     let side = (Vec3::Y * run + forward * down) * tip.side;
     Some(Velocity {
         linear: ((forward * cos - right * sin) * run - Vec3::Y * down) * speed,
-        angular: (roll + side) * (2.5 * speed / radius),
+        // Grip acts on the torque from the tip, before any slate impulse.
+        angular: (roll + side) * (2.5 * speed / radius) * shot.tip_grip,
     })
 }
 
@@ -49,6 +50,26 @@ pub(super) fn launch(shot: ShotCommand, radius: f32, max_speed: f32) -> Option<V
 mod tests {
     use super::*;
     use billiards_domain::{CUE_SLOPE, CueTipOffset, Point};
+
+    #[test]
+    fn grip_scales_both_spin_axes_without_changing_speed_or_squirt() {
+        for elevation_rad in [0., 0.5, billiards_domain::MAX_ELEVATION_RAD] {
+            for (side, height) in [(0., 0.), (0.5, 0.), (0., -0.5), (-0.3, 0.4)] {
+                let shot = ShotCommand {
+                    tip: CueTipOffset { side, height },
+                    elevation_rad,
+                    ..ShotCommand::centered(Point::new(0.8, 0.6), 2.)
+                };
+                assert_eq!(shot.tip_grip, 1.);
+                let full = launch(shot, 0.028575, 5.).unwrap();
+                for tip_grip in [0., 0.4, 0.7] {
+                    let worn = launch(ShotCommand { tip_grip, ..shot }, 0.028575, 5.).unwrap();
+                    assert_eq!(worn.linear, full.linear);
+                    assert_eq!(worn.angular, full.angular * tip_grip);
+                }
+            }
+        }
+    }
 
     #[test]
     fn launch_respects_the_players_frame_and_separates_squirt_from_spin() {

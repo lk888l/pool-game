@@ -223,6 +223,17 @@ impl Step {
     /// but must never cancel an outward impulse. Contact on a descending
     /// ball over a pocket has no floor reaction.
     pub fn after_contact(&mut self, setup: &Setup, geometry: &TableGeometry, at: f32) {
+        self.after_contact_until(setup, geometry, at, DT);
+    }
+
+    /// Evaluate the outgoing path up to a possible second contact in this tick.
+    pub fn after_contact_until(
+        &mut self,
+        setup: &Setup,
+        geometry: &TableGeometry,
+        at: f32,
+        until: f32,
+    ) {
         let r = setup.table.ball_radius_m;
         let supported = self.support != Support::Air;
         let floor = if self.support == Support::RailTop {
@@ -257,7 +268,7 @@ impl Step {
                 velocity: self.v.linear,
             });
         }
-        let tail = DT - at;
+        let tail = until - at;
         if self.support == Support::Air {
             self.air(setup, geometry, tail, at);
         } else {

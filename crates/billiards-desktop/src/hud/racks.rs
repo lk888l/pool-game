@@ -83,7 +83,9 @@ pub(super) fn spawn(
                                         border_radius: BorderRadius::MAX,
                                         ..default()
                                     },
-                                    BackgroundColor(if number == 1 {
+                                    BackgroundColor(if rack == Rack::ChineseEight && number == 8 {
+                                        ink(12, 14, 15)
+                                    } else if rack != Rack::ChineseEight && number == 1 {
                                         ink(255, 199, 81)
                                     } else {
                                         ink(224, 235, 229)

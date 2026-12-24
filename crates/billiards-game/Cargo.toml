@@ -12,4 +12,5 @@ fastrand = "2"
 
 [dev-dependencies]
 ron.workspace = true
+serde.workspace = true
 tempfile = "3"

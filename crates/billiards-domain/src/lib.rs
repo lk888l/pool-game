@@ -246,6 +246,9 @@ pub struct ShotCommand {
     /// Angle of the shaft above the cloth. Zero is useful for level-shot calibration.
     pub elevation_rad: f32,
     pub tip: CueTipOffset,
+    /// Fraction of the fully chalked spin impulse transmitted at this contact.
+    /// The geometric offset stays intact for the shaft, squirt and replay.
+    pub tip_grip: f32,
     /// Scales the initial deflection angle only.
     pub squirt_scale: f32,
 }
@@ -259,6 +262,7 @@ impl ShotCommand {
             speed_mps,
             elevation_rad: DEFAULT_ELEVATION_RAD,
             tip: CueTipOffset::CENTER,
+            tip_grip: 1.0,
             squirt_scale: 1.0,
         }
     }
@@ -271,6 +275,7 @@ impl ShotCommand {
             && self.speed_mps > 0.0
             && (0.0..=MAX_ELEVATION_RAD).contains(&self.elevation_rad)
             && self.tip.is_valid()
+            && (0.0..=1.0).contains(&self.tip_grip)
             && (0.0..=Self::MAX_SQUIRT_SCALE).contains(&self.squirt_scale)
     }
 }

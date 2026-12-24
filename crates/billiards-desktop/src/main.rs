@@ -1,4 +1,5 @@
 mod ball_set;
+mod chalk;
 mod controls;
 mod cue;
 mod delivery;
@@ -148,6 +149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 hud::refresh,
                 hud::update_racks,
                 hud::timeline,
+                hud::update_chalk,
                 hud::update_tip,
                 hud::update_elevation,
                 panel::refresh.after(toggle_fullscreen),

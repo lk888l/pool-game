@@ -23,6 +23,7 @@ struct TableLight {
     middle: vec4<f32>,
     shelf: vec4<f32>,      // corner and middle shelf half-width and sag
     frame: vec4<f32>,      // outer half-extents and radii of the two slate arcs
+    paper: vec4<f32>,      // apex x, pitch (zero when absent), last row, widest half-row
     tiles: array<u32, 512>,
     pieces: array<CueSection, 24>,
     balls: array<Ball>,
@@ -37,6 +38,7 @@ var room_diffuse: texture_cube<f32>;
 const DYE = vec3<f32>(0.62, 1.21, 0.53);
 // Mean of the 96 mm reference swatch in linear light, before DYE.
 const CLOTH = vec3<f32>(0.0070, 0.162, 0.0232) * DYE;
+const PAPER_DYE = vec3<f32>(0.012, 0.0135, 0.015);
 
 fn room_light(n: vec3<f32>) -> vec3<f32> {
     // Match the environment multiplier on the camera. Z is reversed in
@@ -58,6 +60,53 @@ fn chalk_mark(p: vec2<f32>, width: vec2<f32>) -> f32 {
     let spot = (1.-smoothstep(radius-filter_r,radius+filter_r,length(vec2<f32>(dx,p.y))))
         * min(1.,radius/filter_r);
     return 0.16*max(line,spot);
+}
+
+// A single thin die-cut sheet in the plane of the bed. Fold across the long
+// axis, then again across the waist of the nine-ball diamond. Distances are
+// in ball pitches until the final edge filter, shared with ball reflections.
+fn strip_distance(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let v = b-a;
+    return length(p-a-v*saturate(dot(p-a,v)/dot(v,v)));
+}
+
+fn paper_mask(xz: vec2<f32>, blur_m: f32) -> vec2<f32> {
+    let rack = scene.paper;
+    let run = rack.z * 0.8660254;
+    let local = vec2<f32>(xz.x-rack.x, abs(xz.y));
+    let margin = rack.y * .24 + blur_m;
+    if rack.y <= 0. || local.x < -margin || local.x > run*rack.y+margin || local.y > rack.w*rack.y+margin {
+        return vec2<f32>(0.);
+    }
+    var p = local / rack.y;
+    let diamond = rack.z > 2.*rack.w;
+    if diamond { p.x = min(p.x,run-p.x); }
+    let corner = vec2<f32>(1.7320508*rack.w, rack.w);
+    var edge = strip_distance(p,vec2<f32>(0.),corner) - .15;
+    if diamond {
+        // The waist supports the central nine.
+        edge = min(edge,strip_distance(p,corner,vec2<f32>(corner.x,0.)) - .072);
+    } else {
+        let base = vec2<f32>(run,0.);
+        edge = min(edge,strip_distance(p,corner,base) - .15);
+        if rack.w > 1. {
+            // Inverted inner triangle through the three interior spots.
+            let mid = corner*.5;
+            edge = min(edge,min(strip_distance(p,mid,base),
+                strip_distance(p,mid,vec2<f32>(mid.x,0.))) - .072);
+        }
+    }
+    // Outside the nearest row no other hole or reinforcement can reach us.
+    let row = clamp(round(p.x / .8660254),0.,2.*rack.w);
+    let half_row = .5*row;
+    let z = min(round(p.y+half_row)-half_row,half_row);
+    let spot = length(p-vec2<f32>(row*.8660254,z));
+    edge = max(min(edge,spot-.192), .0525-spot) * rack.y;
+    let w = max(.000035,blur_m);
+    let cover = 1.-smoothstep(-w,w,edge);
+    // A faint 0.14 mm cut lip, attenuated once it becomes subpixel.
+    let rim = (1.-smoothstep(0.,w+.00014,abs(edge))) * min(1.,.00014/w);
+    return vec2<f32>(cover,rim);
 }
 
 fn strip_delta(p: vec3<f32>, rect: vec4<f32>) -> vec3<f32> {

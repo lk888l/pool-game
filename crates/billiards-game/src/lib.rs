@@ -2,6 +2,7 @@
 
 mod rack;
 pub use rack::Rack;
+use rack::{RackBuilder, RackState};
 
 use std::sync::Arc;
 
@@ -70,7 +71,7 @@ pub struct PracticeSnapshot {
     catalog: Arc<Catalog>,
     index: usize,
     practice: PracticeSpec,
-    rack: Option<Rack>,
+    rack: RackState,
     layout: Layout,
 }
 
@@ -79,7 +80,8 @@ pub struct Session {
     catalog: Arc<Catalog>,
     index: usize,
     setup: Setup,
-    rack: Option<Rack>,
+    rack: RackState,
+    racks: RackBuilder,
     phase: SessionPhase,
     last_report: Option<ShotReport>,
     /// Changes when a new layout is requested, including a reset of the same layout.
@@ -90,10 +92,12 @@ pub struct Session {
 }
 
 impl Session {
-    fn new(catalog: Arc<Catalog>) -> Self {
-        let setup = catalog.setup(0).expect("validated catalog has a practice");
+    fn new(catalog: Arc<Catalog>, seed: u64) -> Self {
+        let mut setup = catalog.setup(0).expect("validated catalog has a practice");
+        let mut racks = RackBuilder::new(seed);
         Self {
-            rack: Rack::opening(&setup.practice),
+            rack: racks.opening(&mut setup),
+            racks,
             setup,
             catalog,
             index: 0,
@@ -121,20 +125,25 @@ impl Session {
     /// The selected ball set survives manual edits and shuffles. Custom drills
     /// without a full set keep their own identities and have no rack menu.
     pub fn current_rack(&self) -> Option<Rack> {
-        self.rack
+        self.rack.selected
+    }
+
+    /// A stationary template survives cue placement and the opening stroke.
+    pub fn rack_template(&self) -> Option<Rack> {
+        self.rack.paper.filter(|_| !self.rack.removed)
     }
 
     /// Rebuild the actual set of bodies, including the cue and any potted
     /// balls. Omitted numbers are out of play, never marked as pocketed.
     pub fn rerack(&mut self, rack: Rack) -> bool {
-        if self.rack.is_none() || self.phase != SessionPhase::Ready || self.reset_pending() {
+        if self.rack.selected.is_none() || self.phase != SessionPhase::Ready || self.reset_pending()
+        {
             return false;
         }
-        let Some(practice) = rack.arrange(&self.setup.practice, &self.setup.table) else {
+        let Some(state) = self.racks.arrange(rack, &mut self.setup) else {
             return false;
         };
-        self.setup.practice = practice;
-        self.rack = Some(rack);
+        self.rack = state;
         self.reset();
         true
     }
@@ -206,8 +215,8 @@ impl Session {
             self.setup = self.catalog.setup(self.index).expect("saved practice");
         }
         self.setup.practice.clone_from(&snapshot.practice);
-        self.rack = snapshot.rack;
         self.reset();
+        self.rack = snapshot.rack;
         self.pending_layout = Some(snapshot.layout.clone());
         true
     }
@@ -228,12 +237,25 @@ impl Session {
     }
 
     /// Edits are only allowed between strokes on the currently published table.
-    pub fn place_ball(&self, sim: &mut SimState, id: &str, at: Point) -> bool {
-        self.phase == SessionPhase::Ready && !self.reset_pending() && sim.place_ball(id, at)
+    pub fn place_ball(&mut self, sim: &mut SimState, id: &str, at: Point) -> bool {
+        if self.phase != SessionPhase::Ready || self.reset_pending() {
+            return false;
+        }
+        let moved = sim
+            .balls
+            .get(id)
+            .is_some_and(|b| b.removed() || b.position != at);
+        if !sim.place_ball(id, at) {
+            return false;
+        }
+        if moved && id != self.setup.practice.cue_ball().id {
+            self.rack.removed = true;
+        }
+        true
     }
 
     /// Scatter every target, including pocketed balls, around the stationary cue.
-    pub fn shuffle_objects(&self, sim: &mut SimState) -> bool {
+    pub fn shuffle_objects(&mut self, sim: &mut SimState) -> bool {
         if self.phase != SessionPhase::Ready || self.reset_pending() {
             return false;
         }
@@ -250,7 +272,9 @@ impl Session {
                 (fastrand::f32() - 0.5) * width,
             )
         });
-        sim.place_object_balls(&practice.cue_ball().id, candidates)
+        let changed = sim.place_object_balls(&practice.cue_ball().id, candidates);
+        self.rack.removed |= changed;
+        changed
     }
 
     /// Queue exactly one physical shot. Invalid or out-of-turn input has no effect.
@@ -260,19 +284,25 @@ impl Session {
 
     /// Reserve this shot now, skipping `ticks` fixed updates before launch.
     /// The report and simulator clocks still start at the actual strike.
-    pub fn shoot_after_ticks(&mut self, mut command: ShotCommand, ticks: u32) -> bool {
+    pub fn shoot_after_ticks(&mut self, command: ShotCommand, ticks: u32) -> bool {
+        self.queue_shot(command, ticks).is_some()
+    }
+
+    /// Return the exact normalized command so the cue can follow it even
+    /// before the first fixed step publishes the active shot.
+    pub fn queue_shot(&mut self, mut command: ShotCommand, ticks: u32) -> Option<ShotCommand> {
         if self.phase != SessionPhase::Ready
             || !command.is_valid()
             || command.speed_mps > self.setup.cloth.max_speed_mps
         {
-            return false;
+            return None;
         }
         let length = command.direction.length();
         command.direction.x /= length;
         command.direction.z /= length;
         self.queued_shot = Some((command, ticks));
         self.phase = SessionPhase::InMotion;
-        true
+        Some(command)
     }
 
     /// Finish a shot which no longer has any translation or rolling spin.
@@ -283,6 +313,7 @@ impl Session {
 
     /// Restore the selected practice, cancelling in-flight and unconsumed commands.
     pub fn reset(&mut self) {
+        self.rack.removed = false;
         self.pending_layout = Some(Layout::Opening);
         self.queued_shot = None;
         self.active_shot = None;
@@ -292,11 +323,11 @@ impl Session {
     }
 
     pub fn select(&mut self, index: usize) -> bool {
-        let Some(setup) = self.catalog.setup(index) else {
+        let Some(mut setup) = self.catalog.setup(index) else {
             return false;
         };
         self.index = index;
-        self.rack = Rack::opening(&setup.practice);
+        self.rack = self.racks.opening(&mut setup);
         self.setup = setup;
         self.reset();
         true
@@ -306,6 +337,7 @@ impl Session {
 /// Adds the simulation and game session to a host with Bevy's time plugin.
 pub struct GamePlugin<R = TrainingRules> {
     catalog: Arc<Catalog>,
+    rack_seed: u64,
     rules: R,
 }
 
@@ -313,15 +345,23 @@ impl GamePlugin<TrainingRules> {
     pub fn new(catalog: Catalog) -> Self {
         Self {
             catalog: Arc::new(catalog),
+            rack_seed: fastrand::u64(..),
             rules: TrainingRules,
         }
     }
 }
 
 impl<R> GamePlugin<R> {
+    /// Reproduce an opening sequence without affecting manual shuffles.
+    pub fn with_rack_seed(mut self, seed: u64) -> Self {
+        self.rack_seed = seed;
+        self
+    }
+
     pub fn with_rules<T: RuleSet + Clone>(self, rules: T) -> GamePlugin<T> {
         GamePlugin {
             catalog: self.catalog,
+            rack_seed: self.rack_seed,
             rules,
         }
     }
@@ -333,7 +373,7 @@ struct Rules<R: RuleSet>(R);
 impl<R: RuleSet + Clone> Plugin for GamePlugin<R> {
     fn build(&self, app: &mut App) {
         app.add_plugins(SimulationPlugin)
-            .insert_resource(Session::new(Arc::clone(&self.catalog)))
+            .insert_resource(Session::new(Arc::clone(&self.catalog), self.rack_seed))
             .insert_resource(Rules(self.rules.clone()))
             .add_systems(FixedUpdate, submit::<R>.in_set(SimSet::Input))
             .add_systems(FixedUpdate, collect::<R>.in_set(SimSet::Output));
@@ -441,6 +481,7 @@ fn collect<R: RuleSet>(
         .any(|f| matches!(f.kind, FactKind::Settled))
     {
         let report = session.active_shot.take().unwrap();
+        session.rack.removed = true;
         let ruling = rules.0.adjudicate(&session.setup, &report);
         // Record the actual pocket first. Re-spotting is outside the measured shot.
         session.phase = if ruling == Ruling::Continue
