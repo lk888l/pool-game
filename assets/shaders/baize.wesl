@@ -4,7 +4,7 @@ import bevy_pbr::render::{
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::main_pass_post_lighting_processing,
 };
-import package::shaders::table_light::{scene, DYE, CLOTH, CUE_BOUND, strip_response, strip_delta, strip_axis, cue_radius, chalk_mark, room_light, paper_mask, PAPER_DYE};
+import package::shaders::table_light::{scene, DYE, CLOTH, CUE_BOUND, strip_response, strip_delta, strip_axis, cue_radius, cue_bend, cue_down, chalk_mark, room_light, paper_mask, PAPER_DYE};
 
 struct BaizeParams {
     pile: vec4<f32>,
@@ -85,12 +85,22 @@ fn hidden(d: vec3<f32>, side: vec3<f32>, ends: mat2x3<f32>, blur: f32) -> f32 {
 // On the receiver plane, project the tapered shaft away from the centre of
 // this strip, then convolve the projected width with its angular extent.
 fn cue_shadow(p: vec3<f32>, light: vec3<f32>, rect: vec4<f32>) -> f32 {
-    let start = scene.tip.xyz-p;
-    let axis = scene.axis.xyz;
+    var start = scene.tip.xyz-p;
+    var axis = scene.axis.xyz;
     let ray_slope = light.xz / light.y;
-    let projected = axis.xz - ray_slope*axis.y;
-    let front = start.xz - ray_slope*start.y;
-    let t = -dot(projected,front)/max(dot(projected,projected),0.01);
+    var projected = axis.xz - ray_slope*axis.y;
+    var front = start.xz - ray_slope*start.y;
+    var t = -dot(projected,front)/max(dot(projected,projected),0.01);
+    if scene.bend.x != 0. && t > scene.bend.y && t < scene.bend.w {
+        // Reproject the local tangent at the straight-line estimate.
+        let b = cue_bend(t);
+        let down = cue_down();
+        start += down * (b.x - t*b.y);
+        axis += down * b.y;
+        projected = axis.xz - ray_slope*axis.y;
+        front = start.xz - ray_slope*start.y;
+        t = -dot(projected,front)/max(dot(projected,projected),0.01);
+    }
     let h = start.y + axis.y*t;
     let side = normalize(vec2<f32>(-projected.y,projected.x));
     let gap = abs(dot(front,side));

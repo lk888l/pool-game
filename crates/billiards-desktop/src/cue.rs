@@ -1,7 +1,9 @@
 //! Complete cues, in metres, with +Y pointing at the chalked face.
 //! The rounded crown is tangent to the selected point in the shaft's frame.
+mod bending;
 pub(crate) mod clearance;
 mod snooker;
+pub(crate) use bending::ShaftBend;
 
 use crate::{
     chalk::{Chalk, Face},
@@ -18,6 +20,8 @@ use bevy::{
 };
 use billiards_domain::CueTipOffset;
 
+const BRIDGE_DISTANCE_M: f32 = 0.25;
+
 /// Horizontal shaft direction before squirt. The camera stays on `aim`.
 pub(crate) fn shaft_direction(
     aim: Vec3,
@@ -26,7 +30,6 @@ pub(crate) fn shaft_direction(
     kind: CueKind,
     mode: SideSpinMode,
 ) -> Vec3 {
-    const BRIDGE_DISTANCE_M: f32 = 0.25;
     if mode == SideSpinMode::Parallel || side == 0. {
         return aim;
     }
@@ -73,6 +76,12 @@ impl CueLine {
 
     pub(crate) fn apex(&self, advance: f32) -> Vec3 {
         self.crown + self.axis * (self.kind.crown_radius() + advance)
+    }
+
+    /// Distance from the apex at impact to the virtual bridge plane.
+    fn bridge_depth(&self) -> f32 {
+        let run = self.axis.xz().length();
+        (BRIDGE_DISTANCE_M + self.apex(0.).xz().dot(self.axis.xz()) / run) / run
     }
 }
 
@@ -411,6 +420,7 @@ pub fn spawn(
             }
             .mesh()
             .resolution(SIDES)
+            .segments(if *material == ash { bending::RINGS } else { 1 })
             .build();
             if *material == palette.chalk {
                 // All six rings and the small disc closing the apex share one
@@ -440,11 +450,13 @@ pub fn spawn(
                     };
                 }
             }
-            let mesh = meshes.add(piece.with_generated_tangents().expect("cue tangents"));
+            let piece = piece.with_generated_tangents().expect("cue tangents");
+            let flexible = (*material == ash).then(|| bending::AshMesh::new(&piece));
+            let mesh = meshes.add(piece);
             if *material == palette.chalk {
                 crown.push(mesh.clone());
             }
-            commands.spawn((
+            let mut entity = commands.spawn((
                 ChildOf(cue),
                 Span {
                     start: position,
@@ -454,6 +466,9 @@ pub fn spawn(
                 MeshMaterial3d(material.clone()),
                 Transform::from_xyz(0., -(position + end) * 0.5, 0.),
             ));
+            if let Some(flexible) = flexible {
+                entity.insert(flexible);
+            }
         }
         commands
             .entity(cue)
@@ -492,11 +507,22 @@ type SectionFilter = (
 
 pub fn clip_near_eye(
     eye: Single<&Transform, With<Camera3d>>,
-    cue: Single<&Transform, With<crate::scene::Cue>>,
-    mut pieces: Query<(&Span, &mut Transform, &mut Visibility), SectionFilter>,
+    cue: Single<(&Transform, &ShaftBend), With<crate::scene::Cue>>,
+    mut pieces: Query<
+        (
+            &Span,
+            &mut Transform,
+            &mut Visibility,
+            &Mesh3d,
+            Option<&mut bending::AshMesh>,
+        ),
+        SectionFilter,
+    >,
+    mut meshes: ResMut<Assets<Mesh>>,
 ) {
-    let reach = visible_length(eye.translation, &cue);
-    for (span, mut transform, mut visibility) in &mut pieces {
+    let (cue, bend) = cue.into_inner();
+    let reach = visible_length(eye.translation, cue);
+    for (span, mut transform, mut visibility, mesh, ash) in &mut pieces {
         let length = (reach - span.start).min(span.length);
         if length <= 0. {
             visibility.set_if_neq(Visibility::Hidden);
@@ -505,6 +531,9 @@ pub fn clip_near_eye(
         visibility.set_if_neq(Visibility::Inherited);
         let mut pose = Transform::from_xyz(0., -span.start - 0.5 * length, 0.);
         pose.scale.y = length / span.length;
+        if let Some(mut ash) = ash {
+            ash.update(&mut meshes, mesh, span, pose.scale.y, *bend);
+        }
         transform.set_if_neq(pose);
     }
 }

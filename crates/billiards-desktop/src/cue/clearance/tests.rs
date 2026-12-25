@@ -50,6 +50,84 @@ fn rail_gap(a: Address, aim: CueAim) -> f32 {
 }
 
 #[test]
+fn snooker_pressure_fits_the_gap_to_an_obstructing_ball_on_the_entire_draw() {
+    let d = deck();
+    let a = from_rail(CueKind::Snooker, 1.);
+    let r = d.table.ball_radius_m;
+    let aim = a.requested;
+    let line = CueLine::new(a.direction, r, aim.tip, a.kind, aim.angle);
+    let up = a.direction.cross(Vec3::Y).cross(line.axis);
+    let limit = SnookerFlex::MAX_M;
+    assert_eq!(d.flex_room(a, aim, &[], limit), limit);
+    let peak = line.bridge_depth() + bending::FRONT_M;
+    let taper = crate::cue::shaft_radius_at(a.kind, peak).unwrap();
+    for room in [0.00005, 0.0015, 0.0035, 0.0065] {
+        let ball = a.origin + line.apex(-peak) - up * (r + MARGIN + taper + room);
+        assert_eq!(d.solve(a, &[ball]), Some(aim));
+        let allowed = d.flex_room(a, aim, &[ball], limit);
+        assert!(
+            (allowed - room.min(limit)).abs() < 0.00001,
+            "{allowed} vs {room}"
+        );
+        // Sample rings and the interpolated edges, including a draw that
+        // pulls the whole front of the cue behind the virtual bridge.
+        for step in 0..=50 {
+            let gap = (a.kind.backswing_m() + ADDRESS_GAP_M) * step as f32 / 50.;
+            let bend = bending::ShaftBend::new(&line, -gap, allowed);
+            let ash = d.profiles[&a.kind]
+                .iter()
+                .find(|p| matches!(p.finish, Finish::Ash))
+                .unwrap();
+            for i in 0..=4 * bending::RINGS {
+                let t = i as f32 / (4 * bending::RINGS) as f32;
+                let depth = ash.start.lerp(ash.end, t);
+                let radius = ash.radius.lerp(ash.bottom, t);
+                let surface = a.origin + line.apex(-gap - depth) - up * (radius + bend.at(depth).0);
+                assert!(surface.distance(ball) - r >= MARGIN - 1e-6);
+            }
+        }
+    }
+}
+
+#[test]
+fn snooker_pressure_near_the_rail_keeps_the_resolved_line_and_the_margin() {
+    let d = deck();
+    let mut restricted = 0;
+    for cm in 12..=80 {
+        let mut a = from_rail(CueKind::Snooker, cm as f32 * 0.01);
+        a.requested.tip.height = -0.4;
+        let aim = d.solve(a, &[]).unwrap();
+        let line = CueLine::new(
+            a.direction,
+            d.table.ball_radius_m,
+            aim.tip,
+            a.kind,
+            aim.angle,
+        );
+        let amount = d.flex_room(a, aim, &[], 0.006);
+        restricted += usize::from(amount < 0.006);
+        for gap in [0., 0.01, 0.04, 0.08, 0.18, 0.32, 0.459] {
+            let curve = bending::ShaftBend::new(&line, -gap, amount);
+            let apex = a.origin + line.apex(-gap);
+            for (x, y) in nose_rows(d.table.ball_radius_m) {
+                let point = Vec3::new(-d.table.length_m * 0.5 - x, d.table.height_m + y, 0.) - apex;
+                let depth = -point.dot(line.axis);
+                let Some(radius) = crate::cue::shaft_radius_at(a.kind, depth) else {
+                    continue;
+                };
+                let height = -point.dot(Vec3::Z.cross(line.axis));
+                let room = height - radius - curve.at(depth).0;
+                assert!(
+                    room >= MARGIN - 1e-5,
+                    "rail {cm} cm gap {gap} m clearance {room} m"
+                );
+            }
+        }
+    }
+    assert!(restricted > 0 && restricted < 69, "{restricted}");
+}
+
+#[test]
 fn straight_rail_keeps_centre_then_lifts_the_tip_at_seven_degrees() {
     let d = deck();
     for kind in CueKind::ALL {
@@ -338,6 +416,7 @@ fn clearance_rotation_cost() {
         ("corner", r - table.length_m * 0.5, r - table.width_m * 0.5),
     ] {
         let mut samples = vec![];
+        let mut bends = vec![];
         let mut a = from_rail(CueKind::Chinese, 1.);
         a.origin.x = x;
         a.origin.z = z;
@@ -348,11 +427,25 @@ fn clearance_rotation_cost() {
             let aim = d.solve(a, &[]).unwrap();
             samples.push(start.elapsed().as_secs_f64() * 1e6);
             assert!(aim.angle <= LIFT_LIMIT);
+            let snooker = Address {
+                kind: CueKind::Snooker,
+                ..a
+            };
+            let pose = d.solve(snooker, &[]).unwrap();
+            let start = std::time::Instant::now();
+            let allowed = d.flex_room(snooker, pose, &[], 0.006);
+            bends.push(start.elapsed().as_secs_f64() * 1e6);
+            assert!((0. ..=0.006).contains(&allowed));
         }
         samples.sort_by(f64::total_cmp);
+        bends.sort_by(f64::total_cmp);
         eprintln!(
             "{case} median={:.1} p95={:.1} max={:.1} us",
             samples[360], samples[684], samples[719]
+        );
+        eprintln!(
+            "{case} S flex median={:.1} p95={:.1} max={:.1} us",
+            bends[360], bends[684], bends[719]
         );
     }
 }

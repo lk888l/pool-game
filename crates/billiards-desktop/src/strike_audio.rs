@@ -1,5 +1,5 @@
 //! A short, original cue impact. All oscillators, filtered noise and early
-//! reflections are rendered once. The audio thread just mixes four PCM layers.
+//! reflections are rendered once. The audio thread only mixes cached PCM.
 use std::{f32::consts::TAU, sync::Arc, time::Duration};
 
 use crate::replay::TableImpact;
@@ -27,11 +27,12 @@ const RATE: u32 = 48_000;
 const LENGTH: usize = RATE as usize * 110 / 1000;
 
 #[derive(Resource)]
-pub(crate) struct StrikeBank(Arc<[Vec4]>);
+pub(crate) struct StrikeBank(Arc<[Vec4]>, Arc<[Vec2]>);
 
 impl Default for StrikeBank {
     fn default() -> Self {
         let mut pcm = Vec::with_capacity(LENGTH);
+        let mut ash = Vec::with_capacity(LENGTH);
         let mut seed = 0xb117_a2d5u32;
         let (mut low, mut mid, mut high) = (0., 0., 0.);
         for i in 0..LENGTH {
@@ -65,6 +66,17 @@ impl Default for StrikeBank {
                 + 0.56 * (high - low) * decay(1.7);
             let envelope = (1. - decay(0.055)) * ((110. - t) / 12.).min(1.);
             pcm.push(Vec4::new(body, click, edge, hard) * envelope);
+            // The short and long wood responses share the original attack,
+            // with a slower rise than the leather. No second click or voice.
+            let wood = |base, tail| {
+                (0.20 * mode(base, tail)
+                    + 0.11 * mode(2.23 * base, tail * 0.68)
+                    + 0.06 * mode(3.74 * base, tail * 0.42)
+                    + 0.18 * low * decay(tail * 0.54))
+                    * (1. - decay(1.3))
+                    * envelope
+            };
+            ash.push(Vec2::new(wood(371., 11.), wood(281., 21.)));
         }
         // Faint early returns give a little space without a long reverb tail.
         for i in (0..LENGTH).rev() {
@@ -75,7 +87,7 @@ impl Default for StrikeBank {
                 }
             }
         }
-        Self(pcm.into())
+        Self(pcm.into(), ash.into())
     }
 }
 
@@ -93,15 +105,25 @@ impl StrikeBank {
         // A springier shaft leaves more of the lower, longer wood modes.
         // Reserve peak headroom when click and hard-tip transients coincide.
         let gain = 0.74 * power * (1. - 0.14 * hardness * stiffness);
-        let mix = Vec4::new(
+        let mut mix = Vec4::new(
             1.12 - 0.16 * offset - 0.18 * stiffness - 0.10 * hardness,
             (0.14 + brightness * 1.10) * (0.52 + 0.56 * stiffness + 0.40 * hardness),
             offset * (0.50 + 0.45 * power) + 0.14 * impact.vibration_strength(),
             hardness.powi(2) * (0.35 + 0.55 * brightness),
         ) * gain;
+        let excitation = impact.flex.excitation();
+        let wood = (excitation > 0.).then(|| {
+            let blend = 1. - stiffness;
+            let strength = excitation * gain * (0.5 + 0.5 * brightness);
+            mix.x *= 1. - 0.06 * excitation;
+            mix.y *= 1. - 0.18 * excitation;
+            mix.w *= 1. - 0.10 * excitation;
+            (self.1.clone(), Vec2::new(1. - blend, blend) * strength)
+        });
         StrikeSound {
             samples: self.0.clone(),
             mix,
+            wood,
         }
     }
 }
@@ -207,6 +229,7 @@ impl TableBank {
         Some(StrikeSound {
             samples: self.0.clone(),
             mix: mix / mix.element_sum().max(1.),
+            wood: None,
         })
     }
 }
@@ -235,6 +258,7 @@ fn play_table(
 pub(crate) struct StrikeSound {
     samples: Arc<[Vec4]>,
     mix: Vec4,
+    wood: Option<(Arc<[Vec2]>, Vec2)>,
 }
 
 pub(crate) struct Samples {
@@ -257,9 +281,12 @@ impl Iterator for Samples {
     type Item = f32;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let frame = self.sound.samples.get(self.index)?;
+        let mut sample = self.sound.samples.get(self.index)?.dot(self.sound.mix);
+        if let Some((wood, mix)) = &self.sound.wood {
+            sample += wood[self.index].dot(*mix);
+        }
         self.index += 1;
-        Some(frame.dot(self.sound.mix))
+        Some(sample)
     }
 }
 
@@ -385,13 +412,57 @@ mod tests {
     }
 
     #[test]
+    fn snooker_wood_shares_the_attack_and_softens_and_lengthens_the_strike() {
+        use crate::flex::SnookerFlex;
+        let bank = StrikeBank::default();
+        let mut previous = None;
+        for hardness in CueProfile::MIN..=CueProfile::MAX {
+            for tip in TipHardness::ALL {
+                let profile = CueProfile::new(hardness, tip);
+                let render = |speed, side, load| {
+                    let hit = CueImpact {
+                        profile,
+                        flex: SnookerFlex::at_contact(load, [2.; 3], 0.060),
+                        ..impact(speed, side, CueKind::Snooker)
+                    };
+                    bank.sound(hit)
+                };
+                let peak = SnookerFlex::capacity(profile, 0.);
+                assert!(render(4.5, 0., 0.).wood.is_none());
+                for speed in [0.05, 2., 4.5, 12., 1000.] {
+                    for side in [0., 0.5] {
+                        let voice = render(speed, side, peak);
+                        assert!(voice.wood.is_some());
+                        assert!(voice.decoder().all(|s| s.is_finite() && s.abs() < 1.));
+                    }
+                }
+                if tip == TipHardness::Medium && (5..=7).contains(&hardness) {
+                    let pcm: Vec<_> = render(4.5, 0., peak).decoder().collect();
+                    assert_eq!(pcm.len(), LENGTH);
+                    assert_eq!(pcm[0], 0.);
+                    assert_ne!(pcm[1], 0.);
+                    let energy = |p: &[f32]| p.iter().map(|x| x * x).sum::<f32>();
+                    let tail = energy(&pcm[RATE as usize / 50..]) / energy(&pcm);
+                    let brightness =
+                        pcm.windows(2).map(|x| (x[1] - x[0]).powi(2)).sum::<f32>() / energy(&pcm);
+                    eprintln!("Snooker h={hardness} tail={tail:.5} brightness={brightness:.5}");
+                    if let Some((last_tail, last_brightness)) = previous {
+                        assert!(tail < last_tail && brightness > last_brightness);
+                    }
+                    previous = Some((tail, brightness));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn shaft_and_tip_change_the_spectrum_at_fixed_speed_and_keep_peak_headroom() {
         let bank = StrikeBank::default();
         let mut previous = [0.; 3];
         for hardness in CueProfile::MIN..=CueProfile::MAX {
             let mut softer_tip = 0.;
             for (i, tip) in TipHardness::ALL.into_iter().enumerate() {
-                let profile = CueProfile { hardness, tip };
+                let profile = CueProfile::new(hardness, tip);
                 let render = |speed, side| {
                     let shot = impact(speed, side, CueKind::Chinese);
                     bank.sound(CueImpact { profile, ..shot }).decoder()

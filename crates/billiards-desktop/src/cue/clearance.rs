@@ -1,6 +1,11 @@
 //! Pre-strike geometry only. Nothing here is added to the physics world.
-use super::{CueLine, Finish, Section, sections};
-use crate::{controls::ADDRESS_GAP_M, settings::CueKind, surface};
+use super::{CueLine, Finish, Section, bending, sections};
+use crate::{
+    controls::ADDRESS_GAP_M,
+    flex::SnookerFlex,
+    settings::{CueKind, CueProfile},
+    surface,
+};
 use bevy::prelude::*;
 use bevy_rapier3d::parry::{
     bounding_volume::Aabb,
@@ -94,6 +99,22 @@ impl Clearance {
         let result = self.deck.as_ref().unwrap().solve(address, &self.balls);
         self.last = Some((address, result));
         result
+    }
+
+    /// Called once when S locks the resolved line. Do not lift the player's
+    /// tip or move their aim to make room for an optional bend.
+    pub fn snooker_room(&self, profile: CueProfile) -> f32 {
+        let Some((address, Some(aim))) = self.last else {
+            return 0.;
+        };
+        if address.kind != CueKind::Snooker {
+            return 0.;
+        }
+        let limit = SnookerFlex::capacity(profile, aim.angle);
+        self.deck
+            .as_ref()
+            .unwrap()
+            .flex_room(address, aim, &self.balls, limit)
     }
 }
 
@@ -235,7 +256,83 @@ impl Deck {
 
     fn clears_table(&self, address: Address, aim: CueAim) -> bool {
         let side = address.direction.cross(Vec3::Y).normalize();
-        for shape in self.sweeps(address, aim) {
+        self.clear_shapes(side, self.sweeps(address, aim))
+    }
+
+    /// Bound the entire moving ash section in axial coordinates at address.
+    /// At a fixed depth the taper is widest at zero withdrawal, while the
+    /// greatest possible flex goes from zero at the bridge to a plateau and
+    /// falls to zero at the furthest possible splice. Pad by one mesh ring
+    /// for interpolation. Monotone radial envelopes permit safe bisection.
+    fn flex_room(&self, a: Address, aim: CueAim, balls: &[Vec3], limit: f32) -> f32 {
+        if limit <= 0. {
+            return 0.;
+        }
+        let ash = self.profiles[&a.kind]
+            .iter()
+            .find(|s| matches!(s.finish, Finish::Ash))
+            .unwrap();
+        let r = self.table.ball_radius_m;
+        let line = CueLine::new(a.direction, r, aim.tip, a.kind, aim.angle);
+        let side = a.direction.cross(Vec3::Y).normalize();
+        let bridge = line.bridge_depth();
+        let rear = ash.end + a.kind.backswing_m() + ADDRESS_GAP_M;
+        let radius = |depth: f32| {
+            let t = ((depth - ash.start) / (ash.end - ash.start)).clamp(0., 1.);
+            ash.radius.lerp(ash.bottom, t)
+        };
+        let apex = a.origin + line.apex(0.);
+        let pad = bending::RING_STEP_M;
+        let mut allowed = limit;
+        let mut start = bridge - pad;
+        while start < rear {
+            let end = (start + 0.032).min(if start < ash.end { ash.end } else { rear });
+            let rise = (end + pad - bridge) / bending::FRONT_M;
+            let fall = (rear - start + pad) / bending::BACK_MIN_M;
+            let t = rise.min(fall).clamp(0., 1.);
+            let weight = t * t * (3. - 2. * t);
+            let fits = |amount: f32| {
+                let extra = amount * weight;
+                let piece = Section {
+                    start,
+                    end,
+                    radius: radius(start) + extra,
+                    bottom: radius(end) + extra,
+                    finish: Finish::Ash,
+                };
+                let shape = Sweep {
+                    start: apex - line.axis * start,
+                    end: apex - line.axis * end,
+                    back: -line.axis,
+                    piece: &piece,
+                    pull: 0.,
+                    crown: 0.,
+                };
+                !balls.iter().any(|&ball| shape.hits_ball(ball, r + MARGIN))
+                    && self.clear_shapes(side, std::iter::once(shape))
+            };
+            if !fits(allowed) {
+                let (mut lo, mut hi) = (0., allowed);
+                while hi - lo > 0.000005 {
+                    let mid = (lo + hi) * 0.5;
+                    if fits(mid) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                allowed = lo;
+                if allowed == 0. {
+                    return 0.;
+                }
+            }
+            start = end;
+        }
+        allowed
+    }
+
+    fn clear_shapes<'a>(&self, side: Vec3, shapes: impl Iterator<Item = Sweep<'a>>) -> bool {
+        for shape in shapes {
             let bounds = shape.bounds();
             // A diagonal shaft's AABB can cover an entire pocket. Also prune
             // against the two sides of the shaft and its lower tangent plane

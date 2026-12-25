@@ -87,18 +87,10 @@ impl CueKind {
 
     pub const fn default_profile(self) -> CueProfile {
         match self {
-            Self::Chinese | Self::American => CueProfile {
-                hardness: 6,
-                tip: TipHardness::Medium,
-            },
-            Self::Snooker => CueProfile {
-                hardness: 7,
-                tip: TipHardness::Medium,
-            },
-            Self::Break | Self::Jump => CueProfile {
-                hardness: 9,
-                tip: TipHardness::Hard,
-            },
+            Self::Chinese | Self::Snooker | Self::American => {
+                CueProfile::new(6, TipHardness::Medium)
+            }
+            Self::Break | Self::Jump => CueProfile::new(9, TipHardness::Hard),
         }
     }
 
@@ -134,21 +126,39 @@ impl TipHardness {
 }
 
 /// One ten-part feel scale. Flex is always the complement of stiffness.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CueProfile {
     pub hardness: u8,
     pub tip: TipHardness,
+    /// Full draw on a clear, low line. An absent setting follows shaft stiffness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bend_mm: Option<f32>,
 }
 
 impl CueProfile {
     pub const MIN: u8 = 3;
     pub const MAX: u8 = 9;
+    pub const MAX_BEND_MM: f32 = 6.;
+
+    pub const fn new(hardness: u8, tip: TipHardness) -> Self {
+        Self {
+            hardness,
+            tip,
+            bend_mm: None,
+        }
+    }
+
+    pub fn snooker_bend_mm(self) -> f32 {
+        self.bend_mm
+            .unwrap_or(f32::from(10 - self.hardness) + 0.5)
+            .clamp(0., Self::MAX_BEND_MM)
+    }
 
     #[cfg(test)]
     pub fn all() -> impl Iterator<Item = Self> {
         (Self::MIN..=Self::MAX)
-            .flat_map(|hardness| TipHardness::ALL.map(|tip| Self { hardness, tip }))
+            .flat_map(|hardness| TipHardness::ALL.map(|tip| Self::new(hardness, tip)))
     }
 
     pub fn ratio_label(self, chinese: bool) -> String {
@@ -192,9 +202,12 @@ impl CueProfiles {
     }
 
     fn valid(&self) -> bool {
-        self.0
-            .values()
-            .all(|p| (CueProfile::MIN..=CueProfile::MAX).contains(&p.hardness))
+        self.0.iter().all(|(&cue, p)| {
+            (CueProfile::MIN..=CueProfile::MAX).contains(&p.hardness)
+                && p.bend_mm.is_none_or(|mm| {
+                    cue == CueKind::Snooker && (0. ..=CueProfile::MAX_BEND_MM).contains(&mm)
+                })
+        })
     }
 }
 
@@ -574,12 +587,12 @@ mod tests {
         assert_eq!(legacy.cue, CueKind::Snooker);
         for (cue, hardness, tip) in [
             (CueKind::Chinese, 6, TipHardness::Medium),
-            (CueKind::Snooker, 7, TipHardness::Medium),
+            (CueKind::Snooker, 6, TipHardness::Medium),
             (CueKind::American, 6, TipHardness::Medium),
             (CueKind::Break, 9, TipHardness::Hard),
             (CueKind::Jump, 9, TipHardness::Hard),
         ] {
-            assert_eq!(legacy.cue_profiles.get(cue), CueProfile { hardness, tip });
+            assert_eq!(legacy.cue_profiles.get(cue), CueProfile::new(hardness, tip));
             let expected = if cue == CueKind::Break { 12. } else { 6.5 };
             assert_eq!(legacy.cue_speeds_mps.limit(cue, 15.), expected);
         }
@@ -595,6 +608,7 @@ mod tests {
         *prefs.cue_profiles.edit(CueKind::Snooker) = CueProfile {
             hardness: 5,
             tip: TipHardness::Soft,
+            bend_mm: Some(5.1),
         };
         prefs.cue_profiles.edit(CueKind::Break).tip = TipHardness::Medium;
         prefs.write(&path).unwrap();
@@ -624,6 +638,21 @@ mod tests {
             .unwrap();
             assert!(Preferences::read(&path).is_err());
         }
+        for invalid in ["-0.1", "6.1", "NaN", "inf"] {
+            fs::write(
+                &path,
+                format!("(cue_profiles: {{Snooker: (hardness: 6, tip: Medium, bend_mm: Some({invalid}))}})"),
+            )
+            .unwrap();
+            assert!(Preferences::read(&path).is_err());
+        }
+        fs::write(&path, "(cue_profiles: {Snooker: (hardness: 7, tip: Hard)})").unwrap();
+        let saved = Preferences::read(&path)
+            .unwrap()
+            .cue_profiles
+            .get(CueKind::Snooker);
+        assert_eq!(saved, CueProfile::new(7, TipHardness::Hard));
+        assert_eq!(saved.snooker_bend_mm(), 3.5);
         fs::remove_file(&path).unwrap();
     }
 }

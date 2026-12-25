@@ -24,6 +24,9 @@ include!("flight_review.rs");
 #[cfg(feature = "review-clearance")]
 include!("clearance_review.rs");
 
+#[cfg(feature = "review-flex")]
+include!("flex_review.rs");
+
 const PROFILE_FRAMES: usize = 84;
 
 pub struct VisualReview;
@@ -39,6 +42,8 @@ impl Plugin for VisualReview {
                     input,
                     #[cfg(feature = "review-clearance")]
                     clearance_review,
+                    #[cfg(feature = "review-flex")]
+                    flex_review,
                     #[cfg(feature = "review-flight")]
                     flight_review,
                     free_play,
@@ -100,7 +105,7 @@ impl Plugin for VisualReview {
         let view = view.before(crate::cue::clip_near_eye);
         app.add_systems(Update, view);
         let review = app.world().resource::<Review>();
-        if review.is_break() || matches!(review.mode.as_str(), "motion" | "shots" | "replay") {
+        if review.is_break() || matches!(review.mode.as_str(), "motion" | "shots" | "replay" | "flex") {
             app.add_systems(
                 bevy::app::RunFixedMainLoop,
                 align_capture_clock.in_set(bevy::app::RunFixedMainLoopSystems::AfterFixedMainLoop),
@@ -122,6 +127,14 @@ impl Plugin for VisualReview {
                 clearance_camera
                     .after(review_view)
                     .before(crate::cue::clip_near_eye),
+            );
+        }
+        #[cfg(feature = "review-flex")]
+        if app.world().resource::<Review>().mode == "flex" {
+            app.add_systems(Last, flex_audio);
+            app.add_systems(
+                Update,
+                flex_camera.after(review_view).before(crate::cue::clip_near_eye),
             );
         }
         if app.world().resource::<Review>().mode == "views" {
@@ -1327,6 +1340,7 @@ fn input(
             review.mode.as_str(),
             "free"
                 | "clearance"
+                | "flex"
                 | "racks"
                 | "spin"
                 | "stroke"
