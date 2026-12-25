@@ -1,6 +1,7 @@
 //! Complete cues, in metres, with +Y pointing at the chalked face.
 //! The rounded crown is tangent to the selected point in the shaft's frame.
 pub(crate) mod clearance;
+mod snooker;
 
 use crate::{
     chalk::{Chalk, Face},
@@ -140,12 +141,12 @@ fn sections(kind: CueKind) -> Vec<Section> {
         }
         CueKind::Snooker => {
             section(0.013, tip + 0.00008, Finish::Brass);
-            section(0.93, 0.01121, Finish::Ash);
+            section(snooker::BUTT_START, 0.01121, Finish::Ash);
             section(1.082, 0.0123, Finish::Ebony);
             section(1.096, 0.0124, Finish::Brass);
             section(1.435, 0.0146, Finish::Ebony);
             section(1.439, 0.0146, Finish::Ivory);
-            section(1.459, 0.0147, Finish::Ebony);
+            section(snooker::BUTT_END, 0.0147, Finish::Ebony);
             section(1.473, 0.014, Finish::Wrap);
         }
         CueKind::American => {
@@ -244,45 +245,14 @@ impl CueSections {
     }
 }
 
-/// The lathe's local +X is the top of the shaft. Intersect the taper with
-/// slightly inclined growth layers. On the crown, each layer first appears
-/// as a narrow point, then opens out down both sides towards the butt.
-fn ash_color(u: f32, from_tip_mm: f32) -> [u8; 4] {
-    let z = from_tip_mm;
-    let theta = std::f32::consts::TAU * u + 0.025 * (z * 0.027).sin() + 0.045;
-    let (s, c) = theta.sin_cos();
-    let r = 4.83 + 0.00696 * z;
-    let drift = 0.13 * (z * 0.031).sin() + 0.07 * (z * 0.054 + 1.7).sin();
-    let fibre = r * s + 0.05 * (z * 0.041 + s).sin();
-    let ring = r * (c - 0.23 * s.abs()) + 0.0175 * z + drift;
-    let phase = (ring / 2.51 + 0.083 * (ring * 0.92).sin() + 0.28).rem_euclid(1.);
-    let pores = 0.5 + 0.26 * (fibre * 29. + z * 0.59).sin() + 0.24 * (fibre * 13. - z * 0.8).cos();
-    let early = (1. - (phase - 0.135).abs() / 0.078).clamp(0., 1.);
-    let late = (1. - (phase - 0.22).abs() / 0.21).clamp(0., 1.);
-    let grain = 6. * (fibre * 5.4).sin() + 4. * (fibre * 15.7).cos() + 4. * (pores - 0.5);
-    let dark = early * (79. + 29. * pores) + 36. * late + grain;
-    // Four hand-spliced points with a fine maple veneer below the ash.
-    let edge = z - (735. + 176. * (2. * theta).sin().abs());
-    let rgb = if edge > 11. {
-        Vec3::new(29., 22., 18.) + grain * 0.27
-    } else if edge > 3.5 {
-        Vec3::new(133., 59., 31.) - grain
-    } else if edge > 0. {
-        Vec3::new(236., 195., 127.)
-    } else {
-        Vec3::new(223., 187., 133.) - Vec3::new(0.95, 1., 0.85) * dark
-    };
-    [rgb.x as u8, rgb.y as u8, rgb.z as u8, 255]
-}
-
-fn ash_grain() -> Image {
-    let (mut w, mut h) = (256usize, 4096usize);
+fn wood_grain(height: usize, length_mm: f32, color: impl Fn(f32, f32) -> [u8; 4]) -> Image {
+    let (mut w, mut h) = (snooker::WIDTH, height);
     let mut pixels = Vec::with_capacity(w * h * 6);
     for y in 0..h {
+        let z = (1. - (y as f32 + 0.5) / h as f32) * length_mm;
         for x in 0..w {
             let u = (x as f32 + 0.5) / w as f32;
-            let z = (1. - (y as f32 + 0.5) / h as f32) * 917.;
-            pixels.extend(ash_color(u, z));
+            pixels.extend(color(u, z));
         }
     }
     let mut image = Image::new_uninit(
@@ -333,13 +303,26 @@ pub fn spawn(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
 ) {
-    let ebony = materials.add(StandardMaterial {
+    let ebony = StandardMaterial {
         base_color: Color::srgb_u8(26, 19, 16),
         perceptual_roughness: 0.25,
         clearcoat: 0.55,
         clearcoat_perceptual_roughness: 0.13,
         ..default()
+    };
+    // The inlay map includes the ebony tint. Retain the original finish and
+    // use its plain tint for the ball reflection, as for the shaft below.
+    let ebony_tint = ebony.base_color;
+    let inlaid_ebony = materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        base_color_texture: Some(images.add(wood_grain(
+            2048,
+            snooker::BUTT_LENGTH * 1000.,
+            snooker::butt_color,
+        ))),
+        ..ebony.clone()
     });
+    let ebony = materials.add(ebony);
     let copper = materials.add(StandardMaterial {
         base_color: Color::srgb_u8(225, 117, 60),
         metallic: 0.86,
@@ -347,7 +330,11 @@ pub fn spawn(
         ..default()
     });
     let ash = materials.add(StandardMaterial {
-        base_color_texture: Some(images.add(ash_grain())),
+        base_color_texture: Some(images.add(wood_grain(
+            4096,
+            snooker::ASH_LENGTH_MM,
+            snooker::ash_color,
+        ))),
         // The shaft ORM already contains the burnished wood roughness.
         // Keep the finish satin so specular sparkle cannot mask the points.
         perceptual_roughness: 1.0,
@@ -382,6 +369,7 @@ pub fn spawn(
             let material = match finish {
                 Finish::Ash => &ash,
                 Finish::Copper => &copper,
+                Finish::Ebony if kind == CueKind::Snooker => &inlaid_ebony,
                 Finish::Ebony => &ebony,
                 Finish::Brass => &palette.brass,
                 Finish::Chalk => &palette.chalk,
@@ -398,6 +386,8 @@ pub fn spawn(
                 Color::srgb_u8(41, 45, 48)
             } else if *material == ash {
                 Color::srgb_u8(221, 181, 128)
+            } else if *material == inlaid_ebony {
+                ebony_tint
             } else if *material == palette.maple {
                 Color::srgb_u8(234, 202, 154)
             } else if *material == palette.walnut {
@@ -435,13 +425,19 @@ pub fn spawn(
                     Mesh::ATTRIBUTE_COLOR,
                     vec![[1.0; 4]; piece.count_vertices()],
                 );
-            } else if *material == palette.graphite
+            } else if (*material == palette.graphite || *material == inlaid_ebony)
                 && let Some(VertexAttributeValues::Float32x2(uvs)) =
                     piece.attribute_mut(Mesh::ATTRIBUTE_UV_0)
             {
-                // Longitudinal fibres span the joint between the two tapers.
+                // Map only the sides. Continue the inlays across the brass joint
+                // and the graphite fibres across the two carbon tapers.
                 for [_, v] in uvs.iter_mut().take(2 * (SIDES as usize + 1)) {
-                    *v = 1. - (end - *v * (end - position)) / 0.29;
+                    let depth = end - *v * (end - position);
+                    *v = if *material == inlaid_ebony {
+                        (snooker::BUTT_END - depth) / snooker::BUTT_LENGTH
+                    } else {
+                        1. - depth / 0.29
+                    };
                 }
             }
             let mesh = meshes.add(piece.with_generated_tangents().expect("cue tangents"));
@@ -630,6 +626,8 @@ mod tests {
 
     #[test]
     fn ash_rings_close_on_the_crown_and_meet_the_seam() {
+        use snooker::ash_color;
+
         let crests = |u| {
             let dark = |mm| ash_color(u, mm as f32)[0] < 160;
             (1..710)
