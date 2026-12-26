@@ -395,13 +395,13 @@ fn free_play(
             let distance = camera.1.translation().distance(ball);
             if review.snapshots == 2 {
                 assert_eq!(controls.zoom, 0.5);
-                assert!((lens.fov.to_degrees() - 25.).abs() < 0.01);
+                assert!((lens.fov.to_degrees() - 20.).abs() < 0.01);
                 assert!((distance - 2. * controls.distance).abs() < 1e-4);
                 // Drag from 0.5x through 1x to sqrt(2)x.
                 motion.delta = Vec2::new(80., 480.);
             } else {
                 assert!((controls.zoom - std::f32::consts::SQRT_2).abs() < 1e-5);
-                assert!((17.0..18.0).contains(&lens.fov.to_degrees()));
+                assert!((13.8..14.6).contains(&lens.fov.to_degrees()));
                 assert!((distance - controls.distance).abs() < 1e-4);
                 frame(&mut commands, &review, "free-zoom".into());
             }

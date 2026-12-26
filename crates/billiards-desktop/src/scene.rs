@@ -467,19 +467,22 @@ fn camera_view(table: &TableSpec, anchor: Vec3, controls: &Controls) -> (Transfo
             .looking_to(Vec3::NEG_Y, Vec3::NEG_Z);
         return (pose, Lens::Overview);
     }
-    // Below 1x, back away along the line to the cue ball with a normal
-    // lens (about 43° horizontal at 16:9). Above 1x, magnify from the
-    // same position so distant targets grow along with the cue ball.
-    const NORMAL_FOV: f32 = 25.0_f32.to_radians();
+    // Below 1x, back away along the line to the cue ball with a narrow
+    // standard lens (about 35° horizontal at 16:9, ~57 mm eq.) so balls
+    // appear larger and more of the cue butt stays in frame without
+    // wide-angle distortion. Above 1x, magnify from the same position so
+    // distant targets grow along with the cue ball.
+    const NORMAL_FOV: f32 = 20.0_f32.to_radians();
     let distance = controls.distance / controls.zoom.min(1.0);
     let tan_half_fov = (NORMAL_FOV * 0.5).tan() / controls.zoom.max(1.0);
     let fov = 2.0 * tan_half_fov.atan();
     let direction = controls.direction();
     let (rise, run) = controls.elevation.sin_cos();
     let eye = anchor + (Vec3::Y * rise - direction * run) * distance;
-    // Keep the full break stroke in the default frame without moving the
-    // camera during the backswing or when switching between cues.
-    let below_center = (controls.elevation * 0.85).min(0.47) * controls.zoom.min(1.0);
+    // Keep the cue ball near vertical centre at address so the table and cue
+    // butt fill the frame, shifting lower only when looking steeply down.
+    let below_center =
+        ((controls.elevation - 0.125).max(0.0) * 0.85).min(0.47) * controls.zoom.min(1.0);
     let offset = (below_center * tan_half_fov).atan();
     let (s, c) = (controls.elevation - offset).sin_cos();
     let forward = direction * c - Vec3::Y * s;
@@ -789,14 +792,14 @@ mod view_tests {
         let (eye, Lens::Cue { fov, .. }) = camera_view(&table, ball, &controls) else {
             panic!("expected the cue view at startup");
         };
-        assert!((eye.translation.distance(ball) - 1.10 / controls.zoom).abs() < 1e-5);
-        assert!((fov.to_degrees() - 25.0).abs() < 1e-4);
+        assert!((eye.translation.distance(ball) - 1.25 / controls.zoom).abs() < 1e-5);
+        assert!((fov.to_degrees() - 20.0).abs() < 1e-4);
         let clip = clip_from_world(&table, ball, &controls, viewport);
         let center = clip.project_point3(ball);
         let edge = clip.project_point3(ball + Vec3::Z * table.ball_radius_m);
         let ball_diameter_in_frame_heights = (edge.x - center.x).abs() * viewport.x / viewport.y;
-        assert!((0.065..0.075).contains(&ball_diameter_in_frame_heights));
-        assert!((-0.55..-0.1).contains(&center.y));
+        assert!((0.073..0.083).contains(&ball_diameter_in_frame_heights));
+        assert!((-0.15..0.05).contains(&center.y));
         for kind in CueKind::ALL {
             let line = CueLine::new(
                 Vec3::X,
@@ -808,6 +811,10 @@ mod view_tests {
             let pulled = line.apex(-0.009 - kind.backswing_m());
             let tip = clip.project_point3(ball + pulled);
             assert!((-0.93..center.y).contains(&tip.y), "{kind:?} {tip:?}");
+            // Cover part of the cue butt at default address without requiring the full length.
+            let butt_sample = if kind == CueKind::Jump { 1.0 } else { 1.09 };
+            let butt = clip.project_point3(ball + line.apex(-0.009 - butt_sample));
+            assert!((-1.0..center.y).contains(&butt.y), "{kind:?} {butt:?}");
         }
         for z in [-table.width_m / 2.0, table.width_m / 2.0] {
             let far = clip.project_point3(Vec3::new(table.length_m / 2.0, ball.y, z));
@@ -817,7 +824,7 @@ mod view_tests {
         controls.zoom = 1.0;
         let normal = clip_from_world(&table, ball, &controls, viewport);
         let center = normal.project_point3(ball);
-        for distance in [0.70, 2.60] {
+        for distance in [0.80, 2.70] {
             controls.distance = distance;
             for zoom in [1.0, 1.5, 2.0] {
                 controls.zoom = zoom;
@@ -856,7 +863,7 @@ mod view_tests {
             let (normal, lens) = camera_view(&table, ball, &controls);
             let projection = view_projection(&table, lens).get_clip_from_view();
             let vertical_fov = 2.0 * projection.y_axis.y.recip().atan();
-            assert!((vertical_fov.to_degrees() - 25.0).abs() < 1e-4);
+            assert!((vertical_fov.to_degrees() - 20.0).abs() < 1e-4);
             for zoom in [0.5, 0.7, 0.99] {
                 controls.zoom = zoom;
                 let (pose, lens) = camera_view(&table, ball, &controls);
@@ -873,7 +880,7 @@ mod view_tests {
         let table = table();
         let mut controls = Controls::default();
         controls.zoom = 0.5;
-        controls.distance = 2.60;
+        controls.distance = 2.70;
         controls.elevation = 0.12;
         let ball = Vec3::new(1.16, table.height_m + table.ball_radius_m, 0.53);
         let half = surface::outer_rail_size(&table) * 0.5;

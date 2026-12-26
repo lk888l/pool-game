@@ -24,9 +24,9 @@ use billiards_domain::{
 use billiards_game::{Session, SessionPhase};
 use billiards_sim::{SimSet, SimState};
 
-// At 1x the eye is about 1.08 m behind the cue ball and 0.25 m above the cloth.
+// At 1x the eye is about 1.22 m behind the cue ball and 0.28 m above the cloth.
 const DEFAULT_ELEVATION: f32 = 11.7_f32.to_radians();
-const DEFAULT_DISTANCE: f32 = 1.10;
+const DEFAULT_DISTANCE: f32 = 1.25;
 const DEFAULT_ZOOM: f32 = 0.6;
 
 pub struct ControlsPlugin;
@@ -915,7 +915,7 @@ fn read_input(
         }
         controls.elevation = (controls.elevation + angles.y).clamp(0.12, 1.12);
         // Leave room for the whole cue ball above the bottom HUD at 2x.
-        controls.distance = (controls.distance - lines * 0.065).clamp(0.70, 2.60);
+        controls.distance = (controls.distance - lines * 0.065).clamp(0.80, 2.70);
         None
     } else {
         None

@@ -239,7 +239,15 @@ cargo run --release
 
 桌面程序默认最大化，以原生窗口像素前向渲染，采用单一写实档、深度预通道、4× MSAA 和轻量 HDR 辉光。球组参考 [Aramith Tournament Pro-Cup TV](https://aramith.com/regular-range-pool/) 和 [TV 配色说明](https://www.pooldawg.com/pool-table-accessories/pool-and-billiard-balls/billiards-snooker-and-pool-ball-sets/aramith-tournament-pro-cup-tv-set)。母球六红点，4/12 粉色，7/15 棕色，9–15 为条纹球。自制数字图集、双色嵌圈和条纹随物理姿态旋转。球面使用同一层抛光树脂，法线采用线性 RGBA16F，粗糙度包含稀疏微磨痕。顶灯由两条长灯和五条横灯组成。球面按反射方向比较台面、库边、袋口、球杆和全桌可见球的距离。邻球反射包含旋转后的号码、条纹和母球红点。台面按 32 × 16 个区域筛选附近的球，再计算灯面被球和球杆遮住的比例。
 
-球杆按 [10.5 mm 中式碳纤维杆](https://www.woodscues.com/products/3-4-joint-carbon-fiber-shaft-chinese-8-ball-cue)、[白蜡木斯诺克杆](https://peradon.com/media/136600/40256-peradon%202019%20lo-res.pdf) 的结构制作。斯诺克杆采用 9.5 mm 皮头、黄铜先角、白蜡木前节和乌木插花。前节以略带倾角的年轮与锥面相交生成[朝向皮头的剑纹](https://www.snookercoaching.co.uk/tech3_.pdf)。美式杆使用 12.5 mm 皮头。开球杆使用 13.0 mm 皮头、短先角和碳纤维前节，杆头附近有两道铜环。跳杆长 1.05 m，采用 13.0 mm 皮头与木质前节。五款皮头按各自的球冠弧度对准选定接触点，换杆保留打点、瞄准方向和台呢调校。杆身的纵向纤维、皮头的巧粉及金属拉丝都有独立的微表面贴图。球杆倒影直接读取生成杆身网格的每一段长度与半径。
+按 `C` 可依次切换五款球杆，保留打点、瞄准方向和台呢调校。五款皮头按各自的球冠弧度对准选定接触点。球面倒影沿用杆身网格各段的长度与半径，并按该段纹饰的平均色着色。
+
+| 球杆 | 杆身与后把 |
+| --- | --- |
+| [中式小头 10.5 mm](https://www.woodscues.com/products/3-4-joint-carbon-fiber-shaft-chinese-8-ball-cue) | 碳纤维前节，乌木后把镶六支长短交错的青绿贝纹尖，配黑色压纹皮握把。 |
+| [斯诺克小头 9.5 mm](https://peradon.com/media/136600/40256-peradon%202019%20lo-res.pdf) | 一体通杆，黄铜先角。白蜡木年轮与锥面相交形成[朝向皮头的剑纹](https://www.snookercoaching.co.uk/tech3_.pdf)。乌木后把以四面玫瑰木和四面金色树瘤木交错插花，尾端饰菱形铭牌和细铜环。 |
+| 美式大头 12.5 mm | 硬枫木前节，雀眼枫木配四色木皮和乌木尖，亚麻缠线握把，尾套镶枫木窗格。 |
+| 开球杆 13.0 mm | 短先角、双铜环和碳纤维前节，后把以铜色折线搭配六角纹握把。 |
+| 跳杆 13.0 mm | 全长 1.05 m，浅枫木前节，红木后把镶火焰枫木箭纹，配短菱纹握把。 |
 
 可在 Blender 中打开 `art/q8-cabinet.blend`。在仓库根目录运行下列命令，第一步用 NumPy 和 Pillow 生成桌体 GLB，第二步用 Blender 4.5 LTS 同步可编辑模型。当前七条灯的尺寸与辐亮度记录在 `assets/studio/canopy.ron`，运行时灯具、材质和离线烘焙共用这份数据。使用安装了 NumPy、SciPy 和 zstandard 的 Python 运行最后一条命令，可单独重烘台呢、木沿、皮口和杆身细节。
 

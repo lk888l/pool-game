@@ -2,6 +2,7 @@
 //! The rounded crown is tangent to the selected point in the shaft's frame.
 pub(crate) mod clearance;
 mod snooker;
+mod styles;
 
 use crate::{
     chalk::{Chalk, Face},
@@ -17,6 +18,7 @@ use bevy::{
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
 use billiards_domain::CueTipOffset;
+use std::collections::HashMap;
 
 /// Horizontal shaft direction before squirt. The camera stays on `aim`.
 pub(crate) fn shaft_direction(
@@ -76,19 +78,19 @@ impl CueLine {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Finish {
-    Ash,
     Copper,
     Ebony,
     Brass,
     Chalk,
     Chrome,
     Graphite,
+    Grip,
+    Inlay,
     Ivory,
     Leather,
     Maple,
-    Walnut,
     Wrap,
 }
 
@@ -127,56 +129,57 @@ fn sections(kind: CueKind) -> Vec<Section> {
     section(0.0049, tip, Finish::Leather);
     match kind {
         CueKind::Chinese => {
-            section(0.0057, tip, Finish::Ivory);
+            section(0.0062, tip, Finish::Ivory);
             section(0.014, 0.00535, Finish::Ebony);
             section(0.30, 0.00655, Finish::Graphite);
             section(0.84, 0.0109, Finish::Graphite);
-            section(0.843, 0.011, Finish::Brass);
-            section(1.057, 0.0126, Finish::Ebony);
-            section(1.065, 0.0127, Finish::Chrome);
-            section(1.39, 0.0147, Finish::Ebony);
-            section(1.394, 0.0147, Finish::Brass);
-            section(1.437, 0.0149, Finish::Ebony);
+            section(0.8435, 0.01095, Finish::Chrome);
+            section(0.8465, 0.01100, Finish::Brass);
+            section(0.850, 0.01104, Finish::Chrome);
+            section(1.058, 0.01260, Finish::Inlay);
+            section(1.063, 0.01265, Finish::Chrome);
+            section(1.356, 0.01450, Finish::Grip);
+            section(1.361, 0.01453, Finish::Chrome);
+            section(1.431, 0.01488, Finish::Inlay);
+            section(1.435, 0.01490, Finish::Brass);
+            section(1.439, 0.01490, Finish::Inlay);
             section(1.448, 0.0143, Finish::Wrap);
         }
         CueKind::Snooker => {
-            section(0.013, tip + 0.00008, Finish::Brass);
-            section(snooker::BUTT_START, 0.01121, Finish::Ash);
-            section(1.082, 0.0123, Finish::Ebony);
-            section(1.096, 0.0124, Finish::Brass);
-            section(1.435, 0.0146, Finish::Ebony);
-            section(1.439, 0.0146, Finish::Ivory);
-            section(snooker::BUTT_END, 0.0147, Finish::Ebony);
+            section(snooker::FERRULE_END, tip + 0.00008, Finish::Brass);
+            // A change of taper, not a joint. The wood shares one finish and
+            // one UV interval from the ferrule to the heel.
+            section(snooker::BUTT_START, 0.01121, Finish::Inlay);
+            section(1.444, 0.01460, Finish::Inlay);
+            section(1.4475, 0.01462, Finish::Brass);
+            section(snooker::BUTT_END, 0.0147, Finish::Inlay);
             section(1.473, 0.014, Finish::Wrap);
         }
         CueKind::American => {
-            section(0.024, tip, Finish::Ivory);
+            section(0.023, tip, Finish::Ivory);
             section(0.29, 0.0067, Finish::Maple);
             section(0.745, 0.0104, Finish::Maple);
-            section(0.751, 0.0105, Finish::Wrap);
-            section(0.756, 0.0106, Finish::Chrome);
-            section(0.768, 0.0108, Finish::Brass);
-            section(0.773, 0.0109, Finish::Chrome);
-            section(0.779, 0.0110, Finish::Wrap);
-            section(1.02, 0.0128, Finish::Walnut);
-            section(1.32, 0.0146, Finish::Wrap);
-            section(1.326, 0.0147, Finish::Brass);
-            section(1.425, 0.0153, Finish::Walnut);
+            section(0.766, 0.0108, Finish::Chrome);
+            section(1.020, 0.0128, Finish::Inlay);
+            section(1.320, 0.0146, Finish::Grip);
+            section(1.414, 0.01522, Finish::Inlay);
+            section(1.428, 0.0153, Finish::Ivory);
             section(1.445, 0.0148, Finish::Wrap);
         }
         CueKind::Jump => {
             // Short two-piece jump cue, light maple shaft and brass joint.
-            section(0.013, tip, Finish::Ivory);
-            section(0.017, tip, Finish::Ebony);
-            section(0.020, tip, Finish::Brass);
+            section(0.014, tip, Finish::Ivory);
+            section(0.018, tip, Finish::Ebony);
+            section(0.021, tip, Finish::Brass);
             section(0.34, 0.0082, Finish::Maple);
             section(0.69, 0.0112, Finish::Maple);
-            section(0.698, 0.0114, Finish::Brass);
-            section(0.738, 0.0118, Finish::Ebony);
-            section(0.743, 0.0119, Finish::Ivory);
-            section(0.96, 0.0135, Finish::Walnut);
-            section(0.97, 0.0136, Finish::Brass);
-            section(1.036, 0.014, Finish::Ebony);
+            section(0.700, 0.0114, Finish::Brass);
+            section(0.706, 0.01148, Finish::Chrome);
+            section(0.842, 0.01265, Finish::Inlay);
+            section(0.846, 0.01268, Finish::Brass);
+            section(0.988, 0.01370, Finish::Grip);
+            section(0.992, 0.01373, Finish::Brass);
+            section(1.036, 0.014, Finish::Inlay);
             section(1.05, 0.0136, Finish::Wrap);
         }
         CueKind::Break => {
@@ -191,11 +194,11 @@ fn sections(kind: CueKind) -> Vec<Section> {
             section(0.734, 0.01085, Finish::Copper);
             section(0.751, 0.011, Finish::Ebony);
             section(0.755, 0.01105, Finish::Copper);
-            section(1.00, 0.0131, Finish::Graphite);
+            section(1.002, 0.0131, Finish::Inlay);
             section(1.008, 0.0132, Finish::Copper);
-            section(1.365, 0.0149, Finish::Wrap);
+            section(1.365, 0.0149, Finish::Grip);
             section(1.371, 0.015, Finish::Copper);
-            section(1.451, 0.0153, Finish::Ebony);
+            section(1.451, 0.0153, Finish::Inlay);
             section(1.466, 0.0148, Finish::Wrap);
         }
     }
@@ -245,14 +248,15 @@ impl CueSections {
     }
 }
 
-fn wood_grain(height: usize, length_mm: f32, color: impl Fn(f32, f32) -> [u8; 4]) -> Image {
-    let (mut w, mut h) = (snooker::WIDTH, height);
+fn cue_texture(pattern: &styles::Pattern, span: TextureSpan) -> Image {
+    let (mut w, mut h) = (pattern.width, pattern.height);
+    debug_assert!(w.is_power_of_two() && h.is_power_of_two());
     let mut pixels = Vec::with_capacity(w * h * 6);
     for y in 0..h {
-        let z = (1. - (y as f32 + 0.5) / h as f32) * length_mm;
+        let z = span.z_mm((y as f32 + 0.5) / h as f32);
         for x in 0..w {
             let u = (x as f32 + 0.5) / w as f32;
-            pixels.extend(color(u, z));
+            pixels.extend((pattern.color)(u, z));
         }
     }
     let mut image = Image::new_uninit(
@@ -265,7 +269,7 @@ fn wood_grain(height: usize, length_mm: f32, color: impl Fn(f32, f32) -> [u8; 4]
         TextureFormat::Rgba8UnormSrgb,
         RenderAssetUsages::RENDER_WORLD,
     );
-    // Include all mips so the end grain does not flicker when zooming out.
+    // Include all mips so the grain and fine veneers stay stable when zooming out.
     while w > 1 || h > 1 {
         let start = pixels.len() - w * h * 4;
         for y in 0..(h / 2).max(1) {
@@ -295,6 +299,101 @@ fn wood_grain(height: usize, length_mm: f32, color: impl Fn(f32, f32) -> [u8; 4]
     image
 }
 
+/// A single cylindrical map can span several tapers or resume past a grip.
+/// Derive its extent from the lathe so a change in length cannot restart a pattern.
+#[derive(Clone, Copy)]
+struct TextureSpan {
+    start: f32,
+    end: f32,
+    gap_start: f32,
+    gap_length: f32,
+}
+
+impl TextureSpan {
+    fn for_finish(sections: &[Section], finish: Finish) -> Self {
+        let mut matching = sections.iter().filter(|s| s.finish == finish);
+        let first = matching.next().expect("finish on this cue");
+        let end = matching.next_back().unwrap_or(first).end;
+        // Pack the forearm and sleeve together. Preserve 4 mm of bleed on
+        // each side for filtering, without wasting half the map under a grip.
+        let (gap_start, gap_length) = sections
+            .iter()
+            .find(|s| s.finish == Finish::Grip && s.start > first.start && s.end < end)
+            .map_or((end, 0.), |s| {
+                (s.start + 0.004, (s.end - s.start - 0.008).max(0.))
+            });
+        Self {
+            start: first.start,
+            end,
+            gap_start,
+            gap_length,
+        }
+    }
+
+    fn v(self, depth: f32) -> f32 {
+        let skip = (depth - self.gap_start).clamp(0., self.gap_length);
+        1. - (depth - self.start - skip) / (self.end - self.start - self.gap_length)
+    }
+
+    fn z_mm(self, v: f32) -> f32 {
+        let mut z = (1. - v) * (self.end - self.start - self.gap_length);
+        if z > self.gap_start - self.start {
+            z += self.gap_length;
+        }
+        z * 1000.
+    }
+}
+
+struct Artwork {
+    material: Handle<StandardMaterial>,
+    span: TextureSpan,
+    pattern: styles::Pattern,
+}
+
+impl Artwork {
+    fn bake(
+        kind: CueKind,
+        finish: Finish,
+        profile: &[Section],
+        base: &Handle<StandardMaterial>,
+        materials: &mut Assets<StandardMaterial>,
+        images: &mut Assets<Image>,
+    ) -> Self {
+        let pattern = styles::pattern(kind, finish);
+        let span = TextureSpan::for_finish(profile, finish);
+        let mut coat = materials.get(base).expect("cue finish").clone();
+        if kind == CueKind::Snooker {
+            // Retain the ash satin finish and ORM across the whole shaft.
+            // Maple relief would run through the ebony veneers and inlaid badge.
+            coat.normal_map_texture = None;
+            coat.clearcoat = 0.10;
+            coat.clearcoat_perceptual_roughness = 0.34;
+        }
+        coat.base_color = Color::WHITE;
+        coat.base_color_texture = Some(images.add(cue_texture(&pattern, span)));
+        Self {
+            material: materials.add(coat),
+            span,
+            pattern,
+        }
+    }
+
+    // The ball shader reads one linear colour per taper. Only average the
+    // part of the artwork on this section, staggering rows past repeating inlays.
+    fn reflection(&self, start: f32, end: f32) -> Vec3 {
+        let mut sum = Vec3::ZERO;
+        for j in 0..32 {
+            let z = (start.lerp(end, (j as f32 + 0.5) / 32.) - self.span.start) * 1000.;
+            for i in 0..32 {
+                let u = (i as f32 + (j % 4) as f32 * 0.25 + 0.125) / 32.;
+                let [r, g, b, _] = (self.pattern.color)(u, z);
+                sum += Color::srgb_u8(r, g, b).to_linear().to_vec3();
+            }
+        }
+        sum / (32. * 32.)
+    }
+}
+
 pub fn spawn(
     commands: &mut Commands,
     parent: Entity,
@@ -303,47 +402,18 @@ pub fn spawn(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
 ) {
-    let ebony = StandardMaterial {
+    let ebony = materials.add(StandardMaterial {
         base_color: Color::srgb_u8(26, 19, 16),
         perceptual_roughness: 0.25,
         clearcoat: 0.55,
         clearcoat_perceptual_roughness: 0.13,
         ..default()
-    };
-    // The inlay map includes the ebony tint. Retain the original finish and
-    // use its plain tint for the ball reflection, as for the shaft below.
-    let ebony_tint = ebony.base_color;
-    let inlaid_ebony = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(images.add(wood_grain(
-            2048,
-            snooker::BUTT_LENGTH * 1000.,
-            snooker::butt_color,
-        ))),
-        ..ebony.clone()
     });
-    let ebony = materials.add(ebony);
     let copper = materials.add(StandardMaterial {
         base_color: Color::srgb_u8(225, 117, 60),
         metallic: 0.86,
         perceptual_roughness: 0.29,
         ..default()
-    });
-    let ash = materials.add(StandardMaterial {
-        base_color_texture: Some(images.add(wood_grain(
-            4096,
-            snooker::ASH_LENGTH_MM,
-            snooker::ash_color,
-        ))),
-        // The shaft ORM already contains the burnished wood roughness.
-        // Keep the finish satin so specular sparkle cannot mask the points.
-        perceptual_roughness: 1.0,
-        clearcoat: 0.10,
-        clearcoat_perceptual_roughness: 0.34,
-        ..materials
-            .get(&palette.maple)
-            .expect("shaft material")
-            .clone()
     });
     for kind in CueKind::ALL {
         let cue = commands
@@ -357,20 +427,19 @@ pub fn spawn(
         let tip = kind.tip_mm() * 0.0005;
         let mut pieces = Vec::new();
         let mut crown = Vec::new();
+        let profile = sections(kind);
+        let mut artwork = HashMap::new();
         const SIDES: u32 = 48;
-        for Section {
+        for &Section {
             start: position,
             end,
             radius,
             bottom,
             finish,
-        } in sections(kind)
+        } in &profile
         {
-            let material = match finish {
-                Finish::Ash => &ash,
+            let base = match finish {
                 Finish::Copper => &copper,
-                Finish::Ebony if kind == CueKind::Snooker => &inlaid_ebony,
-                Finish::Ebony => &ebony,
                 Finish::Brass => &palette.brass,
                 Finish::Chalk => &palette.chalk,
                 Finish::Chrome => &palette.chrome,
@@ -378,31 +447,27 @@ pub fn spawn(
                 Finish::Ivory => &palette.ivory,
                 Finish::Leather => &palette.leather,
                 Finish::Maple => &palette.maple,
-                Finish::Walnut => &palette.walnut,
-                Finish::Wrap => &palette.wrap,
+                Finish::Grip | Finish::Wrap => &palette.wrap,
+                Finish::Inlay if kind == CueKind::Break => &palette.graphite,
+                Finish::Inlay if kind == CueKind::Snooker => &palette.maple,
+                Finish::Inlay | Finish::Ebony => &ebony,
             };
-            let finish = materials.get(material).expect("cue finish");
-            let tint = if *material == palette.graphite {
-                Color::srgb_u8(41, 45, 48)
-            } else if *material == ash {
-                Color::srgb_u8(221, 181, 128)
-            } else if *material == inlaid_ebony {
-                ebony_tint
-            } else if *material == palette.maple {
-                Color::srgb_u8(234, 202, 154)
-            } else if *material == palette.walnut {
-                Color::srgb_u8(82, 34, 35)
-            } else if *material == palette.chalk {
-                Color::srgb_u8(49, 100, 126)
-            } else {
-                finish.base_color
+            let art = matches!(finish, Finish::Inlay | Finish::Grip | Finish::Maple).then(|| {
+                &*artwork.entry(finish).or_insert_with(|| {
+                    Artwork::bake(kind, finish, &profile, base, materials, images)
+                })
+            });
+            let material = art.map_or(base, |a| &a.material);
+            let coat = materials.get(material).expect("cue finish");
+            let tint = match (art, finish) {
+                (Some(art), _) => art.reflection(position, end),
+                (_, Finish::Graphite) => Color::srgb_u8(41, 45, 48).to_linear().to_vec3(),
+                (_, Finish::Chalk) => Color::srgb_u8(49, 100, 126).to_linear().to_vec3(),
+                _ => coat.base_color.to_linear().to_vec3(),
             };
             pieces.push([
                 [position, end, radius, bottom],
-                tint.to_linear()
-                    .to_vec3()
-                    .extend(finish.metallic)
-                    .to_array(),
+                tint.extend(coat.metallic).to_array(),
             ]);
             let mut piece = ConicalFrustum {
                 radius_top: radius,
@@ -412,7 +477,7 @@ pub fn spawn(
             .mesh()
             .resolution(SIDES)
             .build();
-            if *material == palette.chalk {
+            if finish == Finish::Chalk {
                 // All six rings and the small disc closing the apex share one
                 // projection. Frustum cap UVs would repeat the entire texture.
                 let uvs: Vec<_> = crown_vertices(&piece)
@@ -425,23 +490,18 @@ pub fn spawn(
                     Mesh::ATTRIBUTE_COLOR,
                     vec![[1.0; 4]; piece.count_vertices()],
                 );
-            } else if (*material == palette.graphite || *material == inlaid_ebony)
+            } else if (finish == Finish::Graphite || art.is_some())
                 && let Some(VertexAttributeValues::Float32x2(uvs)) =
                     piece.attribute_mut(Mesh::ATTRIBUTE_UV_0)
             {
-                // Map only the sides. Continue the inlays across the brass joint
-                // and the graphite fibres across the two carbon tapers.
+                // Only remap the sides. The stock graphite repeats every 29 cm.
                 for [_, v] in uvs.iter_mut().take(2 * (SIDES as usize + 1)) {
                     let depth = end - *v * (end - position);
-                    *v = if *material == inlaid_ebony {
-                        (snooker::BUTT_END - depth) / snooker::BUTT_LENGTH
-                    } else {
-                        1. - depth / 0.29
-                    };
+                    *v = art.map_or_else(|| 1. - depth / 0.29, |a| a.span.v(depth));
                 }
             }
             let mesh = meshes.add(piece.with_generated_tangents().expect("cue tangents"));
-            if *material == palette.chalk {
+            if finish == Finish::Chalk {
                 crown.push(mesh.clone());
             }
             commands.spawn((
@@ -609,8 +669,57 @@ mod tests {
     #[test]
     fn all_tapers_fit_the_shader_shadow_and_reflection_bound() {
         for kind in CueKind::ALL {
-            for s in sections(kind) {
+            let profile = sections(kind);
+            assert!(profile.len() <= 24, "{kind:?} exceeds the light buffer");
+            for s in profile {
+                assert!(s.end > s.start);
                 assert!(s.radius.max(s.bottom) <= 0.016);
+            }
+        }
+    }
+
+    #[test]
+    fn snooker_has_one_continuous_wood_finish_from_ferrule_to_heel() {
+        let profile = sections(CueKind::Snooker);
+        let wood = TextureSpan::for_finish(&profile, Finish::Inlay);
+        assert_eq!(wood.start, 0.013);
+        assert_eq!(wood.end, 1.459);
+        assert_eq!(wood.v(wood.start), 1.);
+        assert_eq!(wood.v(wood.end), 0.);
+        for s in &profile {
+            if s.start < 1.44 && s.end > wood.start {
+                assert_eq!(s.finish, Finish::Inlay, "break at {} m", s.start);
+            }
+        }
+        assert_eq!(profile.last().unwrap().end, 1.473);
+    }
+
+    #[test]
+    fn artwork_wraps_around_every_taper_and_grip() {
+        for kind in CueKind::ALL {
+            let profile = sections(kind);
+            for s in &profile {
+                if !matches!(s.finish, Finish::Inlay | Finish::Maple | Finish::Grip) {
+                    continue;
+                }
+                let span = TextureSpan::for_finish(&profile, s.finish);
+                let pattern = styles::pattern(kind, s.finish);
+                assert!(pattern.width.is_power_of_two() && pattern.height.is_power_of_two());
+                assert!(1. >= span.v(s.start) && span.v(s.start) > span.v(s.end));
+                assert!(span.v(s.end) >= 0.);
+                for i in 0..=200 {
+                    let depth = s.start.lerp(s.end, i as f32 / 200.);
+                    let z = (depth - span.start) * 1000.;
+                    assert!((span.z_mm(span.v(depth)) - z).abs() < 0.001);
+                    let a = (pattern.color)(0., z);
+                    let b = (pattern.color)(1., z);
+                    assert!(
+                        a.iter().zip(b).all(|(l, r)| l.abs_diff(r) <= 1),
+                        "{kind:?} {:?} seam at {z} mm, {a:?} vs {b:?}",
+                        s.finish
+                    );
+                    assert_eq!(a[3], 255);
+                }
             }
         }
     }
