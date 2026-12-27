@@ -101,6 +101,10 @@ pub enum ImpactKind {
     Cushion,
     Jaw,
     PocketLip,
+    /// Contact with the back lining after the ball has cleared the jaws.
+    PocketLining,
+    /// First landing on the inclined wires below the net.
+    ReturnRail,
     Bed,
     RailTop,
 }
@@ -696,8 +700,16 @@ fn publish(
         return;
     };
     let r = setup.table.ball_radius_m;
+    let tick = state.tick;
+    let mass = setup.table.ball_mass_kg;
     if state.moving {
-        pocket::advance(&mut state.returns, &state.paths);
+        pocket::advance(
+            &mut state.returns,
+            &state.paths,
+            tick,
+            mass,
+            &mut state.impacts,
+        );
         // Keep the actual orientation when dragging a parked ball back out
         // of the tray. Do not add its travel below the table to shot metrics.
         for returned in &state.returns {
@@ -706,7 +718,6 @@ fn publish(
             entry.rotation = returned.pose.rotation.to_array();
         }
     }
-    let tick = state.tick;
     let contact_count = state.facts.len();
     let mut any_moving = false;
     for (entity, ball, mut impact, mut transform, mut velocity) in &mut balls {
@@ -847,7 +858,11 @@ fn publish(
         };
         if let Some(index) = pocket {
             let pocket = &geometry.pockets[index];
-            let returned = ReturnedBall::enter(ball.id.clone(), index, entry, &state.paths[index]);
+            let (returned, lining) =
+                ReturnedBall::enter(ball.id.clone(), index, entry, &state.paths[index]);
+            if let Some(contact) = lining {
+                state.impacts.push(contact.impact(&ball.id, tick, DT, mass));
+            }
             entry.position = point(returned.pose.position);
             entry.rotation = returned.pose.rotation.to_array();
             pocket::receive(&mut state.returns, returned);

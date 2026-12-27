@@ -110,6 +110,8 @@ impl StrokeTrace {
 pub struct Clip {
     paper: Option<Rack>,
     chalk: [Face; 2],
+    /// Alternate recordings on new shots, keep the same takes on replay.
+    pub audio_take: u32,
     pub impact: CueImpact,
     pub launch_speed_mps: f32,
     pub contacts: Vec<Impact>,
@@ -121,13 +123,17 @@ pub struct Clip {
 }
 
 impl Clip {
+    pub fn elapsed(&self) -> f64 {
+        self.ticks as f64 / HZ
+    }
+
     pub fn chalk_at(&self, time: f64) -> &Face {
         &self.chalk[usize::from(time >= self.strike_time())]
     }
 
     pub fn rack_template(&self, time: f64) -> Option<Rack> {
         self.paper
-            .filter(|_| time < self.strike_time() + self.ticks as f64 / HZ)
+            .filter(|_| time < self.strike_time() + self.elapsed())
     }
 
     pub fn delivery(&self) -> Option<&Delivery> {
@@ -164,7 +170,7 @@ impl Clip {
     }
 
     pub fn duration(&self) -> f64 {
-        let end = (self.ticks as f64 / HZ).max(self.cue_release().unwrap_or(0.));
+        let end = self.elapsed().max(self.cue_release().unwrap_or(0.));
         self.strike_time() + end + 0.30
     }
 
@@ -198,8 +204,8 @@ fn record(
     settings: Res<Settings>,
     mut chalk: ResMut<Chalk>,
     mut replay: ResMut<Replay>,
-    mut impacts: MessageWriter<CueImpact>,
-    mut sounds: MessageWriter<TableImpact>,
+    (mut impacts, mut sounds): (MessageWriter<CueImpact>, MessageWriter<TableImpact>),
+    mut audio_take: Local<u32>,
 ) {
     replay.sync(session.generation());
     let Some(report) = session.active_report() else {
@@ -248,6 +254,7 @@ fn record(
         // a frame without a fixed step. Move the tracks intact in either case.
         replay.previous = replay.clip.replace(Clip {
             paper: session.rack_template(),
+            audio_take: *audio_take,
             // Only this live tick consumes chalk. Playback can emit the same
             // sound event repeatedly, or be showing an entirely different cue.
             chalk: chalk.strike(impact.cue, shot),
@@ -260,6 +267,7 @@ fn record(
             pots: Vec::new(),
             ticks: 0,
         });
+        *audio_take = audio_take.wrapping_add(1);
     }
     let Some(clip) = &mut replay.clip else { return };
     clip.ticks = tick;
@@ -470,6 +478,10 @@ impl Player {
         self.played.is_some() && before < clip.strike_time() && self.time >= clip.strike_time()
     }
 
+    pub fn advancing(&self) -> bool {
+        !self.paused && self.played.is_some()
+    }
+
     /// Only the interval actually played forward this frame can make sound.
     pub fn contacts<'a>(&self, clip: &'a Clip) -> &'a [Impact] {
         let Some((from, to)) = self.played else {
@@ -667,6 +679,7 @@ mod tests {
         ] {
             let clip = Clip {
                 paper: None,
+                audio_take: 0,
                 chalk: default(),
                 impact: test_impact(cue, speed),
                 contacts: Vec::new(),
@@ -705,6 +718,7 @@ mod tests {
             .collect();
         let clip = Clip {
             paper: None,
+            audio_take: 0,
             chalk: default(),
             impact: test_impact(CueKind::default(), 2.),
             contacts: Vec::new(),

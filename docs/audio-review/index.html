@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>桌边听感 · 中式台球音效对比</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#18362f;background:#f3f2ec;font:15px/1.6 "Microsoft YaHei",system-ui,sans-serif}
+main{max-width:890px;margin:auto;padding:32px 22px}
+header{background:#103f33;color:#fffef6;border-radius:18px;padding:25px 32px 22px;position:relative}
+small,.num{letter-spacing:.1em;font:600 12px/1.5 Consolas,monospace}
+small{color:#9dd9be;letter-spacing:.08em}
+h1{font:600 clamp(26px,4vw,38px)/1.25 "Songti SC",SimSun,serif;margin:7px 0}
+p{margin:5px 0;color:#cde3d6;font-size:14px;max-width:85%}
+.mark{position:absolute;right:30px;top:24px;width:95px}
+.bar,.extras{display:flex;gap:9px;flex-wrap:wrap;align-items:center}
+.bar{margin-top:18px}
+button{font:inherit;font-size:14px;font-weight:600;cursor:pointer;color:inherit;background:#fffefa;
+ border:1px solid #d4dfd7;border-radius:9px;padding:7px 14px;touch-action:manipulation;min-height:40px}
+button:hover{border-color:#3b8966}
+button:focus-visible{outline:3px solid #e6ab35;outline-offset:2px}
+.bar button{color:#153f32;border:none}
+.bar button+button{color:#e2f9ed;background:#255748}
+#stop{margin-left:auto}
+.bar button:first-child::before{content:"▶";font-size:11px;margin-right:8px}
+#progress{height:3px;margin-top:17px;background:#35614f;border-radius:9px;overflow:hidden}
+#progress div{width:0;background:#edc971;height:100%}
+output{font-size:13px;color:#d8e9df;min-width:124px}
+section{margin-top:18px}
+.row{padding:9px 16px;display:grid;grid-template-columns:26px 100px 1fr repeat(3,90px);
+ align-items:center;gap:8px;border-bottom:1px solid #d9dfd7}
+.row:last-child{border-bottom:none}
+.num{color:#687d73}
+b{font-weight:600;font-size:16px}
+.note,footer{color:#607169;font-size:13px}
+.row.selected{background:#fffefa;border-radius:12px;box-shadow:0 2px 9px #0c432010;border-bottom-color:transparent}
+.new{color:#166346;background:#e3efe7;border-color:#c8ded0}
+.pair{background:#184f3f;color:white;border-color:transparent}
+button.playing,.bar button.playing{background:#f5d782;border-color:#d7b564;color:#392c0e}
+h2{font-size:15px;margin:0 0 10px}
+.extras button{font-size:13px;padding:6px 13px}
+.extra-intro{display:flex;justify-content:space-between;align-items:baseline;gap:12px}
+.extra-intro span{font-size:12px;color:#52695f;text-align:right}
+.refs{font-size:13px;color:#52695f;padding-top:14px;border-top:1px solid #d9dfd7}
+.refs a{display:inline-block;margin:0 8px 4px 0}
+footer{margin-top:23px;display:flex;gap:10px;flex-wrap:wrap;justify-content:space-between}
+a{color:#225b47;text-underline-offset:3px}
+@media(max-width:750px){
+ .row{grid-template-columns:24px 1fr repeat(3,83px);padding:10px}
+ .note{display:none}
+ .mark{width:65px}
+ header{padding:22px}
+}
+@media(max-width:540px){
+ main{padding:14px 12px}
+ header{padding:17px 14px}
+ p{max-width:none}
+ .mark{display:none}
+ .bar{gap:7px}
+ .bar button{padding:6px 10px}
+ output{order:5;width:100%}
+ .row{grid-template-columns:repeat(3,1fr);gap:7px}
+ .row b{grid-column:1;grid-row:1;font-size:15px;white-space:nowrap}
+ .note{display:block;grid-row:1;grid-column:2/4;text-align:right;font-size:12px}
+ .num{display:none}
+ button{padding:6px 10px}
+}
+</style>
+<main>
+  <header>
+    <small>CHINESE BILLIARDS　/　48 kHz　STEREO</small>
+    <h1>桌边听感</h1>
+    <svg class="mark" aria-hidden="true" viewBox="0 0 100 76" fill="none">
+      <path d="M3 57 43 11 91 57" stroke="#87b39f" stroke-dasharray="4 4" stroke-width="1.5"/>
+      <path d="M18 6H70" stroke="#e2b96c" stroke-width="3" stroke-linecap="round"/>
+      <circle cx="25" cy="32" r="10" fill="#f9f6e4"/>
+      <circle cx="82" cy="63" r="11" fill="#071d15" stroke="#7ba592"/>
+      <circle cx="82" cy="63" r="6" fill="#fffef8"/>
+      <text x="82" y="66.2" fill="#12382f" font-family="sans-serif" text-anchor="middle" font-weight="bold" font-size="9">8</text>
+    </svg>
+    <p>A 是本轮修改前的工作区版本，B 参考乔氏中式台球比赛调校。两版同杆对照，音量均为 65%。</p>
+    <div class="bar">
+      <button id="all">连听九杆</button>
+      <button id="new">只听新版</button>
+      <output aria-live="polite">建议佩戴耳机</output>
+      <button id="stop">停止</button>
+    </div>
+    <div id="progress"><div></div></div>
+  </header>
+  <section id="rows" aria-label="九组新旧对比"></section>
+  <section>
+    <div class="extra-intro"><h2>新版细节</h2><span>先比较三种进袋，再听同速换杆</span></div>
+    <div class="extras"><button id="details" class="pair">播放整段</button></div>
+  </section>
+  <section class="refs">
+    <h2>乔氏比赛参考</h2>
+    <a href="https://www.huya.com/video/play/1050017992.html" target="_blank" rel="noopener">2025 · 赵汝亮对周敏</a>
+    <a href="https://www.huya.com/video/play/852363361.html" target="_blank" rel="noopener">2023 · 唐春晓对郑宇伯</a>
+    <a href="https://www.huya.com/video/play/850267441.html" target="_blank" rel="noopener">2023 · 张泰艺对赵汝亮</a>
+    <a href="joy.csv">16 杆测量值</a>
+    <div>从 2025 年录像的 10 分 50 秒处听皮头触球、两球相撞和进袋，再对照第 9 杆。试听中的每一声都由游戏生成。</div>
+  </section>
+  <footer>
+    <span>按 1–9 选杆，按 A 或 B 重听，Esc 停止。</span>
+    <span>无损音频　<a href="comparison.wav">九组对照</a>　<a href="table.wav">新版细节</a></span>
+  </footer>
+  <audio preload="auto" src="comparison.wav"></audio>
+  <audio preload="auto" src="table.wav"></audio>
+</main>
+<script>
+const shots = [
+  ["轻推白球","听皮头轻触和第一次碰球",.85],
+  ["正常击球","先听杆身的低响，再听碰球的脆响",.65],
+  ["大力击球","听起音和短暂的杆身共鸣",.4],
+  ["薄切","比较同速正撞与擦碰",.65],
+  ["单库","听包布橡胶的低沉闷响",.7],
+  ["连续三库","右、左、右，力度逐次减弱",1.8],
+  ["贴库双吻","两次碰球相隔约 7 毫秒",.85],
+  ["中式开球","听球堆首碰和散球的层次",2.3],
+  ["底袋进球","听袋后沿的闷响和更轻的滑道声",1.5]
+];
+const details = [
+  ["底袋进球",1.5],["慢滚中袋",1.9],["大力中袋",1.1],
+  ["中式小头杆",.65],["斯诺克小头杆",.65],["单库",.7],
+  ["擦库",.5],["袋肩",.55],["连续三库",1.8],
+  ["双吻 · 原速",.85],["双吻 · 1/8 倍速",.85],["中式开球",2.3]
+];
+const [ab,table] = document.querySelectorAll('audio');
+const statusLine=document.querySelector('output'), meter=document.querySelector('#progress div');
+const rows=document.querySelector('#rows'), clips=[], segments=[];
+let selected=0, token=0, active=null;
+function stop(){
+  token++;
+  for(const audio of [ab,table]) audio.pause();
+  document.querySelectorAll('.playing').forEach(el=>el.classList.remove('playing'));
+  meter.style.width='0';
+  statusLine.textContent="建议佩戴耳机";
+  active=null;
+}
+function choose(i){
+  selected=i;
+  Array.from(rows.children).forEach((row,j)=>row.classList.toggle('selected',j===i));
+}
+function play(audio,button,from,to,title,newOnly=false){
+  stop();
+  const id=token;
+  active=button;
+  button.classList.add('playing');
+  statusLine.textContent=title;
+  audio.currentTime=from;
+  let position=0;
+  function update(){
+    if(token!==id) return;
+    const t=audio.currentTime;
+    if(audio.ended || t>=to){stop();return;}
+    if(newOnly && position+1<clips.length && t>=clips[position].end+.15){
+      audio.currentTime=clips[++position].second-.15;
+      requestAnimationFrame(update);
+      return;
+    }
+    meter.style.width=Math.max(0,(t-from)/(to-from)*100)+'%';
+    if(audio===ab){
+      const clip=clips.find(c=>t>=c.start-.15 && t<c.end+.16);
+      if(clip){
+        choose(clip.index);
+        statusLine.textContent=clip.name+' · '+(!newOnly && t<clip.second-.10?'A 旧版':'B 新版');
+      }
+    }else{
+      const segment=segments.find(c=>t>=c.start-.15 && t<c.end+.15);
+      if(segment) statusLine.textContent=segment.name;
+    }
+    requestAnimationFrame(update);
+  }
+  audio.play().then(update).catch(()=>{
+    if(id===token){stop();statusLine.textContent='请确认同目录下有两个 WAV 文件';}
+  });
+}
+let clock=.20;
+shots.forEach(([name,note,duration],i)=>{
+  const start=clock,second=start+duration+.25,end=second+duration;
+  clock=end+.55;
+  clips.push({index:i,name,start,second,end});
+  const row=document.createElement('div');
+  row.className='row';
+  row.innerHTML='<span class="num">0'+(i+1)+'</span><b>'+name+'</b><span class="note">'+note+'</span>';
+  for(const [label,css,begin,finish] of [
+    ['A 旧版','old',start,start+duration],['B 新版','new',second,end],['A → B','pair',start,end]
+  ]){
+    const button=document.createElement('button');
+    button.className=css;
+    button.textContent=label;
+    button.setAttribute('aria-label',name+' '+label);
+    button.onclick=()=>{choose(i);play(ab,button,begin-.075,finish+.075,name);};
+    row.append(button);
+  }
+  rows.append(row);
+});
+let detailTime=.20;
+for(const [name,duration] of details){
+  const start=detailTime, end=start+duration;
+  segments.push({name,start,end});
+  detailTime=end+.35;
+  const button=document.createElement('button');
+  button.textContent=name;
+  button.onclick=()=>play(table,button,start-.075,end+.075,name);
+  document.querySelector('.extras').append(button);
+}
+choose(1);
+document.querySelector('#details').onclick=e=>play(table,e.currentTarget,0,segments.at(-1).end+.15,'新版细节');
+document.querySelector('#all').onclick=e=>play(ab,e.currentTarget,0,clips.at(-1).end+.35,'九组对照');
+document.querySelector('#new').onclick=e=>play(ab,e.currentTarget,clips[0].second-.15,clips.at(-1).end+.15,'新版九杆',true);
+document.querySelector('#stop').onclick=stop;
+document.addEventListener('keydown',e=>{
+  if(e.altKey || e.metaKey || e.ctrlKey || e.repeat) return;
+  const k=e.key.toLowerCase();
+  if(k==='escape')stop();
+  if(/^[1-9]$/.test(k)){stop();choose(Number(k)-1);rows.children[selected].scrollIntoView({block:'nearest'});}
+  if(k==='a' || k==='b')rows.children[selected].querySelector(k==='a'?'.old':'.new').click();
+});
+document.addEventListener('visibilitychange',()=>{if(document.hidden && active)stop();});
+</script>
+</html>

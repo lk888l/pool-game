@@ -6,7 +6,7 @@ use bevy::prelude::*;
 use billiards_domain::{BallId, Pocket, Point, ShelfEdge, TableGeometry, TableSpec};
 use std::f32::consts::FRAC_PI_2;
 
-use super::{BallState, DT, Step};
+use super::{BallState, DT, Impact, ImpactKind, Step};
 
 const G: f32 = super::GRAVITY;
 const SUBSTEPS: usize = 4;
@@ -341,6 +341,32 @@ pub struct ReturnedBall {
     motion: Motion,
 }
 
+/// The capture fact precedes these contacts, sometimes by many ticks.
+/// Report only actual impacts, without turning them into rule events.
+pub(super) struct Contact {
+    kind: ImpactKind,
+    tail: f32,
+    position: Vec3,
+    normal: Vec3,
+    before: Vec3,
+    after: Vec3,
+}
+
+impl Contact {
+    pub(super) fn impact(self, ball: &str, tick: u64, end: f32, mass: f32) -> Impact {
+        Impact {
+            kind: self.kind,
+            tick,
+            time_in_tick: end - self.tail,
+            ball: ball.into(),
+            position: self.position,
+            incoming: self.before,
+            outgoing: self.after,
+            impulse_ns: mass * (self.after - self.before).dot(self.normal).max(0.),
+        }
+    }
+}
+
 impl ReturnedBall {
     pub(super) fn at_rest(&self) -> Self {
         debug_assert!(self.parked());
@@ -386,7 +412,12 @@ impl ReturnedBall {
         matches!(self.motion, Motion::Parked { .. })
     }
 
-    pub(super) fn enter(id: BallId, pocket: usize, ball: &BallState, path: &PocketPath) -> Self {
+    pub(super) fn enter(
+        id: BallId,
+        pocket: usize,
+        ball: &BallState,
+        path: &PocketPath,
+    ) -> (Self, Option<Contact>) {
         let r = path.ball_radius;
         let previous = BallPose {
             position: horizontal(ball.previous_position).with_y(r + ball.previous_height),
@@ -407,21 +438,21 @@ impl ReturnedBall {
         };
         // A hard shot can clear the jaws and reach the leather in the same
         // cloth tick. Never publish the unconstrained endpoint to the replay.
-        returned.hit_lining(path, DT);
-        returned
+        let lining = returned.hit_lining(path, DT);
+        (returned, lining)
     }
 }
 
 impl ReturnedBall {
     // Sweep the last part of the incoming flight against the rear half of
     // the lining. Use the outgoing velocity from any earlier jaw collision.
-    fn hit_lining(&mut self, path: &PocketPath, dt: f32) {
+    fn hit_lining(&mut self, path: &PocketPath, dt: f32) -> Option<Contact> {
         let rel = self.pose.position - path.center;
         let beyond = |p: Vec3| {
             p.dot(path.outward) >= 0. && p.xz().length_squared() > path.back_clearance(p.y).powi(2)
         };
         if !beyond(rel) {
-            return;
+            return None;
         }
         // Search backwards from the penetrated endpoint. At 12 m/s even a
         // full 240 Hz tick is resolved to less than 0.013 mm in 12 halvings.
@@ -443,9 +474,11 @@ impl ReturnedBall {
             let direction = rel.with_y(0.).normalize();
             self.pose.position =
                 (path.center + direction * path.back_clearance(rel.y)).with_y(rel.y);
-            return;
+            return None;
         }
         self.pose.position = (path.center + radial * path.back_clearance(hit.y)).with_y(hit.y);
+        let position = self.pose.position;
+        let before = self.velocity;
         let spin = self.spin;
         // The overhang directs the impulse down. Leather wrapped around the
         // ball springs back slightly in shear too. Leaving the full tangent
@@ -462,6 +495,14 @@ impl ReturnedBall {
             * Quat::from_scaled_axis(-spin * tail)
             * self.pose.rotation)
             .normalize();
+        Some(Contact {
+            kind: ImpactKind::PocketLining,
+            tail,
+            position,
+            normal,
+            before,
+            after: self.velocity,
+        })
     }
 
     // Impulse per unit mass for a solid sphere against a fixed surface. The
@@ -482,11 +523,10 @@ impl ReturnedBall {
         self.spin += arm.cross(friction) * (2.5 / (r * r));
     }
 
-    fn meet_bag(&mut self, path: &PocketPath, dt: f32) {
+    fn meet_bag(&mut self, path: &PocketPath, dt: f32) -> Option<Contact> {
         let p = self.pose.position;
         if p.y >= path.lining_exit() && (p - path.center).dot(path.outward) >= 0. {
-            self.hit_lining(path, dt);
-            return;
+            return self.hit_lining(path, dt);
         }
         let r = path.ball_radius;
         let t = (p.y / path.neck.y).clamp(0., 1.);
@@ -517,9 +557,10 @@ impl ReturnedBall {
             self.velocity *= 1. - dt * (0.45 + 2.1 * t);
             self.spin *= 1. - dt * (1.6 + 4.5 * t);
         }
+        None
     }
 
-    fn fall(&mut self, path: &PocketPath, dt: f32, leader: Option<&Self>) {
+    fn fall(&mut self, path: &PocketPath, dt: f32, leader: Option<&Self>) -> Option<Contact> {
         let r = path.ball_radius;
         self.pose.position += self.velocity * dt - Vec3::Y * (0.5 * G * dt * dt);
         self.velocity.y -= G * dt;
@@ -554,7 +595,7 @@ impl ReturnedBall {
             }
         }
 
-        self.meet_bag(path, dt);
+        let lining = self.meet_bag(path, dt);
 
         // The vertical guides below the ring narrow onto the inclined seat.
         let (seat, _) = path.rail(0.);
@@ -582,12 +623,13 @@ impl ReturnedBall {
                 let height = (diameter * diameter - flat.length_squared()).max(0.).sqrt();
                 self.pose.position = seat.with_y(other.pose.position.y + height);
                 self.velocity.y = self.velocity.y.max(0.);
-                return;
+                return lining;
             }
         }
         if self.pose.position.y <= seat.y {
             let grade = path.grade(0.);
             let normal = (Vec3::Y + path.across * grade).normalize();
+            let before = self.velocity;
             self.contact(normal, r, 0.23, 0.12);
             let speed = self.velocity.dot(path.across).max(0.);
             self.pose.position = seat;
@@ -597,7 +639,16 @@ impl ReturnedBall {
                 hop: 0.,
                 rise: (self.velocity.y + grade * speed).max(0.),
             };
+            return Some(Contact {
+                kind: ImpactKind::ReturnRail,
+                tail: 0.,
+                position: seat,
+                normal,
+                before,
+                after: self.velocity,
+            });
         }
+        lining
     }
 
     fn roll(&mut self, path: &PocketPath, dt: f32, stop: f32, blocked: bool) {
@@ -681,11 +732,17 @@ pub(super) fn receive(balls: &mut Vec<ReturnedBall>, ball: ReturnedBall) {
 
 /// Rows are ordered by arrival, so close pairs cannot overtake inside the bag
 /// or pass through a ball already resting at the end of the return.
-pub(super) fn advance(balls: &mut [ReturnedBall], paths: &[PocketPath]) {
+pub(super) fn advance(
+    balls: &mut [ReturnedBall],
+    paths: &[PocketPath],
+    tick: u64,
+    mass: f32,
+    impacts: &mut Vec<Impact>,
+) {
     for ball in &mut *balls {
         ball.previous = ball.pose;
     }
-    for _ in 0..SUBSTEPS {
+    for step in 1..=SUBSTEPS {
         let dt = DT / SUBSTEPS as f32;
         for i in 0..balls.len() {
             let (earlier, current) = balls.split_at_mut(i);
@@ -700,7 +757,11 @@ pub(super) fn advance(balls: &mut [ReturnedBall], paths: &[PocketPath]) {
                 .rev()
                 .find(|other| other.pocket == ball.pocket);
             match ball.motion {
-                Motion::Falling => ball.fall(path, dt, leader),
+                Motion::Falling => {
+                    if let Some(contact) = ball.fall(path, dt, leader) {
+                        impacts.push(contact.impact(&ball.id, tick, step as f32 * dt, mass));
+                    }
+                }
                 Motion::Rolling { .. } => {
                     let mut stop = path.rail_length();
                     let mut blocked = false;
@@ -760,7 +821,66 @@ mod tests {
         let v = path.outward * speed;
         ball.velocity = Point::new(v.x, v.z);
         ball.angular_velocity = (Vec3::Y.cross(v) / path.ball_radius + spin * Vec3::Y).to_array();
-        ReturnedBall::enter("test".into(), 0, &ball, &path)
+        ReturnedBall::enter("test".into(), 0, &ball, &path).0
+    }
+
+    fn advance(balls: &mut [ReturnedBall], paths: &[PocketPath]) {
+        super::advance(balls, paths, 1, 0.165, &mut Vec::new());
+    }
+
+    #[test]
+    fn a_lining_hit_during_capture_is_timed_once_inside_the_cloth_tick() {
+        for path in pockets() {
+            let depth = 0.005;
+            let speed = 6.5;
+            let p = path.center + path.outward * (path.back_clearance(path.ball_radius) + depth);
+            let mut ball = BallState::at_rest(Point::new(p.x, p.z), Quat::IDENTITY.to_array());
+            let v = path.outward * speed;
+            ball.velocity = Point::new(v.x, v.z);
+            let (mut returned, contact) = ReturnedBall::enter("9".into(), 0, &ball, &path);
+            let hit = contact.unwrap().impact("9", 17, DT, 0.165);
+            assert_eq!(hit.kind, ImpactKind::PocketLining);
+            assert_eq!(hit.tick, 17);
+            assert!((hit.time_in_tick - (DT - depth / speed)).abs() < 0.000002);
+            assert!(hit.impulse_ns > 0.9);
+            let mut hits = Vec::new();
+            super::advance(
+                std::slice::from_mut(&mut returned),
+                &[path],
+                18,
+                0.165,
+                &mut hits,
+            );
+            assert!(hits.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_slow_drop_misses_the_lining_but_both_speeds_land_on_the_return() {
+        for path in pockets() {
+            for speed in [0.08, 3.] {
+                let mut balls = [entering(path, speed, 0., 0.)];
+                let mut hits = Vec::new();
+                for tick in 1..=480 {
+                    super::advance(&mut balls, &[path], tick, 0.165, &mut hits);
+                }
+                let landing = hits.last().unwrap();
+                assert_eq!(landing.kind, ImpactKind::ReturnRail);
+                assert_eq!(landing.position, path.rail(0.).0);
+                assert!(landing.incoming.y < -1. && landing.outgoing.y > 0.);
+                assert!(hits.iter().all(|h| {
+                    h.ball == "test" && (0.0..=DT).contains(&h.time_in_tick) && h.impulse_ns > 0.
+                }));
+                if speed < 1. {
+                    assert_eq!(hits.len(), 1, "{hits:?}");
+                } else {
+                    assert_eq!(hits.len(), 2, "{hits:?}");
+                    assert_eq!(hits[0].kind, ImpactKind::PocketLining);
+                    assert!(hits[0].impulse_ns > 0.4);
+                    assert!(hits[0].time_secs() + 0.1 < landing.time_secs());
+                }
+            }
+        }
     }
 
     #[test]

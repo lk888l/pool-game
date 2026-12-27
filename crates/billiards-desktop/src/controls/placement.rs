@@ -42,25 +42,32 @@ pub struct TableInput<'w, 's> {
 }
 
 impl TableInput<'_, '_> {
-    pub(super) fn requested_rack(&self, input: &Pointer) -> Option<Rack> {
+    pub(super) fn requested_rack(&self, input: &Pointer, practice: bool) -> Option<Rack> {
         use KeyCode::*;
-        let keys = &input.keys;
-        if keys.any_just_pressed([Digit8, Numpad8]) {
-            Some(Rack::ChineseEight)
-        } else if keys.any_just_pressed([Digit9, Numpad9]) {
-            Some(Rack::Nine)
-        } else if keys.any_just_pressed([Digit6, Numpad6]) {
-            Some(Rack::Six)
-        } else if keys.any_just_pressed([Digit4, Numpad4]) {
-            Some(Rack::Four)
-        } else if input.buttons.just_pressed(MouseButton::Left) {
-            self.racks
-                .iter()
-                .find(|(_, cursor)| cursor.cursor_over())
-                .map(|(button, _)| button.0)
-        } else {
-            None
+        for rack in Rack::ALL
+            .into_iter()
+            .filter(|r| r.is_practice() == practice)
+        {
+            let shortcut = match rack {
+                Rack::ChineseEight => [Digit8, Numpad8],
+                Rack::Nine => [Digit9, Numpad9],
+                Rack::Six => [Digit6, Numpad6],
+                Rack::Four => [Digit4, Numpad4],
+                Rack::SnakeHorizontal => [Digit1, Numpad1],
+                Rack::SnakeVertical => [Digit2, Numpad2],
+            };
+            if input.keys.any_just_pressed(shortcut) {
+                return Some(rack);
+            }
         }
+        if !input.buttons.just_pressed(MouseButton::Left) {
+            return None;
+        }
+        // Hover data can still describe the previous page on a transition.
+        self.racks
+            .iter()
+            .find(|(button, cursor)| button.0.is_practice() == practice && cursor.cursor_over())
+            .map(|(button, _)| button.0)
     }
 
     fn table_point(&self, cursor: Vec2) -> Option<Point> {

@@ -102,6 +102,8 @@ impl Trial {
                     ImpactKind::Ball(id) => ("ball", id.as_str()),
                     ImpactKind::Jaw => ("jaw", ""),
                     ImpactKind::PocketLip => ("lip", ""),
+                    ImpactKind::PocketLining => ("lining", ""),
+                    ImpactKind::ReturnRail => ("return", ""),
                     ImpactKind::Cushion => ("rail", ""),
                     ImpactKind::Bed => ("bed", ""),
                     ImpactKind::RailTop => ("deck", ""),

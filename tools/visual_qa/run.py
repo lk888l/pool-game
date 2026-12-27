@@ -152,8 +152,11 @@ def prepare(source, work, binary="billiards-visual-review", *, vsync=False):
     with (desktop / "Cargo.toml").open("a", encoding="utf-8") as manifest:
         manifest.write(f'\n[[bin]]\nname="{binary}"\npath="src/review.rs"\n')
         # The comparative view and timing passes also build pre-spin versions.
-        manifest.write('\n[features]\nreview-spin=[]\nreview-replay=[]\nreview-racks=[]\nreview-stroke=[]\nreview-delivery=[]\nreview-profiles=[]\nreview-flight=[]\nreview-clearance=[]\n')
+        manifest.write('\n[features]\nreview-spin=[]\nreview-replay=[]\nreview-racks=[]\nreview-snakes=[]\nreview-stroke=[]\nreview-delivery=[]\nreview-profiles=[]\nreview-flight=[]\nreview-clearance=[]\n')
+        manifest.write('review-sampled=[]\n')
         features = []
+        if (desktop / "src/strike_audio/mixer.rs").is_file():
+            features.append("review-sampled")
         controls = (desktop / "src/controls.rs").read_text(encoding="utf-8")
         if 'fn auto_adjusted(' in controls:
             features.append("review-clearance")
@@ -171,6 +174,8 @@ def prepare(source, work, binary="billiards-visual-review", *, vsync=False):
             features.append("review-replay")
         if (desktop / "src/hud/racks.rs").is_file():
             features.append("review-racks")
+            if "SnakeHorizontal" in (desktop / "src/hud/racks.rs").read_text(encoding="utf-8"):
+                features.append("review-snakes")
         manifest.write(f'default={json.dumps(features)}\n')
     add_review_layouts(work / "assets")
 
@@ -236,6 +241,8 @@ def export_frames(output, mode, keep_native=False):
             "spin": [f"spin-{s}" for s in SPIN_VIEWS],
             "dry-run": ["dry-run-panel", "dry-run-pull", "dry-run-hit", "dry-run-result"],
         }[mode]
+        if mode == "racks" and (output / "racks-snake-vertical.rgba").exists():
+            names.extend(["racks-snake-horizontal", "racks-snake-vertical"])
         for key in names:
             raw = output / (key + ".rgba")
             open_frame(raw).save(raw.with_suffix(".png"), compress_level=2)

@@ -207,6 +207,8 @@ pub struct Controls {
     pub zooming: bool,
     pub placement: Option<Placement>,
     pub overview: bool,
+    /// The visible rack page is independent of the layout on the cloth.
+    pub practice_racks: bool,
     calibrating: bool,
     pub observer: Option<FreeCamera>,
     pub engaged: bool,
@@ -238,6 +240,7 @@ impl Default for Controls {
             zooming: false,
             placement: None,
             overview: false,
+            practice_racks: false,
             calibrating: false,
             observer: None,
             engaged: true,
@@ -596,6 +599,7 @@ fn read_input(
         && input.keys.just_pressed(KeyCode::KeyO);
     if toggle_view {
         controls.overview = !controls.overview;
+        controls.practice_racks = false;
     }
     let new_setup = controls.generation != Some(session.generation());
     if new_setup {
@@ -751,12 +755,19 @@ fn read_input(
         && controls.placement.is_none()
         && !controls.help
         && !input.keys.pressed(KeyCode::KeyM)
-        && let Some(rack) = table.requested_rack(&input)
-        && session.rerack(rack)
+        && session.current_rack().is_some()
     {
-        controls.align(&session);
-        replay.on_rerack(session.generation());
-        return;
+        if input.keys.just_pressed(KeyCode::KeyP) {
+            controls.practice_racks = !controls.practice_racks;
+            return;
+        }
+        if let Some(rack) = table.requested_rack(&input, controls.practice_racks) {
+            if session.rerack(rack) {
+                controls.align(&session);
+                replay.on_rerack(session.generation());
+            }
+            return;
+        }
     }
     if controls.placement.is_some()
         || input.keys.pressed(KeyCode::KeyM)
@@ -988,6 +999,7 @@ fn read_input(
 mod tests {
     mod chalk;
     mod clearance;
+    mod racks;
     mod replay;
     mod retry;
     mod side_spin;
