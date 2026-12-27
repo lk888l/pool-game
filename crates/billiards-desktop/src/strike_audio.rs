@@ -122,29 +122,37 @@ impl Default for TableBank {
             let noise = (seed >> 8) as f32 / 8388608. - 1.;
             filtered += 0.13 * (noise - filtered);
             let mode = |hz: f32, rate: f32| (TAU * hz * t).sin() * (-t * rate).exp();
-            let click = 0.41 * mode(2690., 340.)
-                + 0.26 * mode(4680., 510.)
-                + 0.30 * mode(1120., 235.)
-                + 0.26 * (noise - filtered) * (-850. * t).exp();
+            // Solid phenolic balls have no low-kHz shell ring: the audible clack
+            // is a sub-millisecond acoustic dipole pulse with a brief dense punch.
+            let click = (0.44 * mode(3650., 2400.)
+                + 0.28 * mode(6200., 3600.)
+                + 0.48 * (noise - filtered) * (-2600. * t).exp()
+                + 0.24 * mode(440., 680.)
+                + 0.16 * mode(920., 1050.))
+                * 0.85;
             let scatter = [
-                (0.0014, 3210.),
-                (0.0031, 2710.),
-                (0.005, 1900.),
-                (0.0085, 3620.),
-                (0.014, 2530.),
-                (0.021, 3100.),
+                (0.0011, 3420., 0.95),
+                (0.0026, 4850., 0.80),
+                (0.0044, 2980., 0.72),
+                (0.0076, 4120., 0.65),
+                (0.0125, 3680., 0.52),
+                (0.0190, 4450., 0.42),
             ]
             .into_iter()
-            .map(|(delay, hz)| {
+            .map(|(delay, hz, weight)| {
                 let u = t - delay;
                 if u < 0. {
                     0.
                 } else {
-                    ((TAU * hz * u).sin() + 0.25 * noise) * (-425. * u - 68. * delay).exp()
+                    (0.55 * (TAU * hz * u).sin()
+                        + 0.45 * (noise - filtered)
+                        + 0.25 * (TAU * 360. * u).sin())
+                        * weight
+                        * (-2100. * u).exp()
                 }
             })
             .sum::<f32>()
-                * 0.45;
+                * 0.65;
             let rail = 0.52 * mode(177., 95.)
                 + 0.29 * mode(507., 160.)
                 + 0.13 * mode(1220., 250.)
@@ -155,9 +163,19 @@ impl Default for TableBank {
                 + 0.35 * filtered * (-100. * t).exp();
             pcm.push(
                 Vec4::new(click, scatter, rail, bed)
-                    * (1. - (-18000. * t).exp())
+                    * (1. - (-24000. * t).exp())
                     * ((0.110 - t) / 0.015).min(1.),
             );
+        }
+        // Subtle early room reflections give solid impacts space without ringing.
+        for i in (0..LENGTH).rev() {
+            for (delay, gain) in [(142, 0.11), (311, -0.07), (587, 0.045)] {
+                if i >= delay {
+                    let bounce = pcm[i - delay];
+                    pcm[i].x += gain * bounce.x;
+                    pcm[i].y += gain * bounce.y;
+                }
+            }
         }
         Self(pcm.into())
     }
@@ -181,6 +199,12 @@ impl TableBank {
                 ImpactKind::Ball(_) => {
                     energy.x += j * j;
                     strongest = strongest.max(j);
+                    // Firm solid-ball collisions couple a brief low-frequency
+                    // impulse into the slate bed, giving heavy hits weight.
+                    if j > 0.22 {
+                        let heavy = j - 0.22;
+                        energy.w += 0.14 * heavy * heavy;
+                    }
                 }
                 ImpactKind::Cushion | ImpactKind::PocketLip => energy.z += j * j,
                 ImpactKind::Jaw => {
@@ -197,12 +221,12 @@ impl TableBank {
         if energy == Vec4::ZERO {
             return None;
         }
-        let response = |e: f32, k: f32| (e / (e + k * k)).powf(0.36);
+        let response = |e: f32, k: f32, exp: f32| (e / (e + k * k)).powf(exp);
         let mix = Vec4::new(
-            0.51 * response(energy.x, 0.36),
-            0.46 * response(energy.y, 0.60),
-            0.45 * response(energy.z, 0.64),
-            0.35 * response(energy.w, 0.42),
+            0.54 * response(energy.x, 0.48, 0.45),
+            0.44 * response(energy.y, 0.65, 0.42),
+            0.46 * response(energy.z, 0.64, 0.38),
+            0.38 * response(energy.w, 0.42, 0.40),
         );
         Some(StrikeSound {
             samples: self.0.clone(),

@@ -1,377 +1,645 @@
-//! Reconstruct exact first contact for a single pair. A whole group that
-//! simultaneously hits rubber and other balls keeps Rapier's coupled result.
+//! Continuous collision scheduling. A broad-phase island only bounds the
+//! work: every actual contact uses the very same force law, even at a rail.
 use super::*;
+use bevy::math::DVec3;
+use material::{Materials, Shear};
 
-type Body<'a> = (
-    Entity,
-    &'a Ball,
-    &'a mut ImpactState,
-    &'a mut Velocity,
-    &'a mut Transform,
-);
+pub(super) struct Frame<'a> {
+    pub table: &'a ActiveTable,
+    pub geometry: &'a TableGeometry,
+    pub materials: Materials,
+    pub tick: u64,
+    pub max_step: f64,
+}
 
-fn first_pair(
-    a: &ImpactState,
-    b: &ImpactState,
-    setup: &Setup,
-    geometry: &TableGeometry,
-) -> Option<PairHit> {
-    let d = 2. * setup.table.ball_radius_m;
-    let delta = b.start.translation - a.start.translation;
-    let approach = a.incoming.linear - b.incoming.linear;
-    if a.support != Support::Air && b.support != Support::Air {
-        let (time, normal) = sphere_touch(delta, approach, d)?;
-        if !(-DT / SUBSTEPS as f32 - 1e-6..=DT + 1e-6).contains(&time) {
+impl<'a> Frame<'a> {
+    fn new(table: &'a ActiveTable, state: &'a SimState) -> Self {
+        Self {
+            table,
+            geometry: &state.bed.as_ref().unwrap().0,
+            materials: Materials::new(&table.setup),
+            tick: state.tick,
+            max_step: 5e-6,
+        }
+    }
+    pub fn on_slate(&self, p: DVec3) -> bool {
+        let [x, z] = self.table.inner_slate;
+        (p.x.abs() < x && p.z.abs() < z) || self.geometry.on_slate(point(p.as_vec3()))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Body {
+    pub p: DVec3,
+    pub v: DVec3,
+    pub w: DVec3,
+    pub rotation: Quat,
+    pub support: Support,
+    pub after_rail: bool,
+    pub lifting: bool,
+    pub landing: Option<Landing>,
+    pub departure: Option<Departure>,
+}
+
+impl Body {
+    fn new(pose: &Transform, v: Velocity, state: &ImpactState, r: f64) -> Self {
+        let p = pose.translation.as_dvec3() + state.residual;
+        let support = if v.linear.y != 0. || (p.y > r + 1e-6 && state.end_support == Support::Cloth)
+        {
+            Support::Air
+        } else {
+            state.end_support
+        };
+        Self {
+            p,
+            v: v.linear.as_dvec3(),
+            w: v.angular.as_dvec3(),
+            rotation: pose.rotation,
+            support,
+            after_rail: state.sliding,
+            lifting: state.lifting,
+            landing: None,
+            departure: None,
+        }
+    }
+
+    pub fn velocity(self) -> Velocity {
+        Velocity {
+            linear: self.v.as_vec3(),
+            angular: self.w.as_vec3(),
+        }
+    }
+
+    fn moving(&self) -> bool {
+        self.v != DVec3::ZERO || self.w != DVec3::ZERO || self.support == Support::Air
+    }
+
+    /// Use the same analytic sliding/rolling/flight transition for both
+    /// time-of-impact queries and the real motion. Keep small displacements
+    /// relative to the starting position until the end of the interval.
+    fn advance(&mut self, f: &Frame, at: f64, dt: f64) {
+        if dt <= 0. || !self.moving() {
+            return;
+        }
+        let setup = &f.table.setup;
+        let mut step = Step::new(
+            Transform::from_rotation(self.rotation),
+            self.velocity(),
+            self.support,
+        );
+        if self.support == Support::Air {
+            step.pose.translation = self.p.as_vec3();
+            step.air(setup, f.geometry, dt as f32, at as f32);
+            self.p = step.pose.translation.as_dvec3();
+            self.after_rail = false;
+            if step.landing.is_some() {
+                self.landing = step.landing;
+            }
+        } else {
+            let (_, sliding) = step.supported(setup, dt as f32, self.after_rail);
+            self.after_rail &= sliding;
+            self.p += step.pose.translation.as_dvec3();
+        }
+        self.v = step.v.linear.as_dvec3();
+        self.w = step.v.angular.as_dvec3();
+        self.rotation = step.pose.rotation;
+        self.support = step.support;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Other {
+    Ball(usize),
+    Rail(usize, cushion::Span),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Link {
+    pub a: usize,
+    pub other: Other,
+    pub active: Option<Active>,
+}
+
+/// One episode from true onset to separation. Neither the damping law
+/// nor the accumulated impulse is reset on crossing a snapshot boundary.
+#[derive(Clone, Copy)]
+pub(super) struct Active {
+    pub tick: u64,
+    pub at: f32,
+    pub source: usize,
+    pub position: Vec3,
+    pub incoming: Vec3,
+    pub jaw: bool,
+    pub planar: bool,
+    pub nose_at_start: f64,
+    pub speed: f64,
+    pub alpha: f64,
+    pub mu: f64,
+    pub peak_slip: f64,
+    pub shear: Shear,
+    pub impulse: f64,
+    pub peak: f64,
+    pub initial_spin: DVec3,
+    pub shared: bool,
+}
+
+impl Link {
+    pub fn geometry(&self, f: &Frame, a: &Body, b: Option<&Body>) -> (DVec3, f64) {
+        let r = f.materials.radius;
+        match self.other {
+            Other::Ball(_) => (b.unwrap().p - a.p, 2. * r),
+            Other::Rail(i, span) => {
+                let planar = self
+                    .active
+                    .map_or(a.support == Support::Cloth, |c| c.planar);
+                let offset = f.table.cushions[i].offset(a.p, span, planar);
+                let reference = self.active.as_ref().filter(|c| !c.planar);
+                let correction = reference.map_or(0., |c| {
+                    cushion::nose_correction(a.p.y, r).0 - c.nose_at_start
+                });
+                (offset, r + correction)
+            }
+        }
+    }
+
+    pub fn offset(&self, f: &Frame, bodies: &[Body]) -> (DVec3, f64) {
+        self.geometry(f, &bodies[self.a], self.second(bodies))
+    }
+
+    pub fn second<'a>(&self, bodies: &'a [Body]) -> Option<&'a Body> {
+        match self.other {
+            Other::Ball(b) => Some(&bodies[b]),
+            _ => None,
+        }
+    }
+
+    pub fn key(&self) -> (usize, usize) {
+        (
+            self.a,
+            match self.other {
+                Other::Ball(j) => j,
+                Other::Rail(i, _) => usize::MAX - i,
+            },
+        )
+    }
+
+    fn compressed_energy(&self, f: &Frame, bodies: &[Body]) -> f64 {
+        let Some(c) = self.active else { return 0. };
+        let (offset, r) = self.offset(f, bodies);
+        let delta = (r - offset.length()).max(0.);
+        let k = match self.other {
+            Other::Ball(_) => f.materials.resin.k,
+            Other::Rail(..) => f.materials.rubber.k,
+        };
+        (0.4 * k * delta.powf(2.5) + c.shear.energy()) * f.materials.mass
+    }
+
+    /// Solve the approaching root on short chords of a curved trajectory,
+    /// then refine against the actual free path. A chord also detects a
+    /// thin cut that exits again before the next sample.
+    fn first(&self, f: &Frame, bodies: &[Body], now: f64, dt: f64) -> Option<f64> {
+        let a = bodies[self.a];
+        let b = self.second(bodies).copied();
+        let mut speed = a.v.length() + b.map_or(0., |b| b.v.length());
+        if speed == 0. && !a.moving() && !b.is_some_and(|b| b.moving()) {
             return None;
         }
-        let time = time.min(DT);
-        return pair(
-            time,
-            normal,
-            a.sample(time, setup, geometry),
-            b.sample(time, setup, geometry),
-            setup,
-            geometry,
-        );
-    }
-    swept_pair(
-        0.,
-        delta,
-        |t| (a.sample(t, setup, geometry), b.sample(t, setup, geometry)),
-        setup,
-        geometry,
-    )
-}
-
-fn swept_pair(
-    start: f32,
-    mut separation: Vec3,
-    sample: impl Fn(f32) -> (Step, Step),
-    setup: &Setup,
-    geometry: &TableGeometry,
-) -> Option<PairHit> {
-    // Split a curved sweep into 1/1920 s chords (max gravity sag 0.34 µm).
-    // Sample the velocities at contact, not at the middle of the tick.
-    let d = 2. * setup.table.ball_radius_m;
-    let dt = (DT - start) / SUBSTEPS as f32;
-    if dt <= 0. {
-        return None;
-    }
-    for i in 0..SUBSTEPS {
-        let t = start + i as f32 * dt;
-        let (a, b) = sample(t + dt);
-        let next = b.pose.translation - a.pose.translation;
-        let dv = (separation - next) / dt;
-        if let Some((at, _)) = sphere_touch(separation, dv, d)
-            && (-dt..=dt + 1e-6).contains(&at)
-        {
-            let time = (t + at).clamp(start, DT);
-            let (first, second) = sample(time);
-            let n = (second.pose.translation - first.pose.translation).try_normalize()?;
-            return pair(time, n, first, second, setup, geometry);
+        speed += 2. * GRAVITY as f64 * dt;
+        let (mut offset, r) = self.geometry(f, &a, b.as_ref());
+        if offset.length_squared() > (r + speed * dt).powi(2) {
+            return None;
         }
-        separation = next;
+        let sample = |t: f64| {
+            let mut a = a;
+            let mut b = b;
+            a.advance(f, now, t);
+            if let Some(q) = &mut b {
+                q.advance(f, now, t);
+            }
+            self.geometry(f, &a, b.as_ref()).0
+        };
+        // 1/1920 s at most, with a sub-micron ballistic chord error.
+        let count = (dt * 1920.).ceil().max(1.) as usize;
+        let h = dt / count as f64;
+        for k in 0..count {
+            let t = k as f64 * h;
+            let next = sample(t + h);
+            let travel = offset - next;
+            let dot = offset.dot(travel);
+            let gap = offset.length_squared() - r * r;
+            let disc = dot * dot - travel.length_squared() * gap;
+            if dot > 0. && disc >= 0. {
+                let frac = gap / (dot + disc.sqrt());
+                if frac <= 1. {
+                    let mut at = t + h * frac.max(0.);
+                    // Correct acceleration and curved jaw normals, limiting
+                    // the iteration to this segment and approaching root.
+                    for _ in 0..4 {
+                        let d = sample(at);
+                        let dr = d.length() - r;
+                        if dr.abs() < 1e-8 || (at == t && dr < 0.) {
+                            break;
+                        }
+                        let slope = d.normalize_or_zero().dot(travel) / h;
+                        if slope <= 1e-10 {
+                            break;
+                        }
+                        at = (at + dr / slope).clamp(t, t + h);
+                    }
+                    return Some(at);
+                }
+            }
+            offset = next;
+        }
+        None
     }
-    None
 }
 
-fn after_rail(
-    hit: &cushion::Hit,
-    other: &ImpactState,
-    setup: &Setup,
-    geometry: &TableGeometry,
-) -> Option<PairHit> {
-    let start = hit.at.max(0.);
-    let reach = 2. * setup.table.ball_radius_m
-        + (hit.exit.v.linear.length() + other.initial.linear.length() + GRAVITY * DT) * DT;
-    if other
-        .start
-        .translation
-        .distance_squared(hit.exit.pose.translation)
-        > reach * reach
-    {
-        return None;
-    }
-    let sample = |t| {
-        let mut step = hit.exit;
-        step.after_contact_until(setup, geometry, hit.at, t);
-        (step, other.sample(t, setup, geometry))
-    };
-    let (a, b) = sample(start);
-    swept_pair(
-        start,
-        b.pose.translation - a.pose.translation,
-        sample,
-        setup,
-        geometry,
-    )
+#[derive(Default)]
+struct Island {
+    bodies: Vec<usize>,
+    links: Vec<Link>,
 }
 
-struct PairHit {
-    one: Step,
-    two: Step,
-    at: f32,
-    impulse: f32,
-    p: Vec3,
-    before: Vec3,
-    after: Vec3,
+impl Island {
+    /// A layout may round two touching positions into a small overlap. Do
+    /// not turn that tolerance into elastic energy. The same projection
+    /// unloads a completely arrested contact against rolling resistance.
+    /// It is never applied to a live compression.
+    fn relax(&self, f: &Frame, bodies: &mut [Body], resting_only: bool) {
+        for _ in 0..128 {
+            let mut corrected = false;
+            for link in &self.links {
+                let fixed = |b: &Body| b.support != Support::Cloth || (resting_only && b.moving());
+                if fixed(&bodies[link.a]) || link.second(bodies).is_some_and(fixed) {
+                    continue;
+                }
+                let (offset, rest) = link.offset(f, bodies);
+                let length = offset.length();
+                if length >= rest - 1e-10 || length < 1e-12 {
+                    continue;
+                }
+                let correction = offset * ((rest - length) / length);
+                if let Other::Ball(j) = link.other {
+                    bodies[link.a].p -= 0.5 * correction;
+                    bodies[j].p += 0.5 * correction;
+                } else {
+                    bodies[link.a].p -= correction;
+                }
+                corrected = true;
+            }
+            if !corrected {
+                break;
+            }
+        }
+    }
+
+    fn solve(
+        &mut self,
+        f: &Frame,
+        bodies: &mut [Body],
+        work: &mut cluster::Workspace,
+        events: &mut Events,
+    ) {
+        if self.links.is_empty() {
+            for &i in &self.bodies {
+                bodies[i].advance(f, 0., DT as f64);
+            }
+            return;
+        }
+        work.prepare(bodies.len(), self.links.len());
+        if f.tick == 1 {
+            self.relax(f, bodies, false);
+        }
+        let mut now = 0.;
+        let end = DT as f64;
+        let mut loaded = self.links.iter().any(|l| l.active.is_some());
+        let mut stopped = false;
+        while now < end {
+            if !loaded {
+                let next = self
+                    .links
+                    .iter()
+                    .filter_map(|link| link.first(f, bodies, now, end - now))
+                    .min_by(f64::total_cmp);
+                let duration = next.unwrap_or(end - now);
+                for &i in &self.bodies {
+                    bodies[i].advance(f, now, duration);
+                }
+                now += duration;
+                if next.is_none() || now >= end {
+                    break;
+                }
+            }
+            let h = work.step(f, &self.bodies, bodies, &mut self.links, events, now..end);
+            now += h;
+            loaded = self.links.iter().any(|l| l.active.is_some());
+            // At the very end of a roll the remaining elastic load can
+            // be smaller than static resistance. Require a whole force
+            // step at rest, so an instantaneous turning point still springs
+            // back. An unrelated free-moving neighbour must not block rest,
+            // but never relax a resting ball into a closely adjacent mover.
+            let active_still =
+                loaded
+                    && self.links.iter().filter(|l| l.active.is_some()).all(|l| {
+                        !bodies[l.a].moving() && !l.second(bodies).is_some_and(Body::moving)
+                    });
+            let still = active_still
+                && self.links.iter().filter(|l| l.active.is_none()).all(|l| {
+                    let moving = bodies[l.a].moving() || l.second(bodies).is_some_and(Body::moving);
+                    if !moving {
+                        return true;
+                    }
+                    let (offset, rest) = l.offset(f, bodies);
+                    offset.length_squared() > (rest + 0.002).powi(2)
+                });
+            if stopped && still {
+                for link in &mut self.links {
+                    if let Some(c) = link.active.take() {
+                        events.released.push((link.a, link.other, c, Vec3::ZERO));
+                    }
+                }
+                self.relax(f, bodies, true);
+                loaded = false;
+            }
+            stopped = still && loaded;
+        }
+    }
 }
 
-fn pair(
-    at: f32,
-    n: Vec3,
-    mut one: Step,
-    mut two: Step,
-    setup: &Setup,
-    geometry: &TableGeometry,
-) -> Option<PairHit> {
-    let r = setup.table.ball_radius_m;
-    let before = one.v.linear;
-    let approach = before - two.v.linear;
-    let closing = approach.dot(n);
-    if closing <= 0. {
-        return None;
+#[derive(Default)]
+pub(super) struct Events {
+    pub started: Vec<(f32, usize, Other)>,
+    pub released: Vec<(usize, Other, Active, Vec3)>,
+}
+
+#[derive(Resource, Default)]
+pub(super) struct Solver {
+    // Stable for a whole shot. Captured balls leave holes instead of
+    // reindexing the contacts of other balls.
+    ids: Vec<(Entity, BallId)>,
+    bodies: Vec<Body>,
+    roots: Vec<usize>,
+    islands: Vec<Island>,
+    pending: Vec<Link>,
+    pub(super) work: cluster::Workspace,
+    events: Events,
+    mass: f32,
+}
+
+impl Solver {
+    pub fn in_contact(&self) -> bool {
+        !self.pending.is_empty()
     }
-    let normal_speed = 0.5 * closing * (1. + ball_restitution(&setup.cloth, closing));
-    let relative = approach + (one.v.angular + two.v.angular).cross(n * r);
-    let slip = relative.reject_from_normalized(n);
-    let limit = normal_speed * ball_grip(&setup.cloth, slip.length());
-    // Both linear and angular effects of the same tangential impulse are
-    // required. The slate reacts only after resolving the two spheres.
-    let tangent = (slip / 7.).clamp_length_max(limit);
-    let delta = n * normal_speed + tangent;
-    let spin = tangent.cross(n) * (2.5 / r);
-    one.v.linear -= delta;
-    two.v.linear += delta;
-    one.v.angular += spin;
-    two.v.angular += spin;
-    let p = one.pose.translation;
-    let after = one.v.linear;
-    one.after_contact(setup, geometry, at);
-    two.after_contact(setup, geometry, at);
-    Some(PairHit {
-        one,
-        two,
-        at,
-        impulse: normal_speed,
-        p,
-        before,
-        after,
-    })
+
+    pub fn finish_removed(&mut self, state: &mut SimState, table: &ActiveTable) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let before = self.pending.len();
+        for i in (0..self.pending.len()).rev() {
+            let link = self.pending[i];
+            let removed = |i: usize| state.balls[&self.ids[i].1].removed();
+            if removed(link.a) || matches!(link.other, Other::Ball(j) if removed(j)) {
+                let c = link.active.unwrap();
+                self.events.released.push((
+                    link.a,
+                    link.other,
+                    c,
+                    self.bodies[c.source].v.as_vec3(),
+                ));
+                self.pending.swap_remove(i);
+            }
+        }
+        if self.pending.len() != before {
+            let f = Frame::new(table, state);
+            state.compression_j = self
+                .pending
+                .iter()
+                .map(|l| l.compressed_energy(&f, &self.bodies))
+                .sum();
+            self.emit(state);
+        }
+    }
+
+    fn emit(&mut self, state: &mut SimState) {
+        let geometry = &state.bed.as_ref().unwrap().0;
+        self.events.started.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, a, other) in self.events.started.drain(..) {
+            let id = &self.ids[a].1;
+            let kind = match other {
+                Other::Ball(b) => ball_contact(id, &self.ids[b].1),
+                Other::Rail(i, _) => FactKind::RailContact {
+                    ball: id.clone(),
+                    rail: geometry.rails[i].id.clone(),
+                },
+            };
+            state.facts.push(ShotFact {
+                tick: state.tick,
+                kind,
+            });
+        }
+        for (a, other, c, outgoing) in self.events.released.drain(..) {
+            let kind = match other {
+                Other::Ball(b) => {
+                    ImpactKind::Ball(self.ids[if a == c.source { b } else { a }].1.clone())
+                }
+                Other::Rail(..) if c.jaw => ImpactKind::Jaw,
+                Other::Rail(..) => ImpactKind::Cushion,
+            };
+            state.impacts.push(Impact {
+                tick: c.tick,
+                time_in_tick: c.at,
+                ball: self.ids[c.source].1.clone(),
+                kind,
+                position: c.position,
+                incoming: c.incoming,
+                outgoing,
+                impulse_ns: (c.impulse * self.mass as f64) as f32,
+            });
+        }
+    }
+
+    /// Conservative per-tick bound from all kinetic and stored energy.
+    /// Rails are static boundaries, never edges joining unrelated islands.
+    fn schedule(&mut self, f: &Frame, compression: f64) {
+        let r = f.materials.radius;
+        let mut energy = 2. * compression / f.materials.mass;
+        for (i, b) in self.bodies.iter().enumerate() {
+            if self.roots[i] != usize::MAX {
+                energy += b.v.length_squared() + 0.4 * r * r * b.w.length_squared();
+            }
+        }
+        let dt = DT as f64;
+        let travel = (2. * energy).sqrt() * dt + GRAVITY as f64 * dt * dt + 1e-6;
+        let pairs = (2. * r + travel).powi(2);
+        self.islands
+            .resize_with(self.bodies.len(), Default::default);
+        for group in &mut self.islands {
+            group.links.clear();
+            group.bodies.clear();
+        }
+        for i in 0..self.bodies.len() {
+            if self.roots[i] == usize::MAX {
+                continue;
+            }
+            for j in i + 1..self.bodies.len() {
+                if self.roots[j] == usize::MAX
+                    || self.bodies[i].p.distance_squared(self.bodies[j].p) > pairs
+                {
+                    continue;
+                }
+                let (a, b) = (self.roots[i], self.roots[j]);
+                if a != b {
+                    for id in &mut self.roots {
+                        if *id == b {
+                            *id = a;
+                        }
+                    }
+                }
+            }
+        }
+        for (i, &root) in self.roots.iter().enumerate() {
+            if root == usize::MAX {
+                continue;
+            }
+            let group = &mut self.islands[root];
+            group.bodies.push(i);
+            let p = self.bodies[i].p;
+            let mut add = |other| {
+                let mut link = Link {
+                    a: i,
+                    other,
+                    active: None,
+                };
+                if let Some(k) = self.pending.iter().position(|old| old.key() == link.key()) {
+                    link.active = self.pending.swap_remove(k).active;
+                }
+                group.links.push(link);
+            };
+            for j in i + 1..self.bodies.len() {
+                if self.roots[j] == root && p.distance_squared(self.bodies[j].p) <= pairs {
+                    add(Other::Ball(j));
+                }
+            }
+            let spec = &f.table.setup.table;
+            let reach = r + travel + 0.006; // mesh inset on the top bevel
+            if p.x.abs() + reach >= spec.length_m as f64 * 0.5
+                || p.z.abs() + reach >= spec.width_m as f64 * 0.5
+            {
+                for (k, rail) in f.table.cushions.iter().enumerate() {
+                    if let Some(span) = rail.nearby(p, reach) {
+                        add(Other::Rail(k, span));
+                    }
+                }
+            }
+        }
+        // A pair that separated on the exact boundary still needs a release.
+        for mut link in self.pending.drain(..) {
+            let c = link.active.take().unwrap();
+            self.events
+                .released
+                .push((link.a, link.other, c, self.bodies[c.source].v.as_vec3()));
+        }
+    }
 }
 
 pub(super) fn resolve(
     table: Option<Res<ActiveTable>>,
     mut state: ResMut<SimState>,
-    rails: Query<(Entity, &Rail, &Collider)>,
-    mut events: MessageReader<ContactForceEvent>,
-    mut balls: Query<Body>,
+    mut solver: ResMut<Solver>,
+    mut balls: Query<(
+        Entity,
+        &Ball,
+        &mut ImpactState,
+        &mut Transform,
+        &mut Velocity,
+    )>,
 ) {
     let Some(table) = table else { return };
-    let setup = &table.setup;
+    let solver = &mut *solver;
     let state = &mut *state;
-    let Some((geometry, _)) = &state.bed else {
-        return;
-    };
-    let tick = state.tick;
-    let mass = setup.table.ball_mass_kg;
     if !state.cloth_moving {
-        events.clear();
+        solver.pending.clear();
         return;
     }
-    // Rapier can warm-start a pair in the prediction margin one substep
-    // early or keep sending a tiny residual force after it has separated.
-    // Match isolated spheres by their geometric sweep on this tick. A change
-    // to Rapier's handle order on re-rack must not change their collision.
-    let mut partners = BTreeMap::<Entity, usize>::new();
-    let mut pairs = Vec::new();
-    let mut bodies = balls
-        .iter()
-        .filter(|(_, _, hit, ..)| !hit.coupled)
-        .map(|(id, ball, hit, ..)| (id, ball, hit))
-        .collect::<Vec<_>>();
-    bodies.sort_unstable_by_key(|(_, ball, _)| (!ball.cue, &ball.id));
-    for (i, &(a, _, x)) in bodies.iter().enumerate() {
-        for &(b, _, y) in &bodies[i + 1..] {
-            let reach = 2. * setup.table.ball_radius_m
-                + (x.initial.linear.length() + y.initial.linear.length() + GRAVITY * DT) * DT;
-            if x.start.translation.distance_squared(y.start.translation) <= reach * reach
-                && let Some(hit) = first_pair(x, y, setup, geometry)
-            {
-                *partners.entry(a).or_default() += 1;
-                *partners.entry(b).or_default() += 1;
-                pairs.push((a, b, hit, false));
-            }
-        }
+    let f = Frame::new(&table, state);
+    if state.tick == 1 {
+        solver.pending.clear();
+        solver.ids.clear();
+        solver
+            .ids
+            .extend(balls.iter().map(|(entity, b, ..)| (entity, b.id.clone())));
+        let cue = &table.setup.practice.cue_ball().id;
+        // Iterate simultaneous constraints by initial geometry, independent
+        // of ball numbers and ECS allocation order. Keep the cue at index 0.
+        solver.ids.sort_unstable_by(|(_, a), (_, b)| {
+            let p = state.balls[a].position;
+            let q = state.balls[b].position;
+            (a != cue)
+                .cmp(&(b != cue))
+                .then_with(|| p.x.total_cmp(&q.x))
+                .then_with(|| p.z.total_cmp(&q.z))
+                .then_with(|| a.cmp(b))
+        });
+        solver.mass = f.materials.mass as f32;
+        let n = solver.ids.len();
+        solver.events.started.reserve(6 * n);
+        solver.events.released.reserve(6 * n);
     }
-    let mut rail_hits = BTreeMap::new();
-    for event in events.read() {
-        let (a, b) = if rails.contains(event.collider1) {
-            (event.collider2, event.collider1)
-        } else if rails.contains(event.collider2) {
-            (event.collider1, event.collider2)
+    solver.roots.clear();
+    for (i, (entity, _)) in solver.ids.iter().enumerate() {
+        let Ok((_, _, mut result, pose, velocity)) = balls.get_mut(*entity) else {
+            solver.roots.push(usize::MAX);
+            continue;
+        };
+        if state.tick == 1 {
+            *result = default();
+        }
+        result.start = *pose;
+        result.initial = *velocity;
+        let body = Body::new(&pose, *velocity, &result, f.materials.radius);
+        if i < solver.bodies.len() {
+            solver.bodies[i] = body;
         } else {
+            solver.bodies.push(body);
+        }
+        solver.roots.push(i);
+    }
+    solver.bodies.truncate(solver.ids.len());
+    solver.schedule(&f, state.compression_j);
+    let mut compression = 0.;
+    for island in &mut solver.islands {
+        if island.bodies.is_empty() {
             continue;
-        };
-        if let Ok((_, _, impact, ..)) = balls.get(a)
-            && !impact.coupled
-            && !rail_hits.contains_key(&(a, b))
-        {
-            let (_, rail, shape) = rails.get(b).unwrap();
-            let profile = &geometry.rails[rail.1];
-            let solution = cushion::rebound(impact, profile, shape, geometry, setup);
-            if solution.is_some() || partners.contains_key(&a) {
-                *partners.entry(a).or_default() += 1;
-                rail_hits.insert(
-                    (a, b),
-                    (event.total_force_magnitude * DT / SUBSTEPS as f32, solution),
-                );
+        }
+        island.solve(&f, &mut solver.bodies, &mut solver.work, &mut solver.events);
+        for &link in &island.links {
+            if link.active.is_some() {
+                solver.pending.push(link);
+                compression += link.compressed_energy(&f, &solver.bodies);
             }
         }
     }
-    // A landing can kink the path enough for a straight substep to miss
-    // the rubber or to detect it one tick later. Restrict extra mesh queries
-    // to the short list of rails the ball could actually reach.
-    for &(a, _, impact) in &bodies {
-        if impact.support != Support::Air {
-            continue;
-        }
-        let p = impact.start.translation;
-        let reach =
-            setup.table.ball_radius_m + (impact.initial.linear.length() + GRAVITY * DT) * DT;
-        if p.y > reach + billiards_domain::rail_height(setup.table.ball_radius_m)
-            || (p.x.abs() + reach < setup.table.length_m * 0.5
-                && p.z.abs() + reach < setup.table.width_m * 0.5)
-        {
-            continue;
-        }
-        for (b, rail, shape) in &rails {
-            if !rail_hits.contains_key(&(a, b))
-                && shape
-                    .project_point_with_max_dist(Vec3::ZERO, Quat::IDENTITY, p, false, reach)
-                    .is_some()
-                && let Some(solution) =
-                    cushion::rebound(impact, &geometry.rails[rail.1], shape, geometry, setup)
-            {
-                *partners.entry(a).or_default() += 1;
-                rail_hits.insert((a, b), (solution.1.impulse * mass, Some(solution)));
-            }
-        }
-    }
-    // The incoming sweep cannot see a ball behind a rebounding one. Check
-    // the remaining fraction of the tick before an isolated rail correction
-    // can overwrite the second collision. Leave simultaneous groups coupled.
-    let outgoing = pairs.len();
-    for (&(a, _), (_, solution)) in &rail_hits {
-        let Some((_, rail)) = solution else { continue };
-        if partners[&a] != 1 {
-            continue;
-        }
-        let next = bodies
-            .iter()
-            .filter(|(b, ..)| !partners.contains_key(b))
-            .filter_map(|&(b, _, other)| {
-                after_rail(rail, other, setup, geometry).map(|hit| (b, hit))
-            })
-            .min_by(|x, y| x.1.at.total_cmp(&y.1.at));
-        if let Some((b, hit)) = next {
-            pairs.push((a, b, hit, true));
-        }
-    }
-    // Count after collecting: two rebounds reaching the same ball must
-    // stay coupled regardless of which rail event was reported first.
-    for &(a, b, ..) in &pairs[outgoing..] {
-        *partners.entry(a).or_default() += 1;
-        *partners.entry(b).or_default() += 1;
-    }
-    for (a, b, hit, follows_rail) in pairs {
-        let Ok(
-            [
-                (_, one, mut x, mut va, mut pa),
-                (_, two, mut y, mut vb, mut pb),
-            ],
-        ) = balls.get_many_mut([a, b])
-        else {
+    for (i, (entity, _)) in solver.ids.iter().enumerate() {
+        let Ok((_, _, mut result, mut pose, mut velocity)) = balls.get_mut(*entity) else {
             continue;
         };
-        let isolated = partners[&a] == 1 + usize::from(follows_rail) && partners[&b] == 1;
-        if isolated {
-            x.finish(hit.one, &mut pa, &mut va);
-            y.finish(hit.two, &mut pb, &mut vb);
-            x.corrected = true;
-            y.corrected = true;
-        }
-        x.sliding = false;
-        y.sliding = false;
-        state.facts.push(ShotFact {
-            tick,
-            kind: ball_contact(&one.id, &two.id),
-        });
-        state.impacts.push(Impact {
-            tick,
-            time_in_tick: hit.at.max(0.),
-            ball: one.id.clone(),
-            kind: ImpactKind::Ball(two.id.clone()),
-            position: hit.p,
-            incoming: hit.before,
-            outgoing: if isolated { hit.after } else { va.linear },
-            impulse_ns: hit.impulse * mass,
-        });
+        let b = solver.bodies[i];
+        pose.translation = b.p.as_vec3();
+        pose.rotation = b.rotation;
+        *velocity = b.velocity();
+        result.end_support = b.support;
+        result.residual = if solver.pending.is_empty() {
+            DVec3::ZERO
+        } else {
+            b.p - pose.translation.as_dvec3()
+        };
+        result.sliding = b.after_rail;
+        result.lifting = b.lifting;
+        result.landing = b.landing;
+        result.departure = b.departure;
     }
-    for ((a, b), (estimated_impulse, solution)) in rail_hits {
-        let (_, rail, _) = rails.get(b).unwrap();
-        let Ok((_, ball, mut impact, mut v, mut pose)) = balls.get_mut(a) else {
-            continue;
-        };
-        let mut contact = Impact {
-            tick,
-            time_in_tick: 0.,
-            ball: ball.id.clone(),
-            kind: ImpactKind::Cushion,
-            position: pose.translation,
-            incoming: impact.incoming.linear,
-            outgoing: v.linear,
-            impulse_ns: estimated_impulse,
-        };
-        if (partners[&a] == 1 || impact.corrected)
-            && let Some((end, hit)) = solution
-        {
-            contact.time_in_tick = hit.at.max(0.);
-            contact.position = hit.exit.pose.translation;
-            contact.incoming = hit.before;
-            contact.outgoing = hit.exit.v.linear;
-            contact.impulse_ns = hit.impulse * mass;
-            if hit.jaw {
-                contact.kind = ImpactKind::Jaw;
-            }
-            // A later ball contact has already advanced the outgoing path.
-            if !impact.corrected {
-                impact.finish(end, &mut pose, &mut v);
-                impact.corrected = true;
-            }
-        }
-        let kind = FactKind::RailContact {
-            ball: ball.id.clone(),
-            rail: rail.0.clone(),
-        };
-        state.facts.push(ShotFact { tick, kind });
-        state.impacts.push(contact);
-    }
-    // Multiple contacts or a persistent contact: keep Rapier's joint solve.
-    // Its sweep used mean flight velocity, so finish the other half of gravity
-    // and enforce unilateral support once, without rail or pair re-correction.
-    for (id, _) in partners {
-        let Ok((_, _, mut impact, mut v, mut pose)) = balls.get_mut(id) else {
-            continue;
-        };
-        if impact.corrected || impact.coupled {
-            continue;
-        }
-        let mut end = Step::new(*pose, *v, impact.support);
-        if impact.support == Support::Air {
-            end.v.linear.y -= 0.5 * GRAVITY * DT;
-        }
-        end.after_contact(setup, geometry, DT);
-        impact.finish(end, &mut pose, &mut v);
-    }
+    state.compression_j = compression;
+    solver.emit(state);
 }

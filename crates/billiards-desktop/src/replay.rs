@@ -263,7 +263,7 @@ fn record(
     }
     let Some(clip) = &mut replay.clip else { return };
     clip.ticks = tick;
-    clip.contacts.extend_from_slice(&sim.impacts);
+    billiards_sim::Impact::append_ordered(&mut clip.contacts, &sim.impacts);
     if !replaying {
         sounds.write_batch(sim.impacts.iter().cloned().map(TableImpact));
     }

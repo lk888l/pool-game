@@ -4,6 +4,23 @@ use billiards_domain::ClothSpec;
 
 const G: f32 = super::GRAVITY;
 
+/// Below this rolling speed, wool pile indentation increases rolling drag
+/// smoothly so a solid ball settles decisively into the baize instead of
+/// drifting linearly to a stop.
+pub const NAP_SETTLE_MPS: f64 = 0.22;
+pub const NAP_SETTLE_GAIN: f64 = 0.65;
+
+/// Instantaneous rolling deceleration in m/s², shared between the analytic
+/// free-motion step and the microstepped contact traction loop.
+pub(crate) fn roll_decel_f64(cloth: &ClothSpec, speed: f64) -> f64 {
+    let base = cloth.roll_friction as f64 * G as f64;
+    if speed >= NAP_SETTLE_MPS {
+        return base;
+    }
+    let u = 1.0 - (speed.max(0.0) / NAP_SETTLE_MPS);
+    base * (1.0 + NAP_SETTLE_GAIN * u * u)
+}
+
 /// Apply cloth traction at the contact point of a homogeneous sphere (I = 2mR²/5).
 /// Only the elapsed part of a tick spent sliding receives sliding friction.
 /// Store the final velocities and return the time averages for the swept
@@ -15,6 +32,9 @@ pub(crate) fn advance(
     dt: f32,
     after_rail: bool,
 ) -> (Velocity, bool) {
+    if dt <= 0. {
+        return (*velocity, false);
+    }
     // Torsional friction acts about the table normal during sliding, rolling and
     // spinning in place. Vertical spin does not contribute to contact-point slip.
     let spin = velocity.angular.y;
@@ -56,11 +76,18 @@ pub(crate) fn advance(
 
     let speed = velocity.linear.length();
     if speed > 0.0 {
-        let drag = cloth.roll_friction * G;
+        let speed_f64 = speed as f64;
+        let a0 = roll_decel_f64(cloth, speed_f64);
+        let drag =
+            roll_decel_f64(cloth, (speed_f64 - 0.5 * a0 * rolling_time as f64).max(0.0)) as f32;
         let remaining_speed = (speed - drag * rolling_time).max(0.0);
         // Only integrate up to the instant of rest. The last fraction of a
         // tick matters for very slow shots on the edge of a pocket.
-        let moving_time = rolling_time.min(speed / drag);
+        let moving_time = if drag > 0.0 {
+            rolling_time.min(speed / drag)
+        } else {
+            rolling_time
+        };
         let roll = velocity.linear * (0.5 * (1. + remaining_speed / speed) * moving_time / dt);
         mean.linear += roll;
         mean.angular += Vec3::Y.cross(roll) / radius;
@@ -92,6 +119,8 @@ mod tests {
             rail_friction: 0.14,
             rail_roll_loss_scale: 1.0,
             impact_range_mps: [2.0, 5.0],
+            ball_impact_range_mps: None,
+            material: Default::default(),
             max_speed_mps: 5.0,
         };
         let radius = 0.028575;

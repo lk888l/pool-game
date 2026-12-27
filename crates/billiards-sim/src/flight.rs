@@ -1,6 +1,5 @@
 //! Ballistic free motion and unilateral contact with the slate and rail deck.
-//! Rapier sweeps the mean velocity. On a free step we restore the exact end
-//! state, and on contact we sample the trajectory at the time of impact.
+//! The contact scheduler samples these analytic trajectories between force intervals.
 use super::*;
 use billiards_domain::{END_RAIL_RUN, SIDE_RAIL_RUN, TableSpec, rail_height};
 
@@ -101,7 +100,7 @@ pub(super) fn opening(geometry: &TableGeometry, p: Point) -> Option<usize> {
     })
 }
 
-fn deck(p: Vec3, table: &TableSpec, geometry: &TableGeometry) -> bool {
+pub(super) fn deck(p: Vec3, table: &TableSpec, geometry: &TableGeometry) -> bool {
     if beyond(p, table) || (p.x.abs() < 0.5 * table.length_m && p.z.abs() < 0.5 * table.width_m) {
         return false;
     }
@@ -115,7 +114,6 @@ pub(super) struct Step {
     pub v: Velocity,
     pub support: Support,
     pub landing: Option<Landing>,
-    pub departure: Option<Departure>,
 }
 
 impl Step {
@@ -125,7 +123,6 @@ impl Step {
             v,
             support,
             landing: None,
-            departure: None,
         }
     }
 
@@ -217,65 +214,6 @@ impl Step {
             after: self.v.linear,
             support,
         });
-    }
-
-    /// Finish an impact on a supported ball. The support can push upwards
-    /// but must never cancel an outward impulse. Contact on a descending
-    /// ball over a pocket has no floor reaction.
-    pub fn after_contact(&mut self, setup: &Setup, geometry: &TableGeometry, at: f32) {
-        self.after_contact_until(setup, geometry, at, DT);
-    }
-
-    /// Evaluate the outgoing path up to a possible second contact in this tick.
-    pub fn after_contact_until(
-        &mut self,
-        setup: &Setup,
-        geometry: &TableGeometry,
-        at: f32,
-        until: f32,
-    ) {
-        let r = setup.table.ball_radius_m;
-        let supported = self.support != Support::Air;
-        let floor = if self.support == Support::RailTop {
-            r + rail_height(r)
-        } else {
-            r
-        };
-        if self.pose.translation.y <= floor + 1e-6
-            && (self.support != Support::Air || geometry.on_slate(point(self.pose.translation)))
-        {
-            self.pose.translation.y = floor;
-            let support = if self.support == Support::RailTop {
-                Support::RailTop
-            } else {
-                Support::Cloth
-            };
-            if self.v.linear.y < 0. {
-                self.land(setup, support, at);
-            } else if rises(self.v.linear.y) {
-                self.support = Support::Air;
-            } else {
-                self.v.linear.y = 0.;
-                self.support = support;
-            }
-        } else {
-            self.support = Support::Air;
-        }
-        if supported && self.support == Support::Air && self.v.linear.y > 0. {
-            self.departure = Some(Departure {
-                at: at.max(0.),
-                p: self.pose.translation,
-                velocity: self.v.linear,
-            });
-        }
-        let tail = until - at;
-        if self.support == Support::Air {
-            self.air(setup, geometry, tail, at);
-        } else {
-            // As in the original first-touch solver, the sweep already
-            // accounted for the cloth traction of this step.
-            self.drift(self.v, tail);
-        }
     }
 
     pub fn check_edge(&mut self, setup: &Setup, geometry: &TableGeometry) {

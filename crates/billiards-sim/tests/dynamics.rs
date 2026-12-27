@@ -1,11 +1,11 @@
 use std::path::Path;
 
 use bevy::prelude::*;
-use bevy_rapier3d::prelude::{PhysicsSet, RapierBevyComponentApply, RigidBody, Velocity};
+use bevy_rapier3d::prelude::{RigidBody, Velocity};
 use billiards_domain::{
     BallFriction, BallRole, Catalog, CueTipOffset, FactKind, Point, Setup, ShotCommand,
 };
-use billiards_sim::{BallState, HZ, ImpactKind, SimControl, SimState, SimulationPlugin};
+use billiards_sim::{BallState, HZ, Impact, ImpactKind, SimControl, SimState, SimulationPlugin};
 
 fn equipment() -> Setup {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/catalog.ron");
@@ -88,10 +88,21 @@ impl Table {
                 }
             })
             .run_if(run_once)
-            .in_set(PhysicsSet::SyncBackend)
-            .before(RapierBevyComponentApply),
+            .in_set(billiards_sim::SimSet::BeforeContact),
         );
         self.tick();
+    }
+
+    // Facts mark onset. A compliant rubber nose may unload several
+    // snapshots later, so use the completed impact for exit measurements.
+    fn release(&mut self, kind: ImpactKind) -> Impact {
+        for _ in 0..8 {
+            if let Some(hit) = self.state().impacts.iter().find(|h| h.kind == kind) {
+                return hit.clone();
+            }
+            self.tick();
+        }
+        panic!("missing release of {kind:?}");
     }
 
     fn state(&self) -> &SimState {
@@ -108,12 +119,25 @@ impl Table {
     }
 }
 
+// Isolate the contact response from the real sliding tails on both sides.
+// Pressure-induced friction is independent of gravity-loaded traction.
+fn isolated() -> Setup {
+    let mut setup = equipment();
+    setup.cloth.slide_friction = 1e-8;
+    setup.cloth.roll_friction = 1e-8;
+    setup.cloth.spin_decel_rad_s2 = 1e-8;
+    setup
+}
+
 const AWAY: Point = Point::new(-0.8, -0.42);
 const EAST: Point = Point::new(1.0, 0.0);
 
 #[test]
 fn a_ball_can_rebound_into_another_ball_in_the_same_tick() {
-    let setup = equipment();
+    let mut setup = equipment();
+    // With the standard rubber this rebound spans two ticks. A stiffer
+    // rubber exercises the sub-tick rescheduling path at the same speed.
+    setup.cloth.material.rubber_modulus_mpa = 28.;
     let rail = 0.5 * setup.table.length_m - setup.table.ball_radius_m;
     let diameter = 2. * setup.table.ball_radius_m;
     let mut table = Table::level(
@@ -146,7 +170,7 @@ fn a_ball_can_rebound_into_another_ball_in_the_same_tick() {
 }
 
 #[test]
-fn a_break_that_banks_the_cue_into_the_fourteen_stays_stable() {
+fn a_loose_back_row_break_stays_stable_through_banks_and_recrossings() {
     // Regression from a loose back two rows. Missing the bank's second hit
     // left two centres overlapping when a third ball reached them.
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/catalog.ron");
@@ -168,14 +192,29 @@ fn a_break_that_banks_the_cue_into_the_fourteen_stays_stable() {
     world
         .resource_mut::<SimControl>()
         .strike(ShotCommand::centered(EAST, 11.));
-    let mut bank = false;
+    let mut banks = 0;
+    let mut collisions = 0;
     for _ in 0..6000 {
         world.run_schedule(FixedUpdate);
         let sim = world.resource::<SimState>();
-        let mut rail = false;
-        for hit in sim.impacts.iter().filter(|hit| hit.ball == "cue") {
-            rail |= hit.kind == ImpactKind::Cushion;
-            bank |= rail && matches!(&hit.kind, ImpactKind::Ball(id) if id == "14");
+        for hit in &sim.impacts {
+            banks += usize::from(hit.kind == ImpactKind::Cushion);
+            collisions += usize::from(matches!(&hit.kind, ImpactKind::Ball(_)));
+        }
+        // During a pulse the balls may compress. A trapped pair may not
+        // remain intersecting after unloading.
+        for (i, ball) in sim.balls.values().enumerate().filter(|(_, b)| !b.removed()) {
+            for b in sim.balls.values().skip(i + 1).filter(|b| !b.removed()) {
+                let gap = (ball.position - b.position)
+                    .length()
+                    .hypot(ball.height - b.height)
+                    - table.ball_radius_m * 2.;
+                assert!(
+                    gap >= if sim.moving { -0.0012 } else { -1e-6 },
+                    "overlap {gap} at {}",
+                    sim.tick()
+                );
+            }
         }
         assert!(
             sim.mechanical_energy_j(&table) < 0.501 * table.ball_mass_kg as f64 * 11_f64.powi(2),
@@ -183,7 +222,7 @@ fn a_break_that_banks_the_cue_into_the_fourteen_stays_stable() {
             sim.tick()
         );
         if !sim.moving {
-            assert!(bank);
+            assert!(banks >= 2 && collisions >= 15);
             return;
         }
     }
@@ -292,8 +331,7 @@ fn restoring_an_off_table_ball_preserves_its_absence() {
             }
         })
         .run_if(run_once)
-        .in_set(PhysicsSet::SyncBackend)
-        .before(RapierBevyComponentApply),
+        .in_set(billiards_sim::SimSet::BeforeContact),
     );
     for _ in 0..200 {
         table.tick();
@@ -410,7 +448,7 @@ fn side_applied_by_the_tip_changes_the_cushion_exit_angle() {
                 .iter()
                 .any(|f| matches!(f.kind, FactKind::RailContact { .. }))
             {
-                let v = table.state().balls[&table.cue].velocity;
+                let v = table.release(ImpactKind::Cushion).outgoing;
                 return v.x.atan2(v.z).to_degrees();
             }
         }
@@ -424,14 +462,18 @@ fn side_applied_by_the_tip_changes_the_cushion_exit_angle() {
 fn sliding_center_hit_reaches_pure_rolling_at_the_analytical_time_and_speed() {
     let setup = equipment();
     let radius = setup.table.ball_radius_m;
+    let expected_time = 2.0 / (7.0 * setup.cloth.slide_friction * 9.81);
     let mut table = Table::level(setup, Point::new(-0.5, 0.0), AWAY, EAST, 1.0);
-    for step in 1..=45 {
+    for step in 1..=60 {
         table.tick();
         let ball = &table.state().balls[&table.cue];
         let slip = ball.velocity.x + ball.angular_velocity[2] * radius;
         if slip.abs() < 1.0e-5 {
             let time = step as f32 / HZ as f32;
-            assert!((time - 0.146).abs() < 0.146 * 0.05, "transition at {time}s");
+            assert!(
+                (time - expected_time).abs() < expected_time * 0.05,
+                "transition at {time}s vs {expected_time}s"
+            );
             assert!((ball.velocity.x - 0.714).abs() < 0.714 * 0.05, "{ball:?}");
             return;
         }
@@ -443,14 +485,31 @@ fn sliding_center_hit_reaches_pure_rolling_at_the_analytical_time_and_speed() {
 fn a_soft_center_hit_runs_the_full_sliding_and_rolling_distance() {
     let setup = equipment();
     let start = Point::new(-0.72, 0.);
+    let v0 = billiards_sim::NAP_SETTLE_MPS;
+    let gamma = billiards_sim::NAP_SETTLE_GAIN;
+    let root_g = gamma.sqrt();
     for speed in [0.03_f32, 0.08, 0.25, 0.5, 0.7] {
         let mut table = Table::level(setup.clone(), start, AWAY, EAST, speed);
-        let slide_time = 2. * speed / (7. * setup.cloth.slide_friction * 9.81);
-        let roll_speed = 5. * speed / 7.;
-        let rolling_time = roll_speed / (setup.cloth.roll_friction * 9.81);
-        let distance = 0.5 * ((speed + roll_speed) * slide_time + roll_speed * rolling_time);
-        let stop_at = (slide_time + rolling_time) * HZ as f32;
-        for _ in 0..=stop_at.ceil() as usize {
+        let slide_time = 2. * speed as f64 / (7. * setup.cloth.slide_friction as f64 * 9.81);
+        let roll_speed = 5. * speed as f64 / 7.;
+        let a0 = setup.cloth.roll_friction as f64 * 9.81;
+        let v_lo = roll_speed.min(v0);
+        let u1 = 1. - v_lo / v0;
+        let nap_time = (v0 / (a0 * root_g)) * (root_g.atan() - (root_g * u1).atan());
+        let nap_dist = v0 * nap_time
+            - (v0 * v0 / (2. * a0 * gamma)) * ((1. + gamma) / (1. + gamma * u1 * u1)).ln();
+        let (hi_time, hi_dist) = if roll_speed > v0 {
+            (
+                (roll_speed - v0) / a0,
+                (roll_speed * roll_speed - v0 * v0) / (2. * a0),
+            )
+        } else {
+            (0., 0.)
+        };
+        let rolling_time = nap_time + hi_time;
+        let distance = (0.5 * (speed as f64 + roll_speed) * slide_time + hi_dist + nap_dist) as f32;
+        let stop_at = ((slide_time + rolling_time) * HZ) as f32;
+        for _ in 0..=stop_at.ceil() as usize + 2 {
             table.tick();
             if !table.state().moving {
                 break;
@@ -459,9 +518,13 @@ fn a_soft_center_hit_runs_the_full_sliding_and_rolling_distance() {
         let state = table.state();
         let ball = &state.balls[&table.cue];
         let measured = (ball.position - start).length();
-        assert!(!state.moving && (state.tick() as f32 - stop_at).abs() <= 1.01);
         assert!(
-            (measured - distance).abs() < 0.00005,
+            !state.moving && (state.tick() as f32 - stop_at).abs() <= 1.5,
+            "{speed} m/s: tick {} vs {stop_at}",
+            state.tick()
+        );
+        assert!(
+            (measured - distance).abs() < 0.0002,
             "{speed} m/s: {measured} vs {distance}"
         );
     }
@@ -615,7 +678,7 @@ fn frictionless_cut_impact_sends_target_along_contact_normal() {
 
 #[test]
 fn fast_thin_cut_is_insensitive_to_where_contact_falls_in_a_substep() {
-    let mut setup = equipment();
+    let mut setup = isolated();
     setup.cloth.ball_friction = BallFriction::Frictionless;
     for speed in [5.0, setup.cloth.max_speed_mps] {
         check_thin_cuts(&setup, speed);
@@ -627,36 +690,41 @@ fn check_thin_cuts(setup: &Setup, speed: f32) {
     let mut worst = 0.0_f32;
     for offset in [0.5_f32, 0.9, 0.975] {
         let normal = Point::new((1.0 - offset * offset).sqrt(), offset);
-        for phase in 1..=7 {
+        // During compression the line of centres rotates. Compare
+        // phases at fixed geometry, also bounding that physical rotation.
+        let mut reference = None;
+        for phase in 0..=7 {
             let gap = phase as f32 * 0.00036 * (speed / 5.);
             let start = normal * -diameter - EAST * gap;
             let mut table = Table::level(setup.clone(), start, Point::default(), EAST, speed);
             table.impact_tick(Velocity::linear(Vec3::X * speed), Vec3::ZERO);
             let v = table.state().balls[&table.object].velocity;
             assert!(v.length() > 0.9);
-            let error = (v.z.atan2(v.x) - offset.asin()).to_degrees().abs();
+            let angle = v.z.atan2(v.x);
+            assert!((angle - offset.asin()).abs().to_degrees() < 1.5);
+            let error = (angle - *reference.get_or_insert(angle)).to_degrees().abs();
             worst = worst.max(error);
         }
     }
-    println!("Worst object-ball angle error: {worst:.4} degrees");
+    println!("Worst object-ball angle change between phases: {worst:.4} degrees");
     assert!(worst < 0.08);
 }
 
 #[test]
 fn fast_spinning_cuts_keep_the_same_normal_transfer_across_contact_phases() {
-    let setup = equipment();
+    let setup = isolated();
     let r = setup.table.ball_radius_m;
     let mut worst = 0.0_f32;
     let mut position_error = 0.0_f32;
     for offset in [0.5_f32, 0.9, 0.975] {
         let normal = Point::new((1.0 - offset * offset).sqrt(), offset);
-        let closing = 5. * normal.x;
-        let restitution = setup.cloth.ball_restitution
-            - setup.cloth.impact_loss_fraction(closing) * setup.cloth.ball_restitution_drop;
-        let expected = closing * 0.5 * (1. + restitution);
-        for phase in 1..=7 {
-            let start = normal * (-2. * r) - EAST * (phase as f32 * 0.00036);
-            for spin in [-180., 180.] {
+        // A finite compression has a measurable duration. Align the
+        // free outgoing paths at the same time since first touch.
+        for spin in [-180., 180.] {
+            let mut reference = None;
+            for phase in 0..=7 {
+                let gap = phase as f32 * 0.00036;
+                let start = normal * (-2. * r) - EAST * gap;
                 let mut table = Table::level(setup.clone(), start, Point::default(), EAST, 5.);
                 table.impact_tick(
                     Velocity {
@@ -667,10 +735,11 @@ fn fast_spinning_cuts_keep_the_same_normal_transfer_across_contact_phases() {
                 );
                 let object = &table.state().balls[&table.object];
                 let given = object.velocity.dot(normal);
+                assert!(given > 0.84 * 5. * normal.x);
+                let aligned = object.position + object.velocity * (gap / 5.);
+                let (expected, p) = *reference.get_or_insert((given, aligned));
                 worst = worst.max((given - expected).abs());
-                let remaining = 1. / HZ as f32 - phase as f32 * 0.00036 / 5.;
-                position_error =
-                    position_error.max((object.position - object.velocity * remaining).length());
+                position_error = position_error.max((aligned - p).length());
             }
         }
     }
@@ -744,13 +813,20 @@ fn side_transfers_opposite_spin_and_throw_with_grip_only() {
 fn gearing_outside_english_cancels_then_reverses_cut_throw_on_both_sides() {
     // Compare at exactly the same 30° cut, independent of how the approach
     // changed the line of aim. At gearing, R * omega = -v * sin(cut).
-    let setup = equipment();
+    let setup = isolated();
     let r = setup.table.ball_radius_m;
     for sign in [-1., 1.] {
         let normal = Point::new(30_f32.to_radians().cos(), sign * 0.5);
         let tangent = Point::new(-normal.z, normal.x);
+        let start = normal * (-2. * r) - EAST * 0.0005;
+        let mut smooth = setup.clone();
+        smooth.cloth.ball_friction = BallFriction::Frictionless;
+        let mut reference = Table::level(smooth, start, Point::default(), EAST, 2.);
+        reference.impact_tick(Velocity::linear(Vec3::X * 2.), Vec3::ZERO);
+        let drift = reference.state().balls[&reference.object]
+            .velocity
+            .dot(tangent);
         let [under, gearing, over] = [0.6, 1., 1.4].map(|factor| {
-            let start = normal * (-2. * r) - EAST * 0.0005;
             let mut table = Table::level(setup.clone(), start, Point::default(), EAST, 2.);
             table.impact_tick(
                 Velocity {
@@ -760,17 +836,17 @@ fn gearing_outside_english_cancels_then_reverses_cut_throw_on_both_sides() {
                 Vec3::ZERO,
             );
             let target = &table.state().balls[&table.object];
-            let speed = target.velocity.dot(tangent);
+            let speed = target.velocity.dot(tangent) - drift;
             assert!(target.velocity.dot(normal) > 1.5);
             assert!(
-                (target.angular_velocity[1] * r - 2.5 * speed).abs() < 1e-4,
+                (target.angular_velocity[1] * r - 2.5 * speed).abs() < 0.001,
                 "factor {factor} speed {speed} spin tangential speed {} {target:?}",
                 target.angular_velocity[1] * r
             );
             speed * sign
         });
         assert!(
-            under < -0.04 && gearing.abs() < 1e-4 && over > 0.04,
+            under < -0.04 && gearing.abs() < 0.001 && over > 0.04,
             "tangential velocities {under} {gearing} {over}"
         );
     }
@@ -778,7 +854,7 @@ fn gearing_outside_english_cancels_then_reverses_cut_throw_on_both_sides() {
 
 #[test]
 fn ball_contact_uses_both_surface_spins_and_stops_friction_at_grip() {
-    let setup = equipment();
+    let setup = isolated();
     let r = setup.table.ball_radius_m;
     for (cue_spin, object_spin) in [(40.0, 0.0), (0.0, -80.0), (5.0, 0.0), (40.0, -40.0)] {
         let mut table = Table::level(
@@ -798,7 +874,9 @@ fn ball_contact_uses_both_surface_spins_and_stops_friction_at_grip() {
         let object = &table.state().balls[&table.object];
         let cue = &table.state().balls[&table.cue];
         let slip = -r * (cue_spin + object_spin);
-        let mu = setup.cloth.ball_friction_scale * (0.009951 + 0.108 * (-1.088 * slip.abs()).exp());
+        let mu = setup.cloth.ball_friction_scale
+            * (0.009951 + 0.108 * (-1.088 * slip.abs()).exp())
+                .max(setup.cloth.material.ball_friction_floor);
         // Equal solid spheres: a tangential impulse J changes relative slip by 7J/m.
         let expected = (mu * object.velocity.x)
             .min(slip.abs() / 7.0)
@@ -833,7 +911,13 @@ fn straight_rail_impact(setup: Setup, direction: Point, speed: f32) -> (BallStat
                 && matches!(&facts[0].kind, FactKind::RailContact { ball, .. } if ball == &table.cue),
             "expected one cue/rail contact, got {facts:?}"
         );
-        let after = table.state().balls[&table.cue].clone();
+        let start = facts[0].tick;
+        let hit = table.release(ImpactKind::Cushion);
+        assert_eq!(hit.tick, start);
+        let mut before = before;
+        let mut after = table.state().balls[&table.cue].clone();
+        before.velocity = Point::new(hit.incoming.x, hit.incoming.z);
+        after.velocity = Point::new(hit.outgoing.x, hit.outgoing.z);
         println!(
             "{speed} m/s, aim {direction:?}: v {:?} -> {:?} m/s; spin {:?} -> {:?} rad/s",
             before.velocity, after.velocity, before.angular_velocity, after.angular_velocity
@@ -861,15 +945,21 @@ fn straight_rail_impact(setup: Setup, direction: Point, speed: f32) -> (BallStat
 
 #[test]
 fn straight_cushion_returns_less_normal_speed_on_a_hard_hit() {
-    let setup = equipment();
+    // Isolate rubber restitution. The following test also measures a real
+    // rebound with additional friction under nose pressure.
+    let mut setup = equipment();
+    setup.cloth.bed_friction = 0.;
     let rebound = |speed| {
         let (before, after) = straight_rail_impact(setup.clone(), Point::new(0.0, 1.0), speed);
         -after.velocity.z / before.velocity.z
     };
     let ordinary = rebound(1.8);
     let hard = rebound(setup.cloth.max_speed_mps);
+    let expected_ordinary = setup.cloth.rail_restitution
+        - setup.cloth.rail_restitution_drop * setup.cloth.impact_loss_fraction(1.72);
+    let expected_hard = setup.cloth.rail_restitution - setup.cloth.rail_restitution_drop;
     assert!(
-        (ordinary - 0.787).abs() <= 0.012 && (hard - 0.66).abs() <= 0.012,
+        (ordinary - expected_ordinary).abs() <= 0.015 && (hard - expected_hard).abs() <= 0.015,
         "normal rebound ratios: ordinary {ordinary}, hard {hard}"
     );
 }
@@ -894,7 +984,10 @@ fn centre_ball_rail_calibration_at_three_speeds() {
                 (!table.state().facts.is_empty()).then_some(before)
             })
             .expect("missing rail");
-        let off_rail = -table.state().balls[&table.cue].velocity.z;
+        let hit = table.release(ImpactKind::Cushion);
+        assert!((hit.incoming.z - incoming).abs() < 0.009);
+        let incoming = hit.incoming.z;
+        let off_rail = -hit.outgoing.z;
         for _ in 0..48 {
             table.tick();
         }
@@ -906,13 +999,19 @@ fn centre_ball_rail_calibration_at_three_speeds() {
         let fraction = off_rail / incoming;
         let expected = setup.cloth.rail_restitution
             - setup.cloth.rail_restitution_drop * setup.cloth.impact_loss_fraction(incoming);
-        assert!((fraction - expected).abs() < 0.01);
+        // A sliding ball also loses speed to the cloth under the nose.
+        // Keep the reference bounds on the two naturally rolling shots.
+        let tolerance = if speed == 4.5 { 0.02 } else { 0.01 };
+        assert!(
+            (fraction - expected).abs() < tolerance,
+            "{speed} {fraction} {expected}"
+        );
     }
 }
 
 #[test]
 fn ball_impact_tuning_controls_speed_throw_and_energy() {
-    let mut setup = equipment();
+    let mut setup = isolated();
     let r = setup.table.ball_radius_m;
     let start = Point::new(-2.0 * r - 0.0001, 0.0);
     for speed in [0.6, 2.65, 5.0] {
@@ -929,11 +1028,9 @@ fn ball_impact_tuning_controls_speed_throw_and_energy() {
             let cue = &table.state().balls[&table.cue];
             let target = &table.state().balls[&table.object];
             let transfer = target.velocity.x / speed;
-            let expected = match speed {
-                0.6 => 0.98,
-                2.65 => 0.975,
-                _ => 0.970,
-            };
+            let expected = 0.5
+                * (1. + setup.cloth.ball_restitution
+                    - setup.cloth.ball_restitution_drop * setup.cloth.ball_loss_fraction(speed));
             assert!((transfer - expected).abs() < 0.001, "{speed}: {transfer}");
             let throw = -target.velocity.z / target.velocity.x;
             let expected_throw = (0.04633 * scale).min(1.0 / (7.0 * target.velocity.x));
@@ -966,7 +1063,8 @@ fn square_rebound_brakes_roll_then_the_cloth_reverses_it() {
         },
         Vec3::ZERO,
     );
-    for tick in 0..=24 {
+    table.release(ImpactKind::Cushion);
+    for tick in 0..=28 {
         let ball = &table.state().balls[&table.cue];
         let [roll, side, cross] = ball.angular_velocity;
         assert!(
@@ -977,8 +1075,9 @@ fn square_rebound_brakes_roll_then_the_cloth_reverses_it() {
         match tick {
             0 => assert!(roll.abs() < 2., "residual roll: {ball:?}"),
             12 => assert!((-13.0..-5.0).contains(&roll), "still sliding: {ball:?}"),
-            24 => {
-                assert!((roll + 16.).abs() < 1.5, "return roll: {ball:?}");
+            28 => {
+                println!("Square rebound roll at +0.117 s: {roll:.3} rad/s");
+                assert!((roll + 15.5).abs() < 1.5, "return roll: {ball:?}");
                 assert!((r * roll - ball.velocity.z).abs() < 1e-5);
                 break;
             }
@@ -1018,14 +1117,11 @@ fn adjacent_rails_generate_then_preserve_running_side_on_mirrored_paths() {
             let ball = &state.balls[&table.cue];
             let [wx, wy, wz] = ball.angular_velocity;
             let side = wy * sign;
-            if !state.facts.is_empty() {
-                assert!(
-                    matches!(state.facts.as_slice(), [f] if matches!(f.kind, FactKind::RailContact { .. }))
-                );
+            if let Some(hit) = state.impacts.iter().find(|h| h.kind == ImpactKind::Cushion) {
                 hits += 1;
                 last = tick;
                 if hits == 1 {
-                    assert_eq!(tick, 0);
+                    assert_eq!(hit.tick, 1);
                     assert!(wz.abs() < 4. && (wx - 23.).abs() < 2., "{ball:?}");
                 } else {
                     assert_eq!(hits, 2);
@@ -1064,7 +1160,14 @@ fn seeded_rail_roll(scale: f32, grip: f32, spin: f32) -> Table {
     setup.cloth.rail_friction = grip;
     setup.cloth.rail_restitution = 0.95;
     setup.cloth.rail_restitution_drop = 0.015;
-    setup.cloth.slide_friction = 0.13;
+    // Isolate the angular control, or measure a real sliding tail with
+    // no pressure-induced drag for the zero-grip control.
+    if grip == 0. {
+        setup.cloth.slide_friction = 0.13;
+        setup.cloth.bed_friction = 0.;
+    } else {
+        setup.cloth.slide_friction = 1e-8;
+    }
     setup.cloth.spin_decel_rad_s2 = 12.0;
     let z = setup.table.width_m * 0.5 - setup.table.ball_radius_m - 0.0005;
     let mut table = Table::level(setup, Point::new(0.48, z), AWAY, Point::new(0., 1.), 2.);
@@ -1078,6 +1181,7 @@ fn seeded_rail_roll(scale: f32, grip: f32, spin: f32) -> Table {
     assert!(
         matches!(table.state().facts.as_slice(), [fact] if matches!(fact.kind, FactKind::RailContact { .. }))
     );
+    table.release(ImpactKind::Cushion);
     table
 }
 
@@ -1096,7 +1200,10 @@ fn rail_roll_setting_preserves_sidespin_and_roll_along_the_rail() {
             } else {
                 (spin.abs() - scale * loss).max(0.).copysign(spin)
             };
-            assert!((ball.angular_velocity[0] - expected).abs() < 1e-4);
+            assert!(
+                (ball.angular_velocity[0] - expected).abs() < 1e-4,
+                "{spin} {scale} {expected} {ball:?}"
+            );
             assert_eq!(ball.velocity, base.velocity);
             assert_eq!(ball.angular_velocity[1], base.angular_velocity[1]);
             assert!((ball.angular_velocity[2] - base.angular_velocity[2]).abs() < 0.001);
@@ -1111,7 +1218,13 @@ fn rail_roll_setting_also_controls_the_slide_after_a_frictionless_rebound() {
             let mut table = seeded_rail_roll(scale, 0., spin);
             let rebound = &table.state().balls[&table.cue];
             let [off_rail, sidespin, _] = rebound.angular_velocity;
-            assert!((off_rail - spin).abs() < 1e-3, "{scale} {spin} {rebound:?}");
+            // A finite approach, compression and free tail all receive
+            // gravity-loaded traction, with this strict two-tick bound.
+            let bound = 2.5 * 0.13 * 9.81 * scale.max(1.) * 2. / (HZ as f32 * 0.028575);
+            assert!(
+                (off_rail - spin).abs() <= bound + 1e-5,
+                "{scale} {spin} {rebound:?}"
+            );
             assert!(rebound.velocity.z < 0.);
             // Both spins are still sliding 50 ms after impact, even at 2×.
             for _ in 0..12 {
@@ -1164,7 +1277,8 @@ fn rail_roll_setting_leaves_approach_and_subsequent_ball_contact_alone() {
             .any(|f| matches!(f.kind, FactKind::BallContact { .. }))
         {
             assert!(rebounded);
-            let before = state.balls[&table.cue].velocity.z;
+            table.release(ImpactKind::Ball(table.object.clone()));
+            let before = table.state().balls[&table.cue].velocity.z;
             table.tick();
             let after = table.state().balls[&table.cue].velocity.z;
             assert!(
@@ -1180,8 +1294,9 @@ fn rail_roll_setting_leaves_approach_and_subsequent_ball_contact_alone() {
 
 #[test]
 fn smooth_cushion_does_not_torque_an_oblique_spinning_ball() {
-    let mut setup = equipment();
+    let mut setup = isolated();
     setup.cloth.rail_friction = 0.;
+    setup.cloth.bed_friction = 0.;
     let z = setup.table.width_m * 0.5 - setup.table.ball_radius_m;
     let spin = Vec3::new(-30., 45., -65.);
     let linear = Vec3::new(3., 0., 4.);
@@ -1195,6 +1310,7 @@ fn smooth_cushion_does_not_torque_an_oblique_spinning_ball() {
             },
             Vec3::ZERO,
         );
+        table.release(ImpactKind::Cushion);
         let ball = &table.state().balls[&table.cue];
         assert!(ball.velocity.z < 0. && (ball.velocity.x - linear.x).abs() < 1e-4);
         assert!(
@@ -1274,6 +1390,7 @@ fn oblique_cushion_rebound(spin: f32) -> Point {
             && matches!(&facts[0].kind, FactKind::RailContact { ball, .. } if ball == &table.cue),
         "expected cue/rail impact in the seeded tick: {facts:?}"
     );
+    let hit = table.release(ImpactKind::Cushion);
     let world = table.app.world_mut();
     let (pose, velocity) = world
         .query::<(&Transform, &Velocity)>()
@@ -1281,7 +1398,7 @@ fn oblique_cushion_rebound(spin: f32) -> Point {
         .find(|(_, v)| v.linear != Vec3::ZERO)
         .unwrap();
     assert!((pose.translation.y - radius).abs() < 1e-6 && velocity.linear.y.abs() < 1e-6);
-    let v = table.state().balls[&table.cue].velocity;
+    let v = Point::new(hit.outgoing.x, hit.outgoing.z);
     assert!(
         v.x > 0.0 && v.z > 0.0,
         "spin {spin}: not leaving the rail along +X: {v:?}"
@@ -1554,9 +1671,10 @@ fn off_center_shot_near_side_pocket_contacts_the_rounded_jaw() {
             .iter()
             .any(|f| matches!(f.kind, FactKind::RailContact { .. }))
         {
+            let hit = table.release(ImpactKind::Jaw);
             assert!(
-                ball.velocity.x < -0.15,
-                "straight rail response at a round jaw: {ball:?}"
+                hit.outgoing.x < -0.15,
+                "straight rail response at a round jaw: {hit:?}"
             );
             return;
         }

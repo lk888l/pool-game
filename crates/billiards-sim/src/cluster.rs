@@ -1,375 +1,562 @@
-//! A contact wave can cross several touching balls in one Rapier substep.
-//! Reconstruct those impacts from the tick's incoming states with
-//! finite contact duration. Independent pairs keep their exact impulse solve.
+//! Integrate only the loaded intervals of a contact island. Drift to the
+//! midpoint, solve the entire set of forces there, then finish the drift.
+//! Impulses are divided by m. All balls share I = 2 m R² / 5.
 use super::*;
 use bevy::math::DVec3;
+use billiards_domain::rail_height;
+use contacts::{Active, Body, Events, Frame, Link, Other};
 
-#[derive(Clone, Copy)]
-struct Sphere {
-    entity: Entity,
-    p: DVec3,
-    v: DVec3,
-    w: DVec3,
-    angle: DVec3,
-    contacted: bool,
-    landing: Option<Landing>,
-    departure: Option<Departure>,
+#[derive(Default)]
+pub(super) struct Workspace {
+    #[cfg(test)]
+    pub trace: Option<Vec<calibration::Sample>>,
+    rows: Vec<Row>,
+    beds: Vec<Bed>,
 }
 
-struct Pair {
-    i: usize,
-    j: usize,
-    touching: bool,
-    start: Option<Start>,
-    outgoing: [Vec3; 2],
-    impulse: f64,
+#[derive(Default, Clone, Copy)]
+struct Bed {
+    impulse: DVec3,
+    contacts: usize,
+    speed: f64,
+    before: DVec3,
 }
 
-struct Start {
-    at: f32,
-    positions: [Vec3; 2],
-    incoming: [Vec3; 2],
-}
-
-pub(super) fn resolve(
-    table: Option<Res<ActiveTable>>,
-    mut state: ResMut<SimState>,
-    mut events: MessageReader<ContactForceEvent>,
-    mut balls: Query<(
-        Entity,
-        &Ball,
-        &mut ImpactState,
-        &mut Transform,
-        &mut Velocity,
-    )>,
-    mut compressed: Local<BTreeMap<(Entity, Entity), f64>>,
-) {
-    if !state.cloth_moving || state.tick == 1 {
-        compressed.clear();
+impl Bed {
+    // The slate is unilateral. Reproject the total impulse, allowing
+    // pressure to decrease during iteration without ever pulling down.
+    fn solve(&mut self, b: &mut Body, r: f64, mu: f64) {
+        let load = (self.impulse.y - b.v.y).max(0.);
+        if load == 0. && self.impulse == DVec3::ZERO {
+            return;
+        }
+        let arm = -DVec3::Y * r;
+        let slip = (b.v + b.w.cross(arm)).with_y(0.);
+        let drag = (self.impulse.with_y(0.) - slip * (2. / 7.)).clamp_length_max(mu * load);
+        let next = drag.with_y(load);
+        let change = next - self.impulse;
+        b.v += change;
+        b.w += arm.cross(change) * (2.5 / (r * r));
+        self.impulse = next;
     }
-    let Some(table) = table.filter(|_| state.cloth_moving) else {
-        events.clear();
-        return;
-    };
-    let r = table.setup.table.ball_radius_m;
-    let mut impacted = BTreeSet::new();
-    let mut rail_hits = BTreeSet::new();
-    for event in events.read() {
-        let (a, b) = (event.collider1, event.collider2);
-        if balls.contains(a) && balls.contains(b) {
-            impacted.extend([a, b]);
+}
+
+struct Row {
+    link: usize,
+    n: DVec3,
+    start_speed: f64,
+    load: f64,
+    normal: f64,
+    tangent: DVec3,
+}
+
+// Relative velocity in an orthonormal contact frame. On a level nose the
+// normal compression is horizontal and the effective friction arm is raised.
+fn slip(link: &Link, bodies: &[Body], n: DVec3, r: f64, planar: bool) -> DVec3 {
+    let a = &bodies[link.a];
+    if let Some(b) = link.second(bodies) {
+        let v = a.v - b.v + (a.w + b.w).cross(n * r);
+        return v - n * v.dot(n);
+    }
+    if planar {
+        let t = DVec3::Y.cross(n);
+        let arm = nose_arm(n) * r;
+        t * (a.v + a.w.cross(arm)).dot(t) + DVec3::Y * (a.v.y - r * a.w.dot(t))
+    } else {
+        let v = a.v + a.w.cross(n * r);
+        v - n * v.dot(n)
+    }
+}
+
+fn nose_arm(n: DVec3) -> DVec3 {
+    let lift = NOSE_LIFT as f64;
+    n * (1. - lift * lift).sqrt() + DVec3::Y * lift
+}
+
+impl Row {
+    fn solve(&mut self, link: &Link, balls: &mut [Body], r: f64, h: f64) {
+        let state = link.active.as_ref().unwrap();
+        let n = self.n;
+        let i = link.a;
+        let (other, inv) = match link.other {
+            Other::Ball(j) => (balls[j].v, 2.),
+            Other::Rail(..) => (DVec3::ZERO, 1.),
+        };
+        // Evaluate max(0, K δ^(3/2) (1 + α δ')) with the midpoint
+        // speed. Remove this row's previous iterate from the free term.
+        let u = (balls[i].v - other).dot(n) + inv * self.normal;
+        let j = (self.load * (1. + 0.5 * state.alpha * (self.start_speed + u))
+            / (1. + 0.5 * inv * state.alpha * self.load))
+            .max(0.);
+        let dn = j - self.normal;
+        self.normal = j;
+        balls[i].v -= n * dn;
+        if let Other::Ball(b) = link.other {
+            balls[b].v += n * dn;
+        }
+        if state.planar {
+            // The high nose presses into the slate during compression.
+            balls[i].v.y -= NOSE_LIFT as f64 * dn;
+        }
+        if state.mu == 0. {
+            return;
+        }
+        let mass_inv = 3.5 * inv;
+        let trial = slip(link, balls, n, r, state.planar) + self.tangent * mass_inv;
+        let next = state
+            .shear
+            .trial(trial, h, mass_inv)
+            .clamp_length_max(state.mu * j);
+        let change = next - self.tangent;
+        self.tangent = next;
+        let torque = if state.planar {
+            change.with_y(0.).cross(nose_arm(n)) + DVec3::Y.cross(n) * change.y
         } else {
-            rail_hits.extend([a, b]);
-        }
-    }
-    let pending = std::mem::take(&mut *compressed);
-    if balls.iter().len() < 3 && pending.is_empty() {
-        return;
-    }
-    let mut bodies = balls
-        .iter()
-        .map(|(entity, _, impact, _, _)| {
-            let initial = if impact.support == Support::Air {
-                impact.initial
-            } else {
-                impact.incoming
-            };
-            Sphere {
-                entity,
-                p: impact.start.translation.as_dvec3(),
-                v: initial.linear.as_dvec3(),
-                w: initial.angular.as_dvec3(),
-                angle: DVec3::ZERO,
-                contacted: false,
-                landing: None,
-                departure: None,
-            }
-        })
-        .collect::<Vec<_>>();
-    let d = 2. * r as f64;
-    swept_hits(&bodies, d, &mut impacted);
-    if impacted.is_empty() && pending.is_empty() {
-        return;
-    }
-    bodies.sort_unstable_by_key(|b| &balls.get(b.entity).unwrap().1.id);
-    // Bound relative travel using kinetic energy plus any spring energy
-    // carried across the tick boundary. Both are divided by m/2.
-    let energy = bodies
-        .iter()
-        .map(|b| b.v.length_squared() + 0.4 * (r as f64).powi(2) * b.w.length_squared())
-        .sum::<f64>()
-        + pending.values().sum::<f64>();
-    let reach = DT as f64 * (2. * energy).sqrt() + 0.0005;
-    let range_sq = (d + reach).powi(2);
-    for mut members in connected_groups(&bodies, range_sq) {
-        let ongoing = members
-            .iter()
-            .any(|b| pending.keys().any(|&(a, _)| a == b.entity));
-        if !ongoing && (members.len() < 3 || !members.iter().any(|b| impacted.contains(&b.entity)))
-        {
-            continue;
-        }
-        // A cushion can supply an external impulse. Keep the complete
-        // coupled Rapier result if any member can reach a rail this step.
-        let spec = &table.setup.table;
-        if members.iter().any(|b| {
-            rail_hits.contains(&b.entity)
-                || b.p.x.abs() + r as f64 + reach >= 0.5 * spec.length_m as f64
-                || b.p.z.abs() + r as f64 + reach >= 0.5 * spec.width_m as f64
-        }) {
-            continue;
-        }
-        let mut pairs = Vec::new();
-        for (i, a) in members.iter().enumerate() {
-            for (j, b) in members.iter().enumerate().skip(i + 1) {
-                if a.p.distance_squared(b.p) <= range_sq {
-                    pairs.push(Pair {
-                        i,
-                        j,
-                        touching: pending.contains_key(&(a.entity, b.entity)),
-                        start: None,
-                        outgoing: [Vec3::ZERO; 2],
-                        impulse: 0.,
-                    });
-                }
-            }
-        }
-        let k = stiffness_per_mass(&table.setup);
-        integrate(&mut members, &mut pairs, &table.setup, k);
-        let tick = state.tick;
-        for pair in &pairs {
-            let (a, b) = (members[pair.i].entity, members[pair.j].entity);
-            if pair.touching {
-                let compression = (d - members[pair.i].p.distance(members[pair.j].p)).max(0.);
-                compressed.insert((a, b), 0.8 * k * compression.powf(2.5));
-            }
-            if let Some(start) = &pair.start {
-                let [(_, one, ..), (_, two, ..)] = balls.get_many([a, b]).unwrap();
-                state.facts.push(ShotFact {
-                    tick,
-                    kind: ball_contact(&one.id, &two.id),
-                });
-                let (from, to, side) = if two.cue
-                    || (!one.cue
-                        && start.incoming[1].length_squared() > start.incoming[0].length_squared())
-                {
-                    (two, one, 1)
-                } else {
-                    (one, two, 0)
-                };
-                state.impacts.push(Impact {
-                    tick,
-                    time_in_tick: start.at,
-                    ball: from.id.clone(),
-                    kind: ImpactKind::Ball(to.id.clone()),
-                    position: start.positions[side],
-                    incoming: start.incoming[side],
-                    outgoing: pair.outgoing[side],
-                    impulse_ns: pair.impulse as f32 * table.setup.table.ball_mass_kg,
-                });
-            }
-        }
-        for b in &members {
-            let (_, _, mut impact, mut pose, mut velocity) = balls.get_mut(b.entity).unwrap();
-            impact.coupled = true;
-            if b.contacted {
-                impact.sliding = false;
-                impact.free_end = None;
-                impact.landing = b.landing;
-                if impact.support != Support::Air && b.p.y > r as f64 {
-                    impact.departure = b.departure;
-                }
-                impact.end_support = if b.p.y > r as f64 || b.v.y != 0. {
-                    Support::Air
-                } else {
-                    Support::Cloth
-                };
-            }
-            pose.translation = b.p.as_vec3();
-            pose.rotation =
-                (Quat::from_scaled_axis(b.angle.as_vec3()) * impact.start.rotation).normalize();
-            velocity.linear = b.v.as_vec3();
-            velocity.angular = b.w.as_vec3();
-        }
-    }
-    state.compression_j =
-        0.5 * table.setup.table.ball_mass_kg as f64 * compressed.values().sum::<f64>();
-}
-
-fn swept_hits(bodies: &[Sphere], d: f64, impacted: &mut BTreeSet<Entity>) {
-    // The last few microns before a hit can fall past the last discrete
-    // sample. Catch that sweep even when Rapier has not reported a hit yet.
-    let dt = DT as f64;
-    for (i, a) in bodies.iter().enumerate() {
-        for b in &bodies[i + 1..] {
-            let dv = a.v - b.v;
-            let p = b.p - a.p;
-            let closing = p.dot(dv);
-            if closing > 0.
-                && (p - dv * (closing / dv.length_squared()).min(dt)).length_squared() <= d * d
-            {
-                impacted.extend([a.entity, b.entity]);
-            }
+            change.cross(n)
+        };
+        let spin = torque * (2.5 / r);
+        balls[i].v -= change;
+        balls[i].w += spin;
+        if let Other::Ball(b) = link.other {
+            balls[b].v += change;
+            balls[b].w += spin;
         }
     }
 }
 
-/// Disjoint sets of balls which could exchange momentum during this tick.
-/// Keep a stable order inside each set, including when bodies were re-spawned.
-fn connected_groups(bodies: &[Sphere], range_sq: f64) -> Vec<Vec<Sphere>> {
-    let mut groups = Vec::new();
-    let mut unseen = (0..bodies.len()).collect::<BTreeSet<_>>();
-    while let Some(seed) = unseen.pop_first() {
-        let mut group = vec![seed];
-        let mut row = 0;
-        while row < group.len() {
-            let a = bodies[group[row]];
-            unseen.retain(|&i| {
-                if a.p.distance_squared(bodies[i].p) > range_sq {
-                    return true;
-                }
-                group.push(i);
-                false
-            });
-            row += 1;
-        }
-        if group.len() >= 2 {
-            group.sort_unstable();
-            groups.push(group.into_iter().map(|i| bodies[i]).collect());
-        }
+impl Workspace {
+    pub fn prepare(&mut self, bodies: usize, candidates: usize) {
+        self.beds.resize(bodies, Bed::default());
+        self.rows.clear();
+        self.rows.reserve(candidates);
     }
-    groups
-}
 
-// For two identical phenolic spheres K = (2/3) E sqrt(R/2) / (1-nu²).
-// Material data and Hertz exponent from doi:10.1007/s11071-021-07117-4.
-fn stiffness_per_mass(setup: &Setup) -> f64 {
-    let r = setup.table.ball_radius_m as f64;
-    (2. / 3.) * 3.8e9 * (r * 0.5).sqrt()
-        / ((1. - 0.375_f64.powi(2)) * setup.table.ball_mass_kg as f64)
-}
-
-// Use a stiffer loading than unloading branch. At constant restitution
-// the area under the unloading curve is e² times the stored work.
-fn integrate(balls: &mut [Sphere], pairs: &mut [Pair], setup: &Setup, k: f64) {
-    let r = setup.table.ball_radius_m as f64;
-    let cloth = &setup.cloth;
-    // Half drift, simultaneous impulse, half drift. Work in f64 because the
-    // compression increments are much smaller than the world coordinates.
-    let steps = (DT as f64 / 0.000005).ceil() as usize;
-    let h = DT as f64 / steps as f64;
-    let mut changes = vec![(DVec3::ZERO, DVec3::ZERO); balls.len()];
-    for step in 0..steps {
-        for b in &mut *balls {
-            b.p += b.v * (h * 0.5);
-            b.angle += b.w * (h * 0.5);
-        }
-        changes.fill((DVec3::ZERO, DVec3::ZERO));
-        for pair in &mut *pairs {
-            let (i, j) = (pair.i, pair.j);
-            let separation = balls[j].p - balls[i].p;
-            let distance_sq = separation.length_squared();
-            if distance_sq >= 4. * r * r {
-                pair.touching = false;
+    pub fn step(
+        &mut self,
+        f: &Frame,
+        ids: &[usize],
+        balls: &mut [Body],
+        links: &mut [Link],
+        events: &mut Events,
+        window: std::ops::Range<f64>,
+    ) -> f64 {
+        self.rows.clear();
+        let now = window.start;
+        let h = self.midpoint(f, ids, balls, links, window.end - now);
+        self.load_contacts(f, balls, links, events, now, h);
+        self.solve_constraints(f, ids, balls, links, h);
+        for &i in ids {
+            let b = &mut balls[i];
+            if b.v == DVec3::ZERO && b.w == DVec3::ZERO && b.support != Support::Air && !b.lifting {
                 continue;
             }
-            balls[i].contacted = true;
-            balls[j].contacted = true;
-            let (a, b) = (&balls[i], &balls[j]);
-            let distance = distance_sq.sqrt();
-            let compression = 2. * r - distance;
-            if !pair.touching && pair.start.is_none() {
-                pair.start = Some(Start {
-                    at: ((step as f64 + 0.5) * h) as f32,
-                    positions: [a.p.as_vec3(), b.p.as_vec3()],
-                    incoming: [a.v.as_vec3(), b.v.as_vec3()],
-                });
-            }
-            pair.touching = true;
-            let n = separation / distance;
-            let relative = a.v - b.v;
-            let closing = relative.dot(n);
-            let loading = k * compression * compression.sqrt();
-            let mut impulse = loading * h;
-            if closing < 0. {
-                // Reconstruct an equivalent incident speed from the
-                // relative kinetic energy plus the Hertz spring energy
-                // (2/5) K δ^(5/2), for reduced mass m/2.
-                let speed = (closing * closing + 1.6 * loading * compression).sqrt();
-                let e = ball_restitution(cloth, speed as f32) as f64;
-                impulse *= e * e;
-            }
-            let surface = relative + (a.w + b.w).cross(n * r);
-            let slip = surface - n * surface.dot(n);
-            let friction = ball_grip(cloth, slip.length() as f32) as f64;
-            let tangent = (slip / 7.).clamp_length_max(impulse * friction);
-            pair.impulse += impulse;
-            let delta = n * impulse + tangent;
-            let spin = tangent.cross(n) * (2.5 / r);
-            changes[i].0 -= delta;
-            changes[j].0 += delta;
-            changes[i].1 += spin;
-            changes[j].1 += spin;
+            let bed = self.beds[i];
+            b.finish(f, h, now, bed);
         }
-        for (ball, (dv, dw)) in balls.iter_mut().zip(&changes) {
-            let airborne = ball.p.y > r + 1e-9 || ball.v.y != 0.;
-            ball.v += *dv;
-            ball.w += *dw;
-            if airborne {
-                ball.v.y -= GRAVITY as f64 * h;
+        #[cfg(test)]
+        if let Some(samples) = &mut self.trace {
+            let mut force = [0., 0.];
+            for row in &self.rows {
+                let rail = matches!(links[row.link].other, Other::Rail(..));
+                force[usize::from(rail)] += row.normal * f.materials.mass / h;
             }
-            // Report velocity at release, after the last force in the
-            // contact wave. A tick-end velocity already includes gravity.
-            if *dv != DVec3::ZERO && ball.v.y > 0. {
-                ball.departure = Some(Departure {
-                    at: ((step as f64 + 0.5) * h) as f32,
-                    p: ball.p.as_vec3(),
-                    velocity: ball.v.as_vec3(),
-                });
-            }
-            ball.p += ball.v * (h * 0.5);
-            ball.angle += ball.w * (h * 0.5);
-            // Solve slate support once after summing all incident impulses.
-            // Never clamp an outward impulse while contact is still loading.
-            if ball.p.y <= r && ball.v.y < 0. {
-                ball.p.y = r;
-                ball.departure = None;
-                let before = ball.v;
-                let up = -ball.v.y * cloth.bed_restitution as f64;
-                ball.v.y = if airborne && flight::rises(up as f32) {
-                    up
-                } else {
-                    0.
-                };
-                let arm = -DVec3::Y * r;
-                let slip = (ball.v + ball.w.cross(arm)).with_y(0.);
-                let drag = (-slip * (2. / 7.))
-                    .clamp_length_max(cloth.bed_friction as f64 * (ball.v.y - before.y));
-                ball.v += drag;
-                ball.w += arm.cross(drag) * (2.5 / (r * r));
-                if airborne && ball.landing.is_none() {
-                    ball.landing = Some(Landing {
-                        at: (step as f64 * h) as f32,
-                        p: ball.p.as_vec3(),
-                        before: before.as_vec3(),
-                        after: ball.v.as_vec3(),
-                        support: Support::Cloth,
-                    });
+            samples.push(calibration::Sample {
+                time: (f.tick - 1) as f64 / HZ + now + h,
+                force,
+                x: balls.iter().map(|b| b.p.x).collect(),
+            });
+        }
+        h
+    }
+
+    // Select the local resolution before advancing any position. Store
+    // incident speed scales from the previous step, never partial values
+    // from links that happened to be visited first in this step.
+    fn midpoint(
+        &mut self,
+        f: &Frame,
+        ids: &[usize],
+        balls: &mut [Body],
+        links: &[Link],
+        remaining: f64,
+    ) -> f64 {
+        let mut fast = false;
+        for &i in ids {
+            let b = &balls[i];
+            self.beds[i] = Bed {
+                before: b.w,
+                ..Bed::default()
+            };
+        }
+        let mut count = 0;
+        for l in links.iter() {
+            if let Some(c) = &l.active {
+                count += 1;
+                fast |= balls[l.a].v.length_squared() > 4.5 * 4.5
+                    || l.second(balls)
+                        .is_some_and(|b| b.v.length_squared() > 4.5 * 4.5);
+                fast |= c.speed > 4.5;
+                self.beds[l.a].speed = self.beds[l.a].speed.max(c.speed);
+                if let Other::Ball(j) = l.other {
+                    self.beds[j].speed = self.beds[j].speed.max(c.speed);
                 }
             }
         }
-        // Snapshot separation velocities before gravity and any later
-        // collisions on the remaining part of the 240 Hz tick.
-        for pair in pairs.iter_mut().filter(|p| p.touching && p.start.is_some()) {
-            pair.outgoing = [balls[pair.i].v.as_vec3(), balls[pair.j].v.as_vec3()];
+        if count == 0 {
+            // At a new onset, use only pairs within the next microstep.
+            // A fast bystander elsewhere in this island has no vote.
+            fast = links.iter().any(|l| {
+                let a = &balls[l.a];
+                let b = l.second(balls);
+                let v = a.v - b.map_or(DVec3::ZERO, |b| b.v);
+                if v.length_squared() <= 4.5 * 4.5
+                    && a.v.length_squared() <= 4.5 * 4.5
+                    && !b.is_some_and(|b| b.v.length_squared() > 4.5 * 4.5)
+                {
+                    return false;
+                }
+                let (d, rest) = l.offset(f, balls);
+                d.dot(v) > 0. && d.length_squared() <= (rest + v.length() * f.max_step).powi(2)
+            });
+        }
+        let h = remaining.min(if fast || count > 1 {
+            f.max_step * 0.5
+        } else {
+            f.max_step
+        });
+        for &i in ids {
+            let b = &mut balls[i];
+            b.p += b.v * (0.5 * h);
+            if b.support == Support::Cloth && !f.on_slate(b.p) {
+                b.support = Support::Air;
+            }
+        }
+        h
+    }
+
+    fn load_contacts(
+        &mut self,
+        f: &Frame,
+        balls: &mut [Body],
+        links: &mut [Link],
+        events: &mut Events,
+        now: f64,
+        h: f64,
+    ) {
+        let r = f.materials.radius;
+        let cloth = &f.table.setup.cloth;
+        for (index, link) in links.iter_mut().enumerate() {
+            let (offset, d) = link.offset(f, balls);
+            let gap2 = offset.length_squared();
+            if gap2 >= d * d || gap2 <= 1e-24 {
+                if let Some(active) = link.active.take() {
+                    release(f, balls, link, active, events);
+                }
+                continue;
+            }
+            let a = &balls[link.a];
+            let distance = gap2.sqrt();
+            let delta = d - distance;
+            let mut n = offset / distance;
+            let second = link.second(balls);
+            let planar = second.is_none()
+                && link
+                    .active
+                    .as_ref()
+                    .map_or(a.support == Support::Cloth, |c| c.planar);
+            let (nose_at_start, gradient) = if second.is_none() && !planar {
+                let (value, tilt) = cushion::nose_correction(a.p.y, r);
+                n.y += tilt;
+                let length = n.length();
+                n /= length;
+                (value, length)
+            } else {
+                (0., 1.)
+            };
+            let approach = (a.v - second.map_or(DVec3::ZERO, |b| b.v)).dot(n);
+            if link.active.is_none() {
+                // Round-off in an authored frozen rack is not an impact.
+                if approach <= 0. {
+                    continue;
+                }
+                // A pre-loaded neighbour can begin to compress with almost
+                // zero relative speed. Use the driving contact's velocity
+                // scale in this case to avoid a singular damping coefficient.
+                let drive = match link.other {
+                    Other::Ball(j) => self.beds[j].speed.max(self.beds[link.a].speed),
+                    Other::Rail(..) => self.beds[link.a].speed,
+                };
+                // Transmit the incident scale along a loaded chain. Repeatedly
+                // halving it at each frozen link would make damping grow
+                // exponentially with the number of touching balls.
+                let speed = approach.max(drive);
+                let (source, mu, peak_slip, e, jaw) = match link.other {
+                    Other::Ball(j) => {
+                        let b = &balls[j];
+                        let source = if link.a != 0 && b.v.length_squared() > a.v.length_squared() {
+                            j
+                        } else {
+                            link.a
+                        };
+                        let s = slip(link, balls, n, r, false).length();
+                        let mu = material::grip(cloth, s);
+                        let e = cloth.ball_restitution
+                            - cloth.ball_restitution_drop * cloth.ball_loss_fraction(speed as f32);
+                        (source, mu, s, e, false)
+                    }
+                    Other::Rail(k, _) => {
+                        let e = cloth.rail_restitution
+                            - cloth.rail_restitution_drop
+                                * cloth.impact_loss_fraction(speed as f32);
+                        (
+                            link.a,
+                            cloth.rail_friction as f64,
+                            0.,
+                            e,
+                            f.table.cushions[k].jaw(n),
+                        )
+                    }
+                };
+                let back = (delta / approach).min(0.5 * h);
+                let b = &balls[source];
+                let active = Active {
+                    tick: f.tick,
+                    at: (now + 0.5 * h - back) as f32,
+                    source,
+                    position: (b.p - b.v * back).as_vec3(),
+                    incoming: b.v.as_vec3(),
+                    jaw,
+                    planar,
+                    nose_at_start,
+                    speed,
+                    alpha: material::damping(e as f64, speed),
+                    mu,
+                    peak_slip,
+                    shear: default(),
+                    impulse: 0.,
+                    peak: 0.,
+                    initial_spin: b.w,
+                    shared: false,
+                };
+                events.started.push((active.at, link.a, link.other));
+                link.active = Some(active);
+            }
+            let ball_slip = matches!(link.other, Other::Ball(_))
+                .then(|| slip(link, balls, n, r, false).length());
+            let mat = match link.other {
+                Other::Ball(j) => {
+                    self.beds[j].contacts += 1;
+                    balls[link.a].after_rail = false;
+                    balls[j].after_rail = false;
+                    f.materials.resin
+                }
+                Other::Rail(..) => f.materials.rubber,
+            };
+            self.beds[link.a].contacts += 1;
+            let c = link.active.as_mut().unwrap();
+            // Track the peak tangential slip reached during this contact.
+            // Isolated pairs peak at onset (matching TP A.14's incident-slip
+            // fit), while frozen neighbours in a rack start near zero slip and
+            // must release from the static peak once the wave accelerates them.
+            if let Some(s) = ball_slip {
+                c.peak_slip = c.peak_slip.max(s);
+                c.mu = material::grip(cloth, c.peak_slip);
+            }
+            c.peak = c.peak.max(delta);
+            let stiffness = mat.k * delta.sqrt();
+            if c.mu != 0. {
+                c.shear.transport(n, stiffness * mat.shear_ratio);
+            }
+            self.rows.push(Row {
+                link: index,
+                n,
+                start_speed: approach,
+                load: h * stiffness * delta * gradient,
+                normal: 0.,
+                tangent: DVec3::ZERO,
+            });
         }
     }
-    for ball in balls {
-        if ball.p.y - r + ball.v.y.max(0.).powi(2) / (2. * GRAVITY as f64) < MIN_HOP_M as f64
-            && !flight::rises(-ball.v.y as f32)
-        {
-            ball.p.y = r;
-            ball.v.y = 0.;
+
+    fn solve_constraints(
+        &mut self,
+        f: &Frame,
+        ids: &[usize],
+        balls: &mut [Body],
+        links: &mut [Link],
+        h: f64,
+    ) {
+        let r = f.materials.radius;
+        let cloth = &f.table.setup.cloth;
+        // Symmetric projected Gauss-Seidel sweeps. Apply differences of
+        // iterates, never the full friction or restitution more than once.
+        let passes = if self.rows.len() > 1 { 4 } else { 2 };
+        for pass in 0..passes {
+            for j in 0..self.rows.len() {
+                let k = if pass % 2 == 0 {
+                    j
+                } else {
+                    self.rows.len() - 1 - j
+                };
+                let row = &mut self.rows[k];
+                row.solve(&links[row.link], balls, r, h);
+            }
+            for &i in ids {
+                if self.beds[i].contacts > 0 && balls[i].support != Support::Air {
+                    self.beds[i].solve(&mut balls[i], r, cloth.bed_friction as f64);
+                }
+            }
+        }
+        for row in &self.rows {
+            let link = &mut links[row.link];
+            let c = link.active.as_ref().unwrap();
+            let v = slip(link, balls, row.n, r, c.planar);
+            let c = link.active.as_mut().unwrap();
+            c.impulse += row.normal;
+            if c.mu != 0. {
+                c.shear.advance(v, h, row.normal * c.mu);
+            }
+            c.shared |= self.beds[link.a].contacts > 1;
+        }
+    }
+}
+
+fn release(f: &Frame, balls: &mut [Body], link: &Link, c: Active, events: &mut Events) {
+    let b = &mut balls[c.source];
+    if let Other::Rail(..) = link.other
+        && c.planar
+        && !c.shared
+    {
+        b.after_rail = true;
+        let scale = f.table.setup.cloth.rail_roll_loss_scale as f64;
+        if scale != 1. && c.mu > 0. {
+            let t = DVec3::Y.cross(c.shear.normal());
+            let old = c.initial_spin.dot(t);
+            let loss = old - b.w.dot(t);
+            if old * loss > 0. {
+                let scaled = (scale * loss.abs())
+                    .min(old.abs().max(loss.abs()))
+                    .copysign(loss);
+                b.w += t * (loss - scaled);
+            }
+        }
+    }
+    events.released.push((link.a, link.other, c, b.v.as_vec3()));
+}
+
+impl Body {
+    // Gravity-loaded cloth friction is separate from the instantaneous
+    // pressure reaction in Bed::solve. Bound the rolling transition even
+    // if it occurs inside this short step.
+    fn traction(&mut self, cloth: &ClothSpec, r: f64, h: f64) {
+        let arm = -DVec3::Y * r;
+        let slip = self.v + self.w.cross(arm);
+        let speed = slip.length();
+        let mut roll = h;
+        if speed > 1e-12 {
+            let scale = if self.after_rail {
+                cloth.rail_roll_loss_scale as f64
+            } else {
+                1.
+            };
+            let accel = cloth.slide_friction as f64 * GRAVITY as f64 * scale;
+            let duration = (2. / 7.) * speed / accel;
+            let change = slip * (-accel * h.min(duration) / speed);
+            self.v += change;
+            self.w += arm.cross(change) * (2.5 / (r * r));
+            roll -= duration;
+        }
+        self.w.y = (self.w.y.abs() - cloth.spin_decel_rad_s2 as f64 * h)
+            .max(0.)
+            .copysign(self.w.y);
+        if roll > 0. {
+            self.after_rail = false;
+            let speed = self.v.length();
+            if speed > 0. {
+                let a0 = cloth::roll_decel_f64(cloth, speed);
+                let drag = cloth::roll_decel_f64(cloth, (speed - 0.5 * a0 * roll).max(0.));
+                self.v *= (1. - roll * drag / speed).max(0.);
+            }
+            self.w = (DVec3::Y.cross(self.v) / r).with_y(self.w.y);
+        }
+    }
+
+    fn finish(&mut self, f: &Frame, h: f64, now: f64, bed: Bed) {
+        let r = f.materials.radius;
+        let setup = &f.table.setup;
+        let was_air = self.support == Support::Air;
+        let gravity = GRAVITY as f64 * h;
+        // The upward contact impulse first unloads the weight carried by
+        // the cloth. A smaller impulse cannot start a flight, even briefly.
+        if !was_air && self.v.y > gravity {
+            self.lifting = true;
+            self.support = Support::Air;
+        }
+        if self.support == Support::Air {
+            self.v.y -= gravity;
+            self.after_rail = false;
+        } else {
+            let supported_time = h - self.v.y.max(0.) / GRAVITY as f64;
+            self.v.y = 0.;
+            self.traction(&setup.cloth, r, supported_time.max(0.));
+        }
+        self.p += self.v * (0.5 * h);
+        let rot = ((bed.before + self.w) * (0.25 * h)).as_vec3();
+        self.rotation = (Quat::from_xyzw(rot.x, rot.y, rot.z, 1.) * self.rotation).normalize();
+
+        if self.support != Support::Air {
+            return;
+        }
+        let top = r + rail_height(r as f32) as f64;
+        let deck = self.p.y <= top
+            && self.p.y > top - 0.002
+            && flight::deck(self.p.as_vec3(), &setup.table, f.geometry);
+        let floor = if deck { top } else { r };
+        if self.p.y <= floor && self.v.y <= 0. && (deck || f.on_slate(self.p)) {
+            self.p.y = floor;
+            let support = if deck {
+                Support::RailTop
+            } else {
+                Support::Cloth
+            };
+            if self.lifting {
+                // Tiny displacement while still under load is not a free fall.
+                self.v.y = 0.;
+                self.support = support;
+                self.lifting = false;
+            } else {
+                let mut v = self.velocity();
+                let before = v.linear;
+                self.support = if flight::bounce(&mut v, r as f32, &setup.cloth) == Support::Air {
+                    Support::Air
+                } else {
+                    support
+                };
+                self.v = v.linear.as_dvec3();
+                self.w = v.angular.as_dvec3();
+                self.landing = Some(Landing {
+                    at: (now + h) as f32,
+                    p: self.p.as_vec3(),
+                    before,
+                    after: v.linear,
+                    support,
+                });
+            }
+        }
+        if self.lifting && bed.contacts == 0 {
+            self.lifting = false;
+            let height = self.p.y - r + self.v.y.max(0.).powi(2) / (2. * GRAVITY as f64);
+            if height < MIN_HOP_M as f64 && f.on_slate(self.p) {
+                self.p.y = r;
+                self.v.y = 0.;
+                self.support = Support::Cloth;
+            } else if self.v.y > 0. {
+                self.departure = Some(Departure {
+                    at: (now + h) as f32,
+                    p: self.p.as_vec3(),
+                    velocity: self.v.as_vec3(),
+                });
+            }
         }
     }
 }

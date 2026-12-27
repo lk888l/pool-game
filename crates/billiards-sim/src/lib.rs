@@ -1,12 +1,16 @@
 //! Fixed-step billiard dynamics. All physics coordinates and velocities use SI units.
+#[cfg(test)]
+mod calibration;
 mod cloth;
 mod cluster;
 mod contacts;
 mod cue;
 mod cushion;
 mod flight;
+mod material;
 pub mod pocket;
 
+pub use cloth::{NAP_SETTLE_GAIN, NAP_SETTLE_MPS};
 pub use cue::launch_velocity;
 use flight::{Departure, Landing, Step};
 pub use flight::{GRAVITY, MIN_HOP_M, Support};
@@ -14,15 +18,14 @@ use pocket::{BallPose, PocketPath, ReturnedBall};
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use bevy::{ecs::system::SystemParam, prelude::*};
-use bevy_rapier3d::{prelude::*, rapier::geometry::is_bouncy};
+use bevy::prelude::*;
+use bevy_rapier3d::prelude::*;
 use billiards_domain::{
-    BallFriction, BallId, BallRole, BallSpec, ClothSpec, FactKind, Pocket, Point, RailId, Setup,
-    ShotCommand, ShotFact, TableGeometry, TableSpec,
+    BallId, BallRole, BallSpec, ClothSpec, FactKind, Pocket, Point, Setup, ShotCommand, ShotFact,
+    TableGeometry, TableSpec,
 };
 
 pub const HZ: f64 = 240.0;
-const SUBSTEPS: usize = 8;
 const DT: f32 = 1.0 / HZ as f32;
 // Effective contact height above the centre, in radii. Calibrated against
 // the change of both roll axes and sidespin on an oblique two-rail shot.
@@ -32,6 +35,8 @@ const NOSE_LIFT: f32 = 0.15;
 pub enum SimSet {
     /// Submit commands here, before the current fixed step starts.
     Input,
+    /// Initial velocities are ready and the contact interval has not yet begun.
+    BeforeContact,
     /// Read completed poses before rules can re-spot a scratched cue ball.
     Snapshot,
     /// Consume the complete snapshot and facts for this fixed step here.
@@ -114,6 +119,23 @@ pub struct Impact {
 }
 
 impl Impact {
+    /// A contact can finish in a later tick than another one that started
+    /// after it. The replay binary search requires absolute start-time order.
+    pub fn append_ordered(log: &mut Vec<Self>, completed: &[Self]) {
+        for hit in completed {
+            let i = log.partition_point(|prev| !prev.order(hit).is_gt());
+            log.insert(i, hit.clone());
+        }
+    }
+
+    fn order(&self, other: &Self) -> std::cmp::Ordering {
+        self.tick
+            .cmp(&other.tick)
+            .then(self.time_in_tick.total_cmp(&other.time_in_tick))
+            .then(self.ball.cmp(&other.ball))
+            .then(self.kind.cmp(&other.kind))
+    }
+
     pub fn time_secs(&self) -> f64 {
         self.tick.saturating_sub(1) as f64 / HZ + self.time_in_tick as f64
     }
@@ -150,8 +172,9 @@ pub struct SimState {
     paths: Vec<PocketPath>,
     /// Cleared at the next fixed step. Ticks are relative to the current shot.
     pub facts: Vec<ShotFact>,
+    /// Contacts completed this step, stamped with the time of first touch.
     pub impacts: Vec<Impact>,
-    /// Elastic energy remaining in compressed balls across a tick boundary.
+    /// Normal and tangential energy stored in balls and cushions at the boundary.
     pub compression_j: f64,
     pub moving: bool,
     // The cloth can become still while balls are still travelling beneath it.
@@ -187,6 +210,11 @@ impl SimState {
             balls,
             returns: self.returns.iter().map(ReturnedBall::at_rest).collect(),
         })
+    }
+
+    /// Hertz compression and recoverable tangential strain in active contacts.
+    pub fn elastic_energy_j(&self) -> f64 {
+        self.compression_j
     }
 
     /// Energy of live balls above the slate in joules. Does not include
@@ -254,6 +282,7 @@ impl SimState {
     /// draw shot. Require both horizontal components of spin to be gone too.
     pub fn only_spinning(&self) -> bool {
         self.moving
+            && self.compression_j == 0.
             && !self.returning()
             && self.balls.values().all(|ball| {
                 let [x, spin, z] = ball.angular_velocity;
@@ -382,7 +411,38 @@ impl SimControl {
 
 #[derive(Resource)]
 struct ActiveTable {
+    cushions: Vec<cushion::Cushion>,
+    inner_slate: [f64; 2],
     setup: Setup,
+}
+
+impl ActiveTable {
+    fn new(setup: Setup, geometry: &TableGeometry) -> Self {
+        let spec = &setup.table;
+        let cushions = geometry
+            .rails
+            .iter()
+            .map(|rail| cushion::Cushion::new(rail, spec.ball_radius_m))
+            .collect();
+        // Find an inner rectangle that cannot intersect any edge of the
+        // slate, including its rounded pocket cutouts. This avoids walking
+        // the entire polygon at 200–400 kHz under a straight cushion.
+        let x = spec.length_m * 0.5;
+        let z = spec.width_m * 0.5;
+        let edge = &geometry.bed_outline;
+        let mut inset = 0_f32;
+        for (a, b) in edge.iter().zip(edge.iter().cycle().skip(1)) {
+            let closest = |p: f32, q: f32| 0_f32.clamp(p.min(q), p.max(q)).abs();
+            inset = inset.max((x - closest(a.x, b.x)).min(z - closest(a.z, b.z)));
+        }
+        inset += 1e-6;
+        let inner_slate = [(x - inset) as f64, (z - inset) as f64];
+        Self {
+            cushions,
+            inner_slate,
+            setup,
+        }
+    }
 }
 
 #[derive(Component)]
@@ -395,155 +455,17 @@ struct Ball {
     cue: bool,
 }
 
-#[derive(Component)]
-struct Rail(RailId, usize);
-
 #[derive(Component, Default)]
 struct ImpactState {
-    incoming: Velocity,
-    /// Actual velocity at the beginning of an airborne sweep (including gravity).
     initial: Velocity,
-    support: Support,
+    start: Transform,
     end_support: Support,
     landing: Option<Landing>,
     departure: Option<Departure>,
-    /// End of the exact free trajectory. Any impulse invalidates it.
-    free_end: Option<Step>,
-    start: Transform,
     sliding: bool,
-    /// The compliant sphere solver owns this body's pose and contacts this tick.
-    coupled: bool,
-    corrected: bool,
-}
-
-impl ImpactState {
-    fn sample(&self, t: f32, setup: &Setup, geometry: &TableGeometry) -> Step {
-        if self.support == Support::Air {
-            let mut step = Step::new(self.start, self.initial, self.support);
-            step.air(setup, geometry, t.max(0.), 0.);
-            step
-        } else {
-            let mut pose = self.start;
-            pose.translation += self.incoming.linear * t;
-            pose.rotation =
-                (Quat::from_scaled_axis(self.incoming.angular * t) * pose.rotation).normalize();
-            Step::new(pose, self.incoming, self.support)
-        }
-    }
-
-    fn finish(&mut self, step: Step, pose: &mut Transform, velocity: &mut Velocity) {
-        self.free_end = None;
-        self.end_support = step.support;
-        self.landing = step.landing;
-        self.departure = step.departure;
-        *pose = step.pose;
-        *velocity = step.v;
-    }
-}
-
-#[derive(SystemParam)]
-struct ContactHooks<'w, 's> {
-    table: Option<Res<'w, ActiveTable>>,
-    balls: Query<'w, 's, (), With<Ball>>,
-    rails: Query<'w, 's, (), With<Rail>>,
-}
-
-/// Recover the line of centres at first touch, not the line at the nearest
-/// discrete sample (which can be millimetres late on a fast, thin cut).
-/// Solve |separation - approach*t| = diameter for the approaching root.
-fn sphere_touch(separation: Vec3, approach: Vec3, diameter: f32) -> Option<(f32, Vec3)> {
-    let closing = separation.dot(approach);
-    let gap = separation.length_squared() - diameter * diameter;
-    let disc = closing * closing - approach.length_squared() * gap;
-    if closing <= 0.0 || disc < 0.0 {
-        return None;
-    }
-    let t = gap / (closing + disc.sqrt());
-    Some((t, (separation - approach * t).normalize()))
-}
-
-fn ball_restitution(cloth: &ClothSpec, closing: f32) -> f32 {
-    cloth.ball_restitution - cloth.impact_loss_fraction(closing) * cloth.ball_restitution_drop
-}
-
-fn ball_grip(cloth: &ClothSpec, slip: f32) -> f32 {
-    match cloth.ball_friction {
-        BallFriction::Frictionless => 0.0,
-        BallFriction::Alciatore => {
-            cloth.ball_friction_scale * (0.009951 + 0.108 * (-1.088 * slip).exp())
-        }
-    }
-}
-
-impl BevyPhysicsHooks for ContactHooks<'_, '_> {
-    fn modify_solver_contacts(&self, mut contact: ContactModificationContextView) {
-        let (Some(table), Some(mut normal), Some(a), Some(b), Some(hit), Some(manifold)) = (
-            &self.table,
-            contact.normal(),
-            contact.raw.rigid_body1,
-            contact.raw.rigid_body2,
-            contact.solver_contacts().and_then(|hits| hits.first()),
-            contact.manifold(),
-        ) else {
-            return;
-        };
-        let bodies = contact.raw.bodies;
-        let (one, two) = (contact.collider1(), contact.collider2());
-        let cloth = &table.setup.cloth;
-        let (ball_one, ball_two) = (self.balls.contains(one), self.balls.contains(two));
-        let fresh = manifold.points[hit.contact_indices()[0] as usize]
-            .data
-            .impulse
-            == 0.0;
-        let approach = bodies[a].linvel() - bodies[b].linvel();
-        let (e, mu) = if ball_one && ball_two {
-            let radius = table.setup.table.ball_radius_m;
-            let (p, q) = (bodies[a].translation(), bodies[b].translation());
-            let (mut point_a, mut point_b) = (hit.anchor1, hit.anchor2);
-            if fresh
-                && let Some((t, at_touch)) = sphere_touch(q - p, approach, 2.0 * radius)
-                && t.abs() <= DT / SUBSTEPS as f32 + 1e-6
-            {
-                normal = at_touch;
-                // Evaluate the two surface velocities at first touch. Rapier
-                // freezes a shared midpoint for its solve (see contacts::resolve).
-                point_a = p + radius * normal;
-                point_b = q - radius * normal;
-                contact.set_normal(normal);
-                if let Some(hit) = contact
-                    .solver_contacts_mut()
-                    .and_then(|hits| hits.first_mut())
-                {
-                    hit.anchor1 = point_a;
-                    hit.anchor2 = point_b;
-                }
-            }
-            let relative =
-                bodies[a].velocity_at_point(point_a) - bodies[b].velocity_at_point(point_b);
-            let mu = ball_grip(cloth, relative.reject_from_normalized(normal).length());
-            (ball_restitution(cloth, approach.dot(normal)), mu)
-        } else if (ball_one && self.rails.contains(two)) || (ball_two && self.rails.contains(one)) {
-            let loss = cloth.impact_loss_fraction(approach.dot(normal));
-            // The contact mesh already has the true three-dimensional shoulder.
-            // A simultaneous ball/rail contact uses its own normal and anchors.
-            (
-                cloth.rail_restitution - loss * cloth.rail_restitution_drop,
-                cloth.rail_friction,
-            )
-        } else {
-            return;
-        };
-        // Rapier 0.36 solves friction during compression, then restitution.
-        // Bound sliding by the full impact impulse for both rubber and resin.
-        // Static grip is still limited by the contact solver itself.
-        let rebound = if approach.dot(normal) > 0.0 {
-            is_bouncy(e, fresh) * e
-        } else {
-            0.0
-        };
-        contact.set_restitution(e);
-        contact.set_friction(mu * (1.0 + rebound));
-    }
+    // Keep sub-micron positions while a compliant contact crosses a tick.
+    residual: bevy::math::DVec3,
+    lifting: bool,
 }
 
 pub struct SimulationPlugin;
@@ -553,16 +475,12 @@ impl Plugin for SimulationPlugin {
         if !app.is_plugin_added::<TransformPlugin>() {
             app.add_plugins(TransformPlugin);
         }
-        // Rapier's metre-scale prediction margin is large relative to a pool ball.
-        // Millimetre-scale contact tolerances resolve the actual line of centres on cuts.
+        // Keep the Rapier shapes and backend synchronization for spatial
+        // queries. Only one system may advance balls or apply contact forces.
         let context = RapierContextInitialization::InitializeDefaultRapierContext {
-            integration_parameters: IntegrationParameters {
-                normalized_allowed_linear_error: 0.00005,
-                normalized_prediction_distance: 0.00020,
-                normalized_contact_recycle_distance: 0.00050,
-                ..default()
-            },
+            integration_parameters: IntegrationParameters::default(),
             rapier_configuration: RapierConfiguration {
+                simulation_mode: SimulationMode::CollisionOnly,
                 gravity: Vec3::ZERO,
                 ..RapierConfiguration::new(1.0)
             },
@@ -570,46 +488,36 @@ impl Plugin for SimulationPlugin {
         };
         app.init_resource::<SimControl>()
             .init_resource::<SimState>()
+            .init_resource::<contacts::Solver>()
             .insert_resource(Time::<Fixed>::from_hz(HZ))
             .insert_resource(TimestepMode::Fixed {
                 dt: DT,
-                // Resolve thin cuts at full power within each 240 Hz cloth/command tick.
-                substeps: SUBSTEPS,
+                substeps: 1,
             })
             .add_plugins(
-                RapierPhysicsPlugin::<ContactHooks>::default()
+                RapierPhysicsPlugin::<NoUserData>::default()
                     .with_custom_initialization(context)
                     .in_fixed_schedule(),
             )
             .configure_sets(
                 FixedUpdate,
-                PhysicsSet::StepSimulation.run_if(|state: Res<SimState>| state.cloth_moving),
+                SimSet::Snapshot
+                    .after(PhysicsSet::Writeback)
+                    .before(SimSet::Output),
             )
-            .configure_sets(FixedUpdate, SimSet::Snapshot.before(SimSet::Output))
             .add_systems(
                 FixedUpdate,
-                (reset, apply_placements, strike, evolve_on_cloth)
+                (reset, apply_placements, strike)
                     .chain()
                     .after(SimSet::Input)
-                    .before(PhysicsSet::SyncBackend),
+                    .before(SimSet::BeforeContact),
             )
             .add_systems(
                 FixedUpdate,
-                remember_incoming
-                    .after(PhysicsSet::SyncBackend)
-                    .before(PhysicsSet::StepSimulation),
-            )
-            .add_systems(
-                FixedUpdate,
-                (
-                    cluster::resolve,
-                    contacts::resolve,
-                    apply_rail_roll,
-                    publish,
-                )
+                (contacts::resolve, publish)
                     .chain()
-                    .after(PhysicsSet::Writeback)
-                    .before(SimSet::Snapshot),
+                    .after(SimSet::BeforeContact)
+                    .before(PhysicsSet::SyncBackend),
             );
     }
 }
@@ -626,7 +534,6 @@ fn reset(
 ) {
     state.facts.clear();
     state.impacts.clear();
-    state.compression_j = 0.;
     let Some(setup) = control.setup.take() else {
         return;
     };
@@ -634,19 +541,18 @@ fn reset(
         commands.entity(entity).despawn();
     }
     *state = SimState::default();
-    let radius = setup.table.ball_radius_m;
+    // Pay the cost of constructing the restitution lookup table at reset,
+    // never during the first strike.
+    material::prepare();
     let geometry = setup.table.geometry();
-    for (index, rail) in geometry.rails.iter().enumerate() {
+    let active = ActiveTable::new(setup, &geometry);
+    let setup = &active.setup;
+    for rail in &active.cushions {
         commands.spawn((
             SimEntity,
-            Rail(rail.id.clone(), index),
             RigidBody::Fixed,
             Transform::IDENTITY,
-            cushion::shape(rail, radius),
-            Friction {
-                coefficient: setup.cloth.rail_friction,
-                combine_rule: CoefficientCombineRule::Max,
-            },
+            rail.shape.clone(),
         ));
     }
     state.paths = geometry
@@ -665,10 +571,10 @@ fn reset(
             .entry(spec.id.clone())
             .or_insert_with(|| BallState::at_rest(spec.position, Quat::IDENTITY.to_array()));
         if !pose.removed() {
-            spawn_ball(&mut commands, &setup, spec, pose);
+            spawn_ball(&mut commands, setup, spec, pose);
         }
     }
-    commands.insert_resource(ActiveTable { setup });
+    commands.insert_resource(active);
 }
 
 fn spawn_ball(commands: &mut Commands, setup: &Setup, spec: &BallSpec, pose: &BallState) {
@@ -685,13 +591,6 @@ fn spawn_ball(commands: &mut Commands, setup: &Setup, spec: &BallSpec, pose: &Ba
         Collider::ball(radius),
         ColliderMassProperties::Mass(setup.table.ball_mass_kg),
         Velocity::zero(),
-        Ccd::enabled(),
-        Sleeping::disabled(),
-        ActiveHooks::MODIFY_SOLVER_CONTACTS,
-        Friction::new(0.0),
-        Restitution::coefficient(setup.cloth.ball_restitution),
-        ActiveEvents::CONTACT_FORCE_EVENTS,
-        ContactForceEventThreshold(0.0),
     ));
 }
 
@@ -755,142 +654,10 @@ fn strike(
     }
 }
 
-fn evolve_on_cloth(
-    table: Option<Res<ActiveTable>>,
-    state: Res<SimState>,
-    mut balls: Query<(&mut Velocity, &Transform, &mut ImpactState)>,
-) {
-    let Some(table) = table else { return };
-    let Some((geometry, _)) = &state.bed else {
-        return;
-    };
-    if state.cloth_moving {
-        for (mut velocity, pose, mut impact) in &mut balls {
-            impact.support = if velocity.linear.y != 0. {
-                Support::Air
-            } else {
-                impact.end_support
-            };
-            impact.initial = *velocity;
-            let mut step = Step::new(*pose, *velocity, impact.support);
-            let mean = if impact.support == Support::Air {
-                step.air(&table.setup, geometry, DT, 0.);
-                impact.sliding = false;
-                let mut mean = *velocity;
-                if step.landing.is_some() {
-                    mean.linear = (step.pose.translation - pose.translation) / DT;
-                } else {
-                    mean.linear.y -= 0.5 * GRAVITY * DT;
-                }
-                mean
-            } else {
-                let after_rail = state.tick > 1 && impact.sliding;
-                let (mean, sliding) = step.supported(&table.setup, DT, after_rail);
-                impact.sliding = after_rail && sliding;
-                mean
-            };
-            impact.free_end = Some(step);
-            impact.incoming = mean;
-            impact.end_support = impact.support;
-            impact.landing = None;
-            impact.departure = None;
-            *velocity = mean;
-        }
-    }
-}
-
-// Sample after cloth traction, so only the solver's change is attributed to impact.
-fn remember_incoming(
-    state: Res<SimState>,
-    mut balls: Query<(&Velocity, &Transform, &mut ImpactState)>,
-) {
-    if state.cloth_moving {
-        for (velocity, pose, mut impact) in &mut balls {
-            // A host can seed an impact directly during backend sync.
-            if impact.incoming != *velocity {
-                impact.free_end = None;
-                impact.initial = *velocity;
-                if velocity.linear.y != 0.
-                    || pose.translation.y > state.bed.as_ref().unwrap().1.ball_radius_m + 1e-6
-                {
-                    impact.support = Support::Air;
-                } else {
-                    impact.support = Support::Cloth;
-                }
-                impact.end_support = impact.support;
-            }
-            impact.incoming = *velocity;
-            impact.start = *pose;
-            impact.coupled = false;
-            impact.corrected = false;
-        }
-    }
-}
-
 fn ball_contact(a: &str, b: &str) -> FactKind {
     FactKind::BallContact {
         first: a.min(b).to_owned(),
         second: a.max(b).to_owned(),
-    }
-}
-
-fn apply_rail_roll(
-    table: Option<Res<ActiveTable>>,
-    mut events: MessageReader<ContactForceEvent>,
-    mut balls: Query<(&mut ImpactState, &mut Velocity), With<Ball>>,
-) {
-    let Some(table) = table else { return };
-    let scale = table.setup.cloth.rail_roll_loss_scale;
-    if scale == 1.0 {
-        events.clear();
-        return;
-    }
-    // Apply the optional adjustment once per ball. Use the strongest contact
-    // at rounded jaws. A simultaneous ball impact rules out rescaling the
-    // combined spin change and ends any earlier rebound slide.
-    let mut impacts = BTreeMap::new();
-    for event in events.read().filter(|e| e.started) {
-        let (a, b) = (event.collider1, event.collider2);
-        let ball = match (balls.contains(a), balls.contains(b)) {
-            (true, true) => {
-                impacts.insert(a, None);
-                impacts.insert(b, None);
-                continue;
-            }
-            (true, false) => a,
-            (false, true) => b,
-            _ => continue,
-        };
-        let strongest = impacts.entry(ball).or_insert(Some(event));
-        if strongest.is_some_and(|hit| hit.max_force_magnitude < event.max_force_magnitude) {
-            *strongest = Some(event);
-        }
-    }
-    for (ball, impact) in impacts {
-        let Ok((mut roll, mut velocity)) = balls.get_mut(ball) else {
-            continue;
-        };
-        if roll.coupled {
-            continue;
-        }
-        roll.sliding = impact.is_some();
-        let Some(hit) = impact else { continue };
-        if table.setup.cloth.rail_friction == 0.0 {
-            continue;
-        }
-        // Roll into the rail is about its tangent. Preserve the other two
-        // components, which together describe the along-rail friction torque.
-        let axis = Vec3::Y.cross(hit.max_force_direction).normalize_or_zero();
-        let incoming = roll.incoming.angular.dot(axis);
-        let outgoing = velocity.angular.dot(axis);
-        let loss = incoming - outgoing;
-        if incoming * loss > 0.0 {
-            // A gripping contact may already have crossed zero. Extra damping
-            // must not amplify that reversal, even at the highest setting.
-            let limit = incoming.abs().max(loss.abs());
-            let scaled = (scale * loss.abs()).min(limit).copysign(loss);
-            velocity.angular += axis * (loss - scaled);
-        }
     }
 }
 
@@ -911,6 +678,7 @@ fn crosses(from: Point, to: Point, pocket: &Pocket) -> bool {
 
 fn publish(
     mut commands: Commands,
+    mut solver: ResMut<contacts::Solver>,
     mut balls: Query<(
         Entity,
         &Ball,
@@ -939,16 +707,9 @@ fn publish(
         }
     }
     let tick = state.tick;
+    let contact_count = state.facts.len();
     let mut any_moving = false;
     for (entity, ball, mut impact, mut transform, mut velocity) in &mut balls {
-        if state.cloth_moving
-            && let Some(end) = impact.free_end
-        {
-            // Restore the endpoint after sweeping at the mean velocity. Use
-            // one displacement so float rounding in Rapier's small substeps
-            // cannot swallow the last few micrometres of a slow roll.
-            impact.finish(end, &mut transform, &mut velocity);
-        }
         for other in &mut state.returns {
             let before = velocity.linear;
             if other.pose.position.y > -r
@@ -1062,7 +823,7 @@ fn publish(
                 incoming: if launch {
                     Vec3::ZERO
                 } else {
-                    impact.incoming.linear
+                    impact.initial.linear
                 },
                 outgoing: lift.velocity,
                 impulse_ns: 0.,
@@ -1123,18 +884,20 @@ fn publish(
                 || velocity.angular != Vec3::ZERO;
         }
     }
-    // Stable ordering also covers simultaneous independent contacts reported by Rapier.
-    state
-        .facts
-        .sort_by(|a, b| fact_key(&a.kind).cmp(&fact_key(&b.kind)));
-    // A pair may generate impulses on several internal contact substeps.
-    state.facts.dedup();
-    state.impacts.sort_by(|a, b| {
-        a.time_in_tick
-            .total_cmp(&b.time_in_tick)
-            .then(a.ball.cmp(&b.ball))
-            .then(a.kind.cmp(&b.kind))
-    });
+    // The solver already placed contacts in true onset order. Only
+    // the end-of-tick observations depend on ECS iteration order.
+    state.facts[contact_count..].sort_by(|a, b| fact_key(&a.kind).cmp(&fact_key(&b.kind)));
+    // A rule fact identifies a pair per tick. The impact stream retains
+    // every separate episode including a second kiss within that tick.
+    for i in (1..state.facts.len()).rev() {
+        if state.facts[..i].contains(&state.facts[i]) {
+            state.facts.remove(i);
+        }
+    }
+    // A capture or an out-of-bounds removal can interrupt compression.
+    solver.finish_removed(state, &table);
+    state.impacts.sort_by(Impact::order);
+    any_moving |= solver.in_contact();
     state.cloth_moving = any_moving;
     any_moving |= state.returning();
     if state.moving && !any_moving {

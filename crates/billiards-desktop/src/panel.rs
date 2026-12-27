@@ -11,6 +11,8 @@ use crate::{
 
 enum Field {
     Scalar(fn(&Draft) -> f32, fn(&mut Draft, f32)),
+    RailSpeed(usize),
+    BallSpeed(usize),
     BallGrip,
     CueSpeed(CueKind),
     Shaft,
@@ -37,6 +39,8 @@ impl Slider {
     fn value(&self, d: &Draft) -> f32 {
         match self.field {
             Field::Scalar(read, _) => read(d),
+            Field::RailSpeed(i) => d.cloth.impact_range_mps[i],
+            Field::BallSpeed(i) => d.cloth.ball_impact_range()[i],
             Field::BallGrip if d.cloth.ball_friction == BallFriction::Frictionless => 0.0,
             Field::BallGrip => d.cloth.ball_friction_scale,
             Field::CueSpeed(cue) => d.cue_speeds_mps.limit(cue, d.cloth.max_speed_mps),
@@ -53,6 +57,20 @@ impl Slider {
         };
         match self.field {
             Field::Scalar(_, write) => write(d, rounded),
+            Field::RailSpeed(i) | Field::BallSpeed(i) => {
+                let c = &mut d.cloth;
+                // Split the shared interval of a legacy profile on first edit.
+                let ball_range = c.ball_impact_range_mps.get_or_insert(c.impact_range_mps);
+                let range = if matches!(self.field, Field::BallSpeed(_)) {
+                    ball_range
+                } else {
+                    &mut c.impact_range_mps
+                };
+                range[i] = rounded;
+                if range[1] <= range[0] {
+                    range[1] = range[0] + 0.1;
+                }
+            }
             Field::BallGrip => {
                 d.cloth.ball_friction = BallFriction::Alciatore;
                 d.cloth.ball_friction_scale = rounded;
@@ -74,9 +92,6 @@ impl Slider {
         let c = &mut d.cloth;
         c.rail_restitution_drop = c.rail_restitution_drop.min(c.rail_restitution);
         c.ball_restitution_drop = c.ball_restitution_drop.min(c.ball_restitution);
-        if c.impact_range_mps[1] <= c.impact_range_mps[0] {
-            c.impact_range_mps[1] = c.impact_range_mps[0] + 0.1;
-        }
     }
 
     fn fraction(&self, value: f32) -> f32 {
@@ -162,18 +177,32 @@ const PAGES: [&[Slider]; 3] = [
             field: scalar!(cloth.rail_roll_loss_scale),
         },
         Slider {
-            label: ["开始降弹 m/s", "Loss start m/s"],
+            label: ["库边降弹起点", "Rail start m/s"],
             min: 0.,
             max: 2.,
             step: 0.05,
-            field: scalar!(cloth.impact_range_mps[0]),
+            field: Field::RailSpeed(0),
         },
         Slider {
-            label: ["最大降弹 m/s", "Loss end m/s"],
+            label: ["库边降弹终点", "Rail end m/s"],
             min: 2.5,
             max: 6.5,
             step: 0.05,
-            field: scalar!(cloth.impact_range_mps[1]),
+            field: Field::RailSpeed(1),
+        },
+        Slider {
+            label: ["球球降弹起点", "Ball start m/s"],
+            min: 0.,
+            max: 2.,
+            step: 0.05,
+            field: Field::BallSpeed(0),
+        },
+        Slider {
+            label: ["球球降弹终点", "Ball end m/s"],
+            min: 2.5,
+            max: 12.,
+            step: 0.05,
+            field: Field::BallSpeed(1),
         },
     ],
     &[
@@ -392,7 +421,7 @@ pub fn spawn(commands: &mut Commands, lang: &Language, font: impl Fn(f32, FontWe
                 font(13., FontWeight::NORMAL),
                 TextColor(MINT),
             ));
-            for i in 0..6 {
+            for i in 0..PAGES.iter().map(|p| p.len()).max().unwrap() {
                 p.spawn((Part::Row(i), line(32.))).with_children(|p| {
                     p.spawn((
                         Caption::Label(i),
@@ -776,7 +805,7 @@ pub fn refresh(
     window: Single<&Window, With<PrimaryWindow>>,
     mut scale: ResMut<UiScale>,
 ) {
-    let fit = (window.height() / 586.)
+    let fit = (window.height() / 670.)
         .min(window.width() / 500.)
         .clamp(0.5, 1.);
     if scale.0 != fit {
@@ -916,7 +945,7 @@ pub fn refresh(
                 .to_owned(),
             Caption::Summary if d.page == 1 => lang
                 .text(
-                    "滚动阻力越大，走位越短。降弹按垂直碰撞速度计算。",
+                    "滚动阻力越大，走位越短。降弹按法向速度（m/s）计算。",
                     "More drag shortens roll. Loss uses normal speed.",
                 )
                 .to_owned(),
@@ -1013,6 +1042,13 @@ mod tests {
         let next = spin.value(&draft) + spin.step;
         spin.change(&mut draft, next);
         assert_eq!(draft.cloth.spin_decel_rad_s2, 0.2);
+        draft.cloth.ball_impact_range_mps = None;
+        let shared = draft.cloth.impact_range_mps;
+        PAGES[1][5].change(&mut draft, 5.);
+        assert_eq!(draft.cloth.ball_impact_range(), shared);
+        PAGES[1][7].change(&mut draft, 9.);
+        assert_eq!(draft.cloth.impact_range_mps[1], 5.);
+        assert_eq!(draft.cloth.ball_impact_range()[1], 9.);
         let cues = cue_sliders(draft.cloth.max_speed_mps);
         for high in [true, false] {
             for slider in PAGES.into_iter().flatten().chain(&cues) {

@@ -457,13 +457,6 @@ fn collect<R: RuleSet>(
     let cue = session.setup.practice.cue_ball();
     if let Some(pose) = sim.balls.get(&cue.id) {
         report.cue_peak_m = report.cue_peak_m.max(pose.height);
-        if report.first_cue_rail_mps.is_none()
-            && let Some(hit) = sim.impacts.iter().find(|hit| {
-                hit.ball == cue.id && matches!(hit.kind, ImpactKind::Cushion | ImpactKind::Jaw)
-            })
-        {
-            report.first_cue_rail_mps = Some([hit.incoming.length(), hit.outgoing.length()]);
-        }
         let just_removed = sim.facts.iter().any(|event| {
             matches!(&event.kind, FactKind::Pocketed { ball, .. } | FactKind::OutOfBounds { ball }
                 if *ball == cue.id)
@@ -474,7 +467,18 @@ fn collect<R: RuleSet>(
         }
     }
     report.facts.extend_from_slice(&sim.facts);
-    report.impacts.extend_from_slice(&sim.impacts);
+    Impact::append_ordered(&mut report.impacts, &sim.impacts);
+    let cue_rail = |hit: &Impact| {
+        hit.ball == cue.id && matches!(hit.kind, ImpactKind::Cushion | ImpactKind::Jaw)
+    };
+    if sim.impacts.iter().any(cue_rail) {
+        // In a pocket the second facing can unload before the first.
+        report.first_cue_rail_mps = report
+            .impacts
+            .iter()
+            .find(|h| cue_rail(h))
+            .map(|hit| [hit.incoming.length(), hit.outgoing.length()]);
+    }
     if sim
         .facts
         .iter()

@@ -246,11 +246,16 @@ struct Review {
 }
 
 impl Review {
+    fn slow_break(&self) -> bool {
+        matches!(self.mode.as_str(), "power-slow" | "follow-slow")
+    }
+
     fn is_break(&self) -> bool {
-        matches!(
-            self.mode.as_str(),
-            "break" | "opening" | "repeat" | "power" | "follow"
-        )
+        self.slow_break()
+            || matches!(
+                self.mode.as_str(),
+                "break" | "opening" | "repeat" | "power" | "follow"
+            )
     }
 }
 
@@ -1366,9 +1371,12 @@ fn input(
         // Screenshot readback and PNG encoding must not affect which physical
         // instants the two workspaces capture or the mouse speed when striking.
         // Both 80 and 100 ms divide evenly. Benchmarks still use wall time.
-        commands.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
-            std::time::Duration::from_millis(20),
-        ));
+        let step = if review.slow_break() {
+            std::time::Duration::from_secs_f64(1. / billiards_sim::HZ)
+        } else {
+            std::time::Duration::from_millis(20)
+        };
+        commands.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(step));
     }
     #[cfg(feature = "review-spin")]
     if review.mode == "spin-demo" {
@@ -1489,8 +1497,9 @@ fn input(
     }
     if review.is_break() {
         controls.overview = true;
-        let follow = review.mode == "follow";
-        let power = follow || review.mode == "power";
+        let slow = review.slow_break();
+        let follow = matches!(review.mode.as_str(), "follow" | "follow-slow");
+        let power = follow || review.mode == "power" || slow;
         match review.stage {
             Stage::Load => {
                 keys.reset_all();
@@ -1531,10 +1540,27 @@ fn input(
                 keys.release(KeyCode::ShiftLeft);
                 keys.release(KeyCode::KeyT);
                 let (count, interval) = if power { (125, 0.04) } else { (30, 0.08) };
-                if (power || review.mode == "break")
-                    && review.snapshots < count
-                    && review.timer >= review.snapshots as f32 * interval
-                {
+                let stride = if cfg!(feature = "review-flight") {
+                    55
+                } else {
+                    45
+                };
+                let capture = if slow {
+                    // Exactly one real physics step per rendered frame. Check
+                    // the recorded poses rather than relying on a float timer.
+                    review.snapshots < 180 && !review.trajectory.is_empty()
+                } else {
+                    (power || review.mode == "break")
+                        && review.snapshots < count
+                        && review.timer >= review.snapshots as f32 * interval
+                };
+                if capture {
+                    if slow {
+                        assert_eq!(
+                            review.trajectory.len(),
+                            (review.snapshots + 1) * 16 * stride
+                        );
+                    }
                     let name = if power {
                         format!("{}-{:03}", review.mode, review.snapshots)
                     } else {
@@ -1542,6 +1568,13 @@ fn input(
                     };
                     frame(&mut commands, &review, name);
                     review.snapshots += 1;
+                    if slow && review.snapshots == 180 {
+                        // Fast-forward the remaining free roll to check the
+                        // complete shot against the normal capture.
+                        commands.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                            std::time::Duration::from_millis(20),
+                        ));
+                    }
                 }
                 if let Some(report) = session.last_report() {
                     assert_eq!(report.command.speed_mps, if power { 11. } else { 4.5 });
@@ -1559,11 +1592,6 @@ fn input(
                         .count();
                     assert!(hits >= 12, "incomplete break: {report:?}");
                     let ticks = report.facts.last().unwrap().tick as usize;
-                    let stride = if cfg!(feature = "review-flight") {
-                        55
-                    } else {
-                        45
-                    };
                     assert_eq!(review.trajectory.len(), ticks * 16 * stride);
                     fs::write(
                         review.output.join(format!("{}.bin", review.mode)),

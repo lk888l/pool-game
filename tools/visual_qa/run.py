@@ -29,6 +29,9 @@ CLIPS = {
     "break": (("break", 30, 80),),
     "power": (("power", 125, 40),),
     "follow": (("follow", 125, 40),),
+    # One frame per 240 Hz tick, played back at 40 fps.
+    "power-slow": (("power-slow", 180, 25),),
+    "follow-slow": (("follow-slow", 180, 25),),
     "spin-demo": (("tip", 125, 40),),
     "stroke": (("stroke", 205, 20),),
     "delivery": tuple((f"delivery-{take}", 100, 20) for take in range(5)),
@@ -274,7 +277,7 @@ def clear_outputs(output, mode):
         names = [f"{mode}-*.rgba", f"{mode}-*.png"]
     else:
         raise ValueError(mode)
-    if mode in ("opening", "repeat", "break", "power", "follow"):
+    if mode in ("opening", "repeat", "break", "power", "follow", "power-slow", "follow-slow"):
         names.append(mode + ".bin")
     if mode == "delivery":
         names.extend(["delivery.csv", "impact-*.f32le"])
@@ -381,7 +384,7 @@ def main():
     parser.add_argument("label", choices=["before", "after", "review", "control", "feel", "physics", "free", "spin", "racks", "template", "stroke", "studio-before", "studio-after", "studio-test", "pockets", "pockets-test", "stroke-before", "stroke-after", "profiles", "flight", "clearance"])
     parser.add_argument(
         "--modes", nargs="+", default=MODES,
-        choices=(*MODES, "bench16", "benchplay", "break", "power", "follow", "opening", "repeat", "calibrate", "free", "racks", "spin", "spin-demo", "stroke", "switch", "replay", "resize", "delivery", "contact", "dry-run", "profiles", "flight", "clearance"),
+        choices=(*MODES, "bench16", "benchplay", "break", "power", "follow", "power-slow", "follow-slow", "opening", "repeat", "calibrate", "free", "racks", "spin", "spin-demo", "stroke", "switch", "replay", "resize", "delivery", "contact", "dry-run", "profiles", "flight", "clearance"),
     )
     parser.add_argument("--keep-native", action="store_true", help="save unscaled, lossless PNG motion sequences")
     parser.add_argument("--quick-views", action="store_true", help="shorten pauses between stills during material development")
@@ -431,6 +434,11 @@ def main():
             mapping = "before" if args.label == "studio-before" else ("mask" if args.mask else "gt7")
         run_pass(exe, output, mode, args.adapter, args.keep_native, args.quick_views,
                  vsync=args.vsync, mapping=mapping)
+    for mode in ("power", "follow"):
+        slow = mode + "-slow"
+        if {mode, slow}.issubset(args.modes):
+            if (output / (mode + ".bin")).read_bytes() != (output / (slow + ".bin")).read_bytes():
+                raise RuntimeError(f"Slow motion changed the {mode} trajectory")
     if {"opening", "repeat", "break"}.issubset(args.modes):
         reference = (output / "opening.bin").read_bytes()
         for name in ("repeat", "break"):
@@ -467,7 +475,7 @@ def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=Fal
     if quick_views and mode == "views":
         env["BILLIARDS_QA_QUICK"] = "1"
     log_path = output / (mode + ".log")
-    native_layout = mode in ("free", "racks", "spin", "spin-demo", "stroke", "switch", "opening", "repeat", "power", "follow", "delivery", "contact", "dry-run", "profiles", "flight", "clearance")
+    native_layout = mode in ("free", "racks", "spin", "spin-demo", "stroke", "switch", "opening", "repeat", "power", "follow", "power-slow", "follow-slow", "delivery", "contact", "dry-run", "profiles", "flight", "clearance")
     catalog = "catalog.ron" if native_layout else "qa-catalog.ron"
     with log_path.open("w", encoding="utf-8") as log, subprocess.Popen(
         [str(exe), str(work / "assets" / catalog)], cwd=work,
@@ -498,7 +506,7 @@ def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=Fal
         summarize(output, text, mode, vsync=vsync, cycles=cycles, fullscreen=fullscreen)
     elif mode not in ("opening", "repeat", "resize"):
         export_frames(output, mode, keep_native)
-    if mode in ("break", "opening", "repeat", "power", "follow"):
+    if mode in ("break", "opening", "repeat", "power", "follow", "power-slow", "follow-slow"):
         data, stride = read_trajectory(output / (mode + ".bin"))
         print(mode, len(data) // stride, "steps, SHA-256", hashlib.sha256(data).hexdigest(), flush=True)
     print(mode, "complete", output, flush=True)

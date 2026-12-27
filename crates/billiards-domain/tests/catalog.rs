@@ -20,10 +20,10 @@ fn free_play_starts_with_a_complete_set() {
     assert_eq!((t.length_m, t.width_m, t.height_m), (2.540, 1.270, 0.812));
     assert_eq!((t.ball_radius_m * 2.0, t.ball_mass_kg), (0.05715, 0.165));
     assert_eq!((t.corner_mouth_m, t.side_mouth_m), (0.084, 0.087));
-    assert_eq!(setup.cloth.rail_restitution, 0.81);
-    assert_eq!(setup.cloth.bed_restitution, 0.60);
+    assert_eq!(setup.cloth.rail_restitution, 0.78);
+    assert_eq!(setup.cloth.bed_restitution, 0.50);
     assert_eq!(setup.cloth.bed_friction, 0.20);
-    assert_eq!(setup.cloth.rail_restitution_drop, 0.15);
+    assert_eq!(setup.cloth.rail_restitution_drop, 0.14);
     assert_eq!(setup.cloth.rail_friction, 0.30);
     assert_eq!(setup.cloth.rail_roll_loss_scale, 1.0);
     assert_eq!(setup.cloth.ball_friction, BallFriction::Alciatore);
@@ -39,6 +39,25 @@ fn free_play_starts_with_a_complete_set() {
         );
     }
     assert!((practice.aim.length() - 1.0).abs() < 1e-5);
+}
+
+#[test]
+fn independent_resin_and_rubber_curves_round_trip_and_read_legacy_ranges() {
+    let mut cloth = Catalog::load(assets().join("catalog.ron"))
+        .unwrap()
+        .setup(0)
+        .unwrap()
+        .cloth;
+    assert_eq!(cloth.ball_impact_range(), [0.8, 9.]);
+    assert_eq!(cloth.impact_loss_fraction(4.5), 1.);
+    assert!(cloth.ball_loss_fraction(4.5) < 0.5);
+    for range in [Some([0.5, 8.]), None] {
+        cloth.ball_impact_range_mps = range;
+        let stored = ron::to_string(&cloth).unwrap();
+        let parsed: billiards_domain::ClothSpec = ron::from_str(&stored).unwrap();
+        assert_eq!(parsed, cloth);
+        assert_eq!(parsed.ball_impact_range(), range.unwrap_or([0.8, 4.5]));
+    }
 }
 
 #[test]
@@ -227,18 +246,13 @@ fn ordered_practices_resolve_their_own_equipment_and_allow_single_cue() {
     }
     fixture.replace("t2", "chinese-nine-foot", "second-table");
     fixture.replace("t2", "2.540", "2.600");
-    fixture.replace("c2", "chinese-cloth", "second-cloth");
-    fixture.replace("c2", "rail_restitution: 0.81", "rail_restitution: 0.75");
-    fixture.replace("c2", "rail_restitution_drop: 0.15,", "");
-    fixture.replace("c2", "bed_restitution: 0.60,", "");
-    fixture.replace("c2", "bed_friction: 0.20,", "");
-    fixture.replace("c2", "rail_friction: 0.30,", "");
-    fixture.replace("c2", "rail_roll_loss_scale: 1.0,", "");
-    fixture.replace("c2", "ball_friction: Alciatore,", "");
-    fixture.replace("c2", "ball_friction_scale: 0.92,", "");
-    fixture.replace("c2", "ball_restitution_drop: 0.020,", "");
-    fixture.replace("c2", "spin_decel_rad_s2: 10.9,", "");
-    fixture.replace("c2", "impact_range_mps: (0.8, 4.5),", "");
+    fixture.set(
+        "c2",
+        r#"(
+        id: "second-cloth", slide_friction: 0.20, roll_friction: 0.009,
+        ball_restitution: 0.96, rail_restitution: 0.75, max_speed_mps: 5.0,
+    )"#,
+    );
     fixture.replace("p2", "chinese-nine-foot", "second-table");
     fixture.replace("p2", "chinese-cloth", "second-cloth");
     fixture.replace("p2", r#""straight""#, r#""one-ball""#);
@@ -263,6 +277,8 @@ fn ordered_practices_resolve_their_own_equipment_and_allow_single_cue() {
     assert_eq!(one.cloth.ball_restitution_drop, 0.0);
     assert_eq!(one.cloth.spin_decel_rad_s2, 10.9);
     assert_eq!(one.cloth.impact_range_mps, [2.0, 5.0]);
+    assert_eq!(one.cloth.ball_impact_range_mps, None);
+    assert_eq!(one.cloth.ball_impact_range(), [2.0, 5.0]);
     assert_eq!(one.cloth.ball_friction, BallFriction::Frictionless);
     assert_eq!(
         (one.table.length_m, one.cloth.rail_restitution),
@@ -272,7 +288,7 @@ fn ordered_practices_resolve_their_own_equipment_and_allow_single_cue() {
     assert_eq!(two.practice.balls.len(), 2);
     assert_eq!(
         (two.table.length_m, two.cloth.rail_restitution),
-        (2.54, 0.81)
+        (2.54, 0.78)
     );
 }
 
@@ -300,11 +316,11 @@ fn rejects_ambiguous_or_missing_content_with_context() {
         ("p", "x: -0.64", "x: 3.0", "on the cloth"),
         ("p", "x: 1.0", "x: 0.0", "aim"),
         ("t", "0.084", "0.05", "pocket mouths"),
-        ("c", "0.81", "1.2", "restitution"),
-        ("c", "0.15", "0.82", "rail restitution drop"),
+        ("c", "0.78", "1.2", "restitution"),
+        ("c", "0.14", "0.82", "rail restitution drop"),
         (
             "c",
-            "bed_restitution: 0.60",
+            "bed_restitution: 0.50",
             "bed_restitution: 1.",
             "bed restitution",
         ),
@@ -315,12 +331,40 @@ fn rejects_ambiguous_or_missing_content_with_context() {
             "bed friction",
         ),
         ("c", "0.30", "-0.1", "rail friction"),
-        ("c", "0.020", "0.99", "ball restitution drop"),
-        ("c", "0.92", "-0.1", "ball friction scale"),
+        (
+            "c",
+            "ball_restitution_drop: 0.025",
+            "ball_restitution_drop: 0.99",
+            "ball restitution drop",
+        ),
+        (
+            "c",
+            "Some((0.8, 9.0))",
+            "Some((2.0, 1.0))",
+            "impact speed range",
+        ),
+        (
+            "c",
+            "ball_poisson: 0.375",
+            "ball_poisson: 0.6",
+            "contact material",
+        ),
+        (
+            "c",
+            "rubber_modulus_mpa: 2.8",
+            "rubber_modulus_mpa: -1.0",
+            "contact material",
+        ),
+        (
+            "c",
+            "ball_friction_scale: 1.00",
+            "ball_friction_scale: -0.1",
+            "ball friction scale",
+        ),
         ("c", "10.9", "0.0", "spin deceleration"),
         ("c", "(0.8, 4.5)", "(4.5, 0.8)", "impact speed range"),
         ("c", "(0.8, 4.5)", "(0.8, 0.8)", "impact speed range"),
-        ("c", "0.20", "NaN", "finite"),
+        ("c", "0.175", "NaN", "finite"),
         ("catalog.ron", r#"["p"]"#, "[]", "include a practice"),
         (
             "catalog.ron",

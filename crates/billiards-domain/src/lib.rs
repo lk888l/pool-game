@@ -105,6 +105,29 @@ fn bed_friction() -> f32 {
     0.20
 }
 
+/// Effective elastic properties of the ball and cushion in the contact model.
+/// The two moduli use different units to keep equipment files legible.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContactMaterial {
+    pub ball_modulus_gpa: f32,
+    pub ball_poisson: f32,
+    pub rubber_modulus_mpa: f32,
+    /// Lower bound on the Alciatore coefficient, before applying the grip slider.
+    pub ball_friction_floor: f32,
+}
+
+impl Default for ContactMaterial {
+    fn default() -> Self {
+        Self {
+            ball_modulus_gpa: 12.4,
+            ball_poisson: 0.375,
+            rubber_modulus_mpa: 2.8,
+            ball_friction_floor: 0.025,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ClothSpec {
@@ -139,17 +162,33 @@ pub struct ClothSpec {
     /// subsequent slide. A value of 1.0 preserves the original response.
     #[serde(default = "unit_scale")]
     pub rail_roll_loss_scale: f32,
-    /// Relative normal speeds at which the two restitution drops start and finish.
+    /// Normal speeds at which cushion restitution starts and finishes falling.
     #[serde(default = "impact_range")]
     pub impact_range_mps: [f32; 2],
+    /// Legacy catalogs used a common speed range for resin and rubber.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ball_impact_range_mps: Option<[f32; 2]>,
+    #[serde(default)]
+    pub material: ContactMaterial,
     pub max_speed_mps: f32,
 }
 
 impl ClothSpec {
+    pub fn ball_impact_range(&self) -> [f32; 2] {
+        self.ball_impact_range_mps.unwrap_or(self.impact_range_mps)
+    }
+
+    pub fn ball_loss_fraction(&self, normal_mps: f32) -> f32 {
+        Self::loss(self.ball_impact_range(), normal_mps)
+    }
+
     /// Smooth transitions keep a small change in stroke speed from producing a
     /// kink in the rebound. Grazing shots use only the normal closing speed.
     pub fn impact_loss_fraction(&self, normal_mps: f32) -> f32 {
-        let [start, full] = self.impact_range_mps;
+        Self::loss(self.impact_range_mps, normal_mps)
+    }
+
+    fn loss([start, full]: [f32; 2], normal_mps: f32) -> f32 {
         let t = ((normal_mps - start) / (full - start)).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     }

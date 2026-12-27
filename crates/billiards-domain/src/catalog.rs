@@ -171,9 +171,18 @@ impl ClothSpec {
         if !positive(self.spin_decel_rad_s2) {
             return Err("spin deceleration must be finite and positive");
         }
-        let [start, full] = self.impact_range_mps;
-        if !(0.0..full).contains(&start) || !full.is_finite() {
-            return Err("impact speed range must be finite, nonnegative and increasing");
+        for [start, full] in [self.impact_range_mps, self.ball_impact_range()] {
+            if !(0.0..full).contains(&start) || !full.is_finite() {
+                return Err("impact speed range must be finite, nonnegative and increasing");
+            }
+        }
+        let material = self.material;
+        if !positive(material.ball_modulus_gpa)
+            || !positive(material.rubber_modulus_mpa)
+            || !(0.0..=0.5).contains(&material.ball_poisson)
+            || !(0.0..=1.0).contains(&material.ball_friction_floor)
+        {
+            return Err("invalid contact material modulus, Poisson ratio or friction floor");
         }
         if !self.rail_friction.is_finite() || self.rail_friction < 0.0 {
             return Err("rail friction must be finite and nonnegative");
