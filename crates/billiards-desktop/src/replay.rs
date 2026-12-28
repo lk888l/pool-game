@@ -72,7 +72,8 @@ pub struct Pot {
 /// pre-roll keeps a long wait at address out of the recording.
 #[derive(Default)]
 pub struct StrokeTrace {
-    samples: VecDeque<(f64, f32)>,
+    // The same timestamps describe axial travel and transverse bend.
+    samples: VecDeque<(f64, Vec2)>,
     elapsed: f64,
     pub delivery: Delivery,
     /// Seconds after contact, independent of the replay player's clock.
@@ -82,22 +83,23 @@ pub struct StrokeTrace {
 impl StrokeTrace {
     const KEEP: f64 = 1.5;
 
-    pub fn sample(&mut self, dt: f32, gap: f32) {
+    pub fn sample(&mut self, dt: f32, gap: f32, bend_m: f32) {
         if self.samples.is_empty() {
-            self.samples.push_back((0., ADDRESS_GAP_M));
+            self.samples.push_back((0., Vec2::new(ADDRESS_GAP_M, 0.)));
         }
         self.elapsed += dt as f64;
         while self.samples.len() >= 2 && self.samples[1].0 <= self.elapsed - Self::KEEP {
             self.samples.pop_front();
         }
-        self.samples.push_back((self.elapsed, gap));
+        self.samples
+            .push_back((self.elapsed, Vec2::new(gap, bend_m)));
     }
 
-    fn gap(&self, before_hit: f64) -> f32 {
+    fn at(&self, before_hit: f64) -> Vec2 {
         let t = self.elapsed - before_hit;
         let i = self.samples.partition_point(|&(at, _)| at <= t);
         let Some(&(next, b)) = self.samples.get(i) else {
-            return 0.;
+            return Vec2::ZERO;
         };
         if i == 0 {
             return b;
@@ -149,7 +151,7 @@ impl Clip {
     pub fn cue_gap(&self, time: f64) -> f32 {
         let lead = self.strike_time();
         if let Some(hand) = &self.hand {
-            return hand.gap(lead - time);
+            return hand.at(lead - time).x;
         }
         // The fixed-power T shortcut has no hand movement to record.
         const TURN: f32 = 0.65;
@@ -160,6 +162,15 @@ impl Clip {
             ADDRESS_GAP_M + pull * t * t * (3. - 2. * t)
         } else {
             (ADDRESS_GAP_M + pull) * (1. - ((u - TURN) / (1. - TURN)).powi(2))
+        }
+    }
+
+    pub fn bend_m(&self, time: f64) -> f32 {
+        let before = self.strike_time() - time;
+        if before > 0. {
+            self.hand.as_ref().map_or(0., |hand| hand.at(before).y)
+        } else {
+            self.impact.bend_m(-before)
         }
     }
 

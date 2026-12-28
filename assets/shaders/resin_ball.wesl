@@ -5,7 +5,7 @@ import bevy_pbr::render::{
     pbr_functions::{calculate_F0_dielectric, main_pass_post_lighting_processing},
     pbr_lighting as lighting,
 };
-import package::shaders::table_light::{scene, Ball, CLOTH, CUE_BOUND, canopy, chalk_mark, room_sampler, room_light, paper_mask, PAPER_DYE};
+import package::shaders::table_light::{scene, Ball, CLOTH, CUE_BOUND, cue_bend, cue_down, canopy, chalk_mark, room_sampler, room_light, paper_mask, PAPER_DYE};
 
 struct ResinBallParams {
     markings: vec4<f32>,
@@ -223,15 +223,26 @@ fn cue_hit(p: vec3<f32>, r: vec3<f32>, limit: f32, footprint: f32,
     let offset = s*a-rel;
     let depth = dot(offset,r);
     let miss = offset-r*depth;
-    if depth < -CUE_BOUND || dot(miss,miss) > CUE_BOUND*CUE_BOUND { return background; }
-    let radial = rel-h*a;
-    let dr = r-z*a;
+    let bound = CUE_BOUND + abs(scene.bend.x);
+    if depth < -bound || dot(miss,miss) > bound*bound { return background; }
+    let straight = rel-h*a;
+    let ray = r-z*a;
     var nearest = limit;
     var hit = -1;
     var n = a;
     var radius = 0.;
     for (var i=0u; i<u32(scene.counts.x); i++) {
         let shape = scene.pieces[i].shape;
+        var radial = straight;
+        var dr = ray;
+        if scene.bend.x != 0. && shape.y > scene.bend.y && shape.x < scene.bend.w {
+            let d0 = cue_bend(shape.x).x;
+            let d1 = cue_bend(shape.y).x;
+            let down = cue_down();
+            let shear = down*((d1-d0)/(shape.y-shape.x));
+            radial -= down*d0 + (h-shape.x)*shear;
+            dr -= z*shear;
+        }
         let slope = (shape.w-shape.z)/(shape.y-shape.x);
         let intercept = shape.z + (h-shape.x)*slope;
         let rate = slope*z;
@@ -246,7 +257,13 @@ fn cue_hit(p: vec3<f32>, r: vec3<f32>, limit: f32, footprint: f32,
             nearest = t;
             hit = i32(i);
             radius = intercept + rate*t;
-            n = normalize(radial+t*dr-a*(slope*radius));
+            let local = radial+t*dr;
+            // Shade with the continuous tangent across chord boundaries.
+            var gradient = slope*radius;
+            if scene.bend.x != 0. {
+                gradient += cue_bend(height).y*dot(cue_down(),local);
+            }
+            n = normalize(local-a*gradient);
         }
     }
     if hit<0 { return background; }

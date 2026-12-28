@@ -3,6 +3,7 @@ mod chalk;
 mod controls;
 mod cue;
 mod delivery;
+mod flex;
 mod gt7;
 mod hud;
 mod impact;

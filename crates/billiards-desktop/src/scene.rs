@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use crate::{
     controls::Controls,
-    cue::CueLine,
+    cue::{CueLine, ShaftBend},
     delivery,
     impact::CueImpact,
     occlusion::ContactPatches,
@@ -27,6 +27,7 @@ pub struct BallVisual {
 }
 
 #[derive(Component)]
+#[require(ShaftBend)]
 pub struct Cue;
 
 #[derive(Deserialize)]
@@ -564,7 +565,7 @@ pub fn update_view(
     (replay, sim): (Res<Replay>, Res<SimState>),
     (time, fixed): (Res<Time>, Res<Time<Fixed>>),
     camera: Single<(&mut Transform, &mut Projection, &Camera), PlayerCamera>,
-    cue: Single<(&mut Transform, &mut Visibility), With<Cue>>,
+    cue: Single<(&mut Transform, &mut Visibility, &mut ShaftBend), With<Cue>>,
     mut state: Local<ViewState>,
 ) {
     let table = &session.setup().table;
@@ -595,9 +596,9 @@ pub fn update_view(
         camera_view(table, state.anchor, &controls)
     };
     camera.set_if_neq(pose);
-    let (mut cue, mut visible) = cue.into_inner();
+    let (mut cue, mut visible, mut bend) = cue.into_inner();
     let radius = table.ball_radius_m;
-    let (anchor, line, pose) = if let Some((clip, player)) = replay.active() {
+    let (anchor, line, pose, amount) = if let Some((clip, player)) = replay.active() {
         let strike = clip.strike_time();
         let elapsed = player.time - strike;
         let line = CueLine::strike(clip.impact.shot, radius, clip.impact.cue);
@@ -608,12 +609,12 @@ pub fn update_view(
                 .is_none_or(|release| player.time < strike + release)
                 .then(|| line.follow(elapsed, clip.impact, clip.delivery()))
         };
-        (clip.anchor, line, pose)
+        (clip.anchor, line, pose, clip.bend_m(player.time))
     } else if let (Some(finish), Some((impact, hand))) = (controls.finish, replay.latest()) {
         let elapsed = finish.elapsed(time.elapsed_secs_f64());
         let line = CueLine::strike(impact.shot, radius, impact.cue);
         let pose = line.follow(elapsed, impact, hand);
-        (finish.anchor, line, Some(pose))
+        (finish.anchor, line, Some(pose), impact.bend_m(elapsed))
     } else {
         let line = CueLine::new(
             controls.shaft_direction(radius, &settings),
@@ -623,7 +624,7 @@ pub fn update_view(
             controls.cue_angle(),
         );
         let pose = (ready && !controls.blocked()).then(|| (-controls.cue_gap(), line.axis));
-        (state.anchor, line, pose)
+        (state.anchor, line, pose, controls.bend_m())
     };
     let show_cue =
         replay.player.is_some() || (!controls.overhead() && controls.placement.is_none());
@@ -634,6 +635,7 @@ pub fn update_view(
     }
     let Some((mut advance, axis)) = pose.filter(|_| show_cue) else {
         visible.set_if_neq(Visibility::Hidden);
+        bend.set_if_neq(ShaftBend::default());
         return;
     };
     visible.set_if_neq(Visibility::Visible);
@@ -659,7 +661,9 @@ pub fn update_view(
             advance = line.clear_ball(advance, ball.position + Vec3::Y * table.height_m - anchor);
         }
     }
-    let translation = anchor + line.apex(line.above_cloth(advance));
+    advance = line.above_cloth(advance);
+    bend.set_if_neq(ShaftBend::new(&line, advance, amount));
+    let translation = anchor + line.apex(advance);
     let side = Vec3::Y.cross(axis).normalize();
     let rotation = Quat::from_mat3(&Mat3::from_cols(axis.cross(side), axis, side));
     let scale = cue.scale;

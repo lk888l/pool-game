@@ -253,7 +253,7 @@ fn profile_review(
 ) {
     use crate::{
         panel::Action,
-        settings::{CueKind, CueProfile, TipHardness},
+        settings::{CueKind, TipHardness},
     };
     use KeyCode::*;
     if review.mode != "profiles" || !review.full_size || review.elapsed < 8. {
@@ -268,10 +268,9 @@ fn profile_review(
         }
         return;
     }
-    let profile = CueProfile {
-        hardness: 5 + (take / 3) as u8,
-        tip: TipHardness::ALL[take % 3],
-    };
+    let mut profile = CueKind::Chinese.default_profile();
+    profile.hardness = 5 + (take / 3) as u8;
+    profile.tip = TipHardness::ALL[take % 3];
     if !(21..=43).contains(&i) {
         keys.reset_all();
     }

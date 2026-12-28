@@ -1,6 +1,6 @@
 //! Fixed-stride mono transients. Split and measure the adjacent velocity
-//! layers once. A contact then costs one four-component dot product per frame.
-use std::sync::Arc;
+//! layers once. A loaded snooker stroke also mixes a cached wood response.
+use std::{f32::consts::TAU, sync::Arc};
 
 use bevy::prelude::*;
 use billiards_domain::CueTipOffset;
@@ -89,22 +89,54 @@ impl Pair {
 pub(crate) struct Voice {
     pair: usize,
     mix: Vec4,
+    wood: Vec2,
+    wood_start: usize,
     pub gain: Vec2,
 }
 
 #[derive(Resource, Clone)]
-pub(crate) struct Bank(Arc<[Pair]>);
+pub(crate) struct Bank {
+    pairs: Arc<[Pair]>,
+    wood: Arc<[Vec2]>,
+}
+
+// Short, stiff and long, springy ash modes. The slow onset leaves the
+// leather attack to the recording. Build once, outside the audio thread.
+fn ash_response() -> Arc<[Vec2]> {
+    let mut seed = 0xb117_a2d5u32;
+    let mut low = 0.;
+    (0..LENGTH)
+        .map(|i| {
+            let t = i as f32 * (1000. / RATE as f32);
+            let decay = |ms: f32| (-t / ms).exp();
+            let mode = |hz: f32, ms: f32| (TAU * 0.001 * hz * t).sin() * decay(ms);
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            low += 0.09 * ((seed >> 8) as f32 / 8388608. - 1. - low);
+            let envelope =
+                (1. - decay(3.5)) * ((LENGTH - 1 - i) as f32 / (RATE as f32 * 0.012)).min(1.);
+            let wood = |base, tail| {
+                (0.20 * mode(base, tail)
+                    + 0.11 * mode(2.23 * base, tail * 0.68)
+                    + 0.06 * mode(3.74 * base, tail * 0.42)
+                    + 0.18 * low * decay(tail * 0.54))
+                    * envelope
+            };
+            Vec2::new(wood(371., 24.), wood(281., 40.))
+        })
+        .collect()
+}
 
 impl Default for Bank {
     fn default() -> Self {
-        Self(
-            Material::ALL
+        Self {
+            pairs: Material::ALL
                 .into_iter()
                 .flat_map(|material| {
                     (0..VARIANTS * (LAYERS - 1)).map(move |i| Pair::new(material.samples(), i))
                 })
                 .collect(),
-        )
+            wood: ash_response(),
+        }
     }
 }
 
@@ -136,7 +168,11 @@ impl Listener {
 
 impl Bank {
     pub(super) fn sample(&self, voice: Voice, offset: usize) -> Vec2 {
-        voice.gain * self.0[voice.pair].frames[offset].dot(voice.mix)
+        let mut sample = self.pairs[voice.pair].frames[offset].dot(voice.mix);
+        if offset >= voice.wood_start {
+            sample += self.wood[offset - voice.wood_start].dot(voice.wood);
+        }
+        voice.gain * sample
     }
 
     fn voice(
@@ -156,11 +192,13 @@ impl Bank {
         let mix = Vec4::new(1. - t, (1. - t) * high, t, t * high);
         // Account for phase and spectral overlap, so fading between two
         // different attacks never introduces a dip in the force curve.
-        let energy = mix.dot(self.0[pair].power * mix);
+        let energy = mix.dot(self.pairs[pair].power * mix);
         let mix = mix * (3.45 / energy.sqrt());
         Voice {
             pair,
             mix,
+            wood: Vec2::ZERO,
+            wood_start: LENGTH,
             gain: spatial.0 * amplitude,
         }
     }
@@ -194,7 +232,24 @@ impl Bank {
         } else {
             1. + (speed - 2.) / 6.
         };
-        self.voice(Material::Cue, take, layer, gain, tone, ear.at(anchor))
+        let mut voice = self.voice(Material::Cue, take, layer, gain, tone, ear.at(anchor));
+        let excitation = hit.flex.excitation();
+        if excitation > 0. {
+            // Takes and velocity layers have different leading silence.
+            voice.wood_start = self.pairs[voice.pair]
+                .frames
+                .iter()
+                .position(|frame| frame.dot(voice.mix) != 0.)
+                .unwrap_or(LENGTH);
+            // Trade a little of the click for the lower, longer shaft modes.
+            // One voice keeps the attack, pan and room timing identical.
+            let low = 1. - 0.06 * excitation;
+            let high = 1. - 0.18 * excitation;
+            voice.mix *= Vec4::new(low, high, low, high);
+            voice.wood =
+                Vec2::new(stiffness, 1. - stiffness) * (0.55 * excitation * (0.5 + 0.5 * bite));
+        }
+        voice
     }
 
     pub(crate) fn contact(&self, hit: &Impact, take: u32, ear: Listener) -> Option<Voice> {

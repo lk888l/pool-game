@@ -90,7 +90,7 @@ impl Delivery {
 /// A small damped rotation about the tip, in radians. Evaluate from the shot
 /// clock so seeking and slow playback show exactly the same oscillation.
 pub fn vibration(elapsed: f64, impact: CueImpact) -> f32 {
-    if !(0.0..VIBRATION_SECONDS).contains(&elapsed) {
+    if impact.flex.peak_m > 0. || !(0.0..VIBRATION_SECONDS).contains(&elapsed) {
         return 0.;
     }
     let t = elapsed as f32;
@@ -112,7 +112,8 @@ pub fn travel(elapsed: f64, impact: CueImpact, clearance: f32, hand: Option<&Del
     let duration = FOLLOW_SECONDS
         * (1.
             + 0.36 * (0.5 - impact.profile.stiffness())
-            + 0.10 * (impact.profile.tip.contact_time_ms() - 1.5));
+            + 0.10 * (impact.profile.tip.contact_time_ms() - 1.5)
+            + 0.08 * impact.flex.excitation());
     let room = available * 0.80;
     let reach = room * (speed * duration / (3. * room)).tanh();
     let t = (elapsed as f32 / duration).min(1.);
@@ -170,7 +171,7 @@ mod tests {
         for hardness in CueProfile::MIN..=CueProfile::MAX {
             let mut previous = f32::INFINITY;
             for (tip, force) in TipHardness::ALL.into_iter().zip([173.6842, 220., 300.]) {
-                let impact = CueImpact::new(shot, cue, CueProfile { hardness, tip }, 0.165, 1.);
+                let impact = CueImpact::new(shot, cue, CueProfile::new(hardness, tip), 0.165, 1.);
                 assert!((impact.impulse_ns - 0.330).abs() < 1e-6);
                 assert!((impact.mean_force_n() - force).abs() < 0.001);
                 let reach = travel(0.25, impact, 0.15, None);

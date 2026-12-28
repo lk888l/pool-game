@@ -1,5 +1,8 @@
 use super::*;
-use crate::settings::{CueKind, CueProfile, TipHardness};
+use crate::{
+    flex::SnookerFlex,
+    settings::{CueKind, CueProfile, TipHardness},
+};
 use billiards_domain::{Catalog, Point, ShotCommand};
 use billiards_sim::{Impact, ImpactKind};
 
@@ -162,7 +165,7 @@ fn harder_tips_and_stiffer_shafts_brighten_the_same_shot() {
         for hardness in CueProfile::MIN..=CueProfile::MAX {
             let mut softer_tip = 0.;
             for (i, tip) in TipHardness::ALL.into_iter().enumerate() {
-                let profile = CueProfile { hardness, tip };
+                let profile = CueProfile::new(hardness, tip);
                 let mut strike = cue(2., 0., kind);
                 strike.profile = profile;
                 let pcm = render(&bank, bank.cue(strike, take, default(), Vec3::ZERO));
@@ -173,6 +176,81 @@ fn harder_tips_and_stiffer_shafts_brighten_the_same_shot() {
                 );
                 previous[i] = high;
                 softer_tip = high;
+            }
+        }
+    }
+}
+
+#[test]
+fn snooker_wood_shares_the_attack_and_softens_and_lengthens_the_strike() {
+    let bank = Bank::default();
+    for take in 0..bank::VARIANTS as u32 {
+        // Each of the three sampled velocity layers has its own lead-in.
+        for speed in [0.45, 2., 8.] {
+            let hit = cue(speed, 0., CueKind::Snooker);
+            let onset = |flex| {
+                let voice = bank.cue(CueImpact { flex, ..hit }, take, default(), Vec3::ZERO);
+                (0..LENGTH)
+                    .find(|&i| bank.sample(voice, i) != Vec2::ZERO)
+                    .unwrap()
+            };
+            assert_eq!(
+                onset(SnookerFlex::at_contact(0.006, [2.; 3], 0.060)),
+                onset(SnookerFlex::default()),
+                "take {take} at {speed} m/s"
+            );
+        }
+        let mut previous = None;
+        for hardness in 5..=7 {
+            let profile = CueProfile::new(hardness, TipHardness::Medium);
+            let hit = CueImpact {
+                profile,
+                ..cue(4.5, 0., CueKind::Snooker)
+            };
+            let play = |mm: f32| {
+                let flex = SnookerFlex::at_contact(mm * 0.001, [2.; 3], 0.060);
+                render(
+                    &bank,
+                    bank.cue(CueImpact { flex, ..hit }, take, default(), Vec3::ZERO),
+                )
+            };
+            let plain = play(0.);
+            let pressed = play(profile.snooker_bend_mm());
+            let onset = |pcm: &[f32]| pcm.iter().position(|&s| s != 0.).unwrap();
+            let tail = |pcm: &[f32]| energy(&pcm[RATE as usize / 50..]) / energy(pcm);
+            assert_eq!(onset(&pressed), onset(&plain));
+            assert!(brightness(&pressed) < brightness(&plain));
+            assert!(
+                tail(&pressed) > tail(&plain),
+                "take {take} h={hardness} tail {} vs {}",
+                tail(&pressed),
+                tail(&plain)
+            );
+            let level = energy(&pressed) / energy(&plain);
+            assert!(
+                (0.8..1.25).contains(&level),
+                "take {take} h={hardness} energy {level}"
+            );
+            if let Some((last_tail, last_brightness)) = previous {
+                assert!(
+                    tail(&pressed) < last_tail && brightness(&pressed) > last_brightness,
+                    "take {take} h={hardness} tail {} brightness {}",
+                    tail(&pressed),
+                    brightness(&pressed)
+                );
+            }
+            previous = Some((tail(&pressed), brightness(&pressed)));
+        }
+    }
+    for profile in CueProfile::all() {
+        for speed in [0.05, 2., 4.5, 12., 1000.] {
+            for side in [0., 0.5] {
+                let hit = CueImpact {
+                    profile,
+                    flex: SnookerFlex::at_contact(0.006, [2.; 3], 0.060),
+                    ..cue(speed, side, CueKind::Snooker)
+                };
+                render(&bank, bank.cue(hit, 0, default(), Vec3::ZERO));
             }
         }
     }
@@ -391,9 +469,11 @@ fn a_pot_reaches_the_live_mixer_and_replay_at_the_two_simulated_contacts() {
         });
     let mut strike = cue(4.5, 0., CueKind::Snooker);
     strike.shot.direction = Point::new(0., 1.);
+    strike.flex = SnookerFlex::at_contact(0.0045, [2.; 3], 0.060);
     let pcm = record_live(&mut app, strike, 60);
     let bank = app.world().resource::<Bank>();
     let clip = app.world().resource::<Replay>().clip.as_ref().unwrap();
+    assert_eq!(clip.impact.flex, strike.flex);
     let power = |kind| {
         let hit = clip.contacts.iter().find(|h| h.kind == kind).unwrap();
         assert_eq!(hit.ball, "1");
@@ -519,10 +599,17 @@ fn advance_replay(app: &mut App, decoder: &mut Samples, key: Option<KeyCode>) ->
 
 #[test]
 fn replay_speeds_move_the_onsets_without_pitch_shift_and_seeking_is_silent() {
+    verify_replay_audio(cue(11., 0., CueKind::Break));
+    verify_replay_audio(CueImpact {
+        flex: SnookerFlex::at_contact(0.0045, [2.; 3], 0.060),
+        ..cue(4.59, 0., CueKind::Snooker)
+    });
+}
+
+fn verify_replay_audio(strike: CueImpact) {
     let mut app = game();
     app.update();
     app.update();
-    let strike = cue(11., 0., CueKind::Break);
     let world = app.world_mut();
     let bank = world.resource::<Bank>().clone();
     let mut decoder = StrikeSound {
@@ -550,6 +637,7 @@ fn replay_speeds_move_the_onsets_without_pitch_shift_and_seeking_is_silent() {
             .resource_scope(|world, mut replay: Mut<Replay>| {
                 replay.request(world.resource::<Session>());
                 let (clip, player) = replay.active_mut().unwrap();
+                assert_eq!(clip.impact.flex, strike.flex);
                 player.speed = rate;
                 player.time = clip.strike_time() - 0.05 * rate;
                 reference.schedule(

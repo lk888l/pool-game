@@ -295,6 +295,10 @@ impl Controls {
         self.stroke.as_ref().map_or(ADDRESS_GAP_M, Stroke::gap)
     }
 
+    pub fn bend_m(&self) -> f32 {
+        self.stroke.as_ref().map_or(0., |s| s.pressure.bend_m)
+    }
+
     pub fn cue_origin(&self, session: &Session, sim: &SimState) -> Vec3 {
         let setup = session.setup();
         let cue = setup.practice.cue_ball();
@@ -874,7 +878,10 @@ fn read_input(
         }
     }
     if !controls.overview && controls.stroke.is_none() && start_stroke {
-        controls.stroke = Some(Stroke::default());
+        controls.stroke = Some(Stroke::manual(
+            aim,
+            clearance.snooker_room(settings.profile()),
+        ));
     }
     let stroking = input.keys.pressed(KeyCode::KeyS) || controls.stroke.is_some();
     let fine = shift || input.buttons.pressed(MouseButton::Right);
@@ -911,12 +918,14 @@ fn read_input(
         Some((
             center.speed_mps * tip.speed_factor_for_cue(mass, cue.mass_kg()),
             center.transfer_ratio,
+            center.flex,
         ))
     } else if !stroking && test_stroke {
         // Fixed actual ball speeds isolate feedback and table behaviour.
         Some((
             speed_limit.min(if shift { cue.hard_test_mps() } else { 2.0 }),
             1.,
+            default(),
         ))
     } else if !stroking {
         let angles = controls.filter.advance(delta, time.delta_secs(), aim, fine);
@@ -931,7 +940,7 @@ fn read_input(
     } else {
         None
     };
-    if let Some((speed, transfer)) = launch {
+    if let Some((speed, transfer, flex)) = launch {
         let dir = controls.shaft_direction(session.setup().table.ball_radius_m, &settings);
         let shot = ShotCommand {
             direction: Point { x: dir.x, z: dir.z },
@@ -950,7 +959,10 @@ fn read_input(
             if settings.quick_break == QuickBreak::Armed {
                 settings.quick_break = QuickBreak::InPlay;
             }
-            let impact = CueImpact::new(shot, cue, profile, mass, transfer);
+            let impact = CueImpact {
+                flex,
+                ..CueImpact::new(shot, cue, profile, mass, transfer)
+            };
             let hand = controls.stroke.take().zip(hit).map(|(mut stroke, hit)| {
                 stroke.trace.delivery.shaft_mps = hit.shaft_mps;
                 stroke.trace
@@ -975,11 +987,13 @@ fn read_input(
             controls.cue_angle = DEFAULT_ELEVATION_RAD;
             controls.resolved = Some(controls.requested());
             info!(
-                "Strike practice={} cue={cue:?} hardness={} tip_hardness={:?} gain={:.5} speed_mps={speed:.4} elevation_deg={:.2} x={:.3} z={:.3} tip=({:.3},{:.3}) grip={:.3}",
+                "Strike practice={} cue={cue:?} hardness={} tip_hardness={:?} gain={:.5} bend_mm={:.3} release={:.3} speed_mps={speed:.4} elevation_deg={:.2} x={:.3} z={:.3} tip=({:.3},{:.3}) grip={:.3}",
                 session.setup().practice.id,
                 impact.profile.hardness,
                 impact.profile.tip,
                 impact.transfer_ratio,
+                flex.peak_m * 1000.,
+                flex.release,
                 shot.elevation_rad.to_degrees(),
                 shot.direction.x,
                 shot.direction.z,
@@ -999,6 +1013,7 @@ fn read_input(
 mod tests {
     mod chalk;
     mod clearance;
+    mod flex;
     mod racks;
     mod replay;
     mod retry;
@@ -1146,7 +1161,7 @@ mod tests {
             ));
             assert_eq!(
                 self.app.world().resource::<Settings>().profile(),
-                CueProfile { hardness, tip }
+                CueProfile::new(hardness, tip)
             );
         }
 
@@ -1407,7 +1422,7 @@ mod tests {
         p.key(KeyO);
         p.reset_layout();
         p.push(1200.);
-        assert!((p.clip().impact.shot.speed_mps - 1.194).abs() < 1e-5);
+        assert!((p.clip().impact.shot.speed_mps - 1.2062222).abs() < 1e-5);
     }
 
     #[test]
@@ -1515,13 +1530,7 @@ mod tests {
         let pending = p.app.world().resource::<Replay>().latest().unwrap().0;
         assert!(drain(&mut p).is_empty());
         assert_eq!(pending.cue, CueKind::Snooker);
-        assert_eq!(
-            pending.profile,
-            CueProfile {
-                hardness: 5,
-                tip: TipHardness::Soft
-            }
-        );
+        assert_eq!(pending.profile, CueProfile::new(5, TipHardness::Soft));
         // Force a settings change in the gap before the first fixed step.
         p.equip(CueKind::Break, 9, TipHardness::Hard);
         p.app
@@ -2891,11 +2900,21 @@ mod tests {
     }
 
     #[test]
-    fn only_breaks_gain_from_long_draws_and_table_limits_still_work() {
+    fn snooker_loading_saturates_before_long_break_draws_and_limits_still_work() {
         let strike = |cue: CueKind, pull: f32, hand_speed: f32, fps: f32, cloth_limit: f32| {
             let limit = CueSpeeds::default().limit(cue, cloth_limit);
             let dt = 1. / fps;
-            let mut stroke = Stroke::default();
+            let mut stroke = if cue == CueKind::Snooker {
+                Stroke::manual(
+                    Aim {
+                        natural_cps: 1000.,
+                        ..default()
+                    },
+                    0.004,
+                )
+            } else {
+                Stroke::default()
+            };
             assert!(stroke.advance(pull, dt, cue, 1.).is_none());
             let distance = stroke.withdrawal();
             let speed = (0..500)
@@ -2915,7 +2934,7 @@ mod tests {
                 // The 40-count push lasts only 50 ms, so its filtered rate
                 // is 795.37 ct/s. Longer test gestures use the full window.
                 let [light, natural, firm] = if cue == CueKind::Snooker {
-                    [0.898889, 1.194, 4.545]
+                    [0.905354, 1.2062222, 4.59]
                 } else {
                     [0.905068, 1.2, 4.5]
                 };

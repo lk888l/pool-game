@@ -28,3 +28,5 @@ python tools/audio_qa/measure.py --output target/audio-qa/bank.csv
 生成脚本需要 Python 3.10+ 和 NumPy。本次用 NumPy 2.2.6 验证了字节一致性。省略 `--output` 时，生成脚本会直接写入本目录。
 
 [采样库](../../crates/billiards-desktop/src/strike_audio/bank.rs)按出杆速度或实际法向冲量在相邻力度层之间插值，校正叠加能量后再施加力度曲线，并按相机位置计算声像和距离衰减。每杆轮换变体，同一杆内的接触根据球号和首次接触时刻选取变体，回放沿用该杆的选择。[混音器](../../crates/billiards-desktop/src/strike_audio/mixer.rs)统一处理短混响和峰值限制。
+
+斯诺克杆手动压杆时，采样库会略微减弱皮头的高频短响，在同一个声部中叠加白蜡木回响。启动时预先计算两组阻尼振动，出杆时按杆身硬弹、实际下弯量和释放程度混合。回放沿用触球时的参数和采样变体。压杆关闭、定速试杆和其他球杆都沿用原采样。

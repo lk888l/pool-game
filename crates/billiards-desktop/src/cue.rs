@@ -1,8 +1,10 @@
 //! Complete cues, in metres, with +Y pointing at the chalked face.
 //! The rounded crown is tangent to the selected point in the shaft's frame.
+mod bending;
 pub(crate) mod clearance;
 mod snooker;
 mod styles;
+pub(crate) use bending::ShaftBend;
 
 use crate::{
     chalk::{Chalk, Face},
@@ -20,6 +22,8 @@ use bevy::{
 use billiards_domain::CueTipOffset;
 use std::collections::HashMap;
 
+const BRIDGE_DISTANCE_M: f32 = 0.25;
+
 /// Horizontal shaft direction before squirt. The camera stays on `aim`.
 pub(crate) fn shaft_direction(
     aim: Vec3,
@@ -28,7 +32,6 @@ pub(crate) fn shaft_direction(
     kind: CueKind,
     mode: SideSpinMode,
 ) -> Vec3 {
-    const BRIDGE_DISTANCE_M: f32 = 0.25;
     if mode == SideSpinMode::Parallel || side == 0. {
         return aim;
     }
@@ -76,6 +79,12 @@ impl CueLine {
     pub(crate) fn apex(&self, advance: f32) -> Vec3 {
         self.crown + self.axis * (self.kind.crown_radius() + advance)
     }
+
+    /// Distance from the apex at impact to the virtual bridge plane.
+    fn bridge_depth(&self) -> f32 {
+        let run = self.axis.xz().length();
+        (BRIDGE_DISTANCE_M + self.apex(0.).xz().dot(self.axis.xz()) / run) / run
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -103,6 +112,57 @@ struct Section {
     radius: f32,
     bottom: f32,
     finish: Finish,
+}
+
+impl Section {
+    // The ash and the inlaid butt share a finish. Only the taper between
+    // the brass ferrule and the splice can flex, both here and in clearance.
+    fn is_snooker_shaft(self, kind: CueKind) -> bool {
+        kind == CueKind::Snooker
+            && self.start == snooker::FERRULE_END
+            && self.end == snooker::BUTT_START
+    }
+
+    fn mesh(self, kind: CueKind, artwork: Option<TextureSpan>) -> Mesh {
+        const SIDES: u32 = 48;
+        let segments = if self.is_snooker_shaft(kind) {
+            bending::RINGS
+        } else {
+            1
+        };
+        let mut mesh = ConicalFrustum {
+            radius_top: self.radius,
+            radius_bottom: self.bottom,
+            height: self.end - self.start,
+        }
+        .mesh()
+        .resolution(SIDES)
+        .segments(segments)
+        .build();
+        if self.finish == Finish::Chalk {
+            // All six rings and the small disc closing the apex share one
+            // projection. Frustum cap UVs would repeat the entire texture.
+            let diameter = kind.tip_mm() * 0.001;
+            let uvs: Vec<_> = crown_vertices(&mesh)
+                .iter()
+                .map(|&[x, _, z]| [0.5 + x / diameter, 0.5 - z / diameter])
+                .collect();
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+            // Include the vertex-colour pipeline in the initial GPU warmup.
+            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[1.0; 4]; mesh.count_vertices()]);
+        } else if (self.finish == Finish::Graphite || artwork.is_some())
+            && let Some(VertexAttributeValues::Float32x2(uvs)) =
+                mesh.attribute_mut(Mesh::ATTRIBUTE_UV_0)
+        {
+            // Remap every side ring, leaving the two cap projections alone.
+            let side_vertices = ((segments + 1) * (SIDES + 1)) as usize;
+            for [_, v] in &mut uvs[..side_vertices] {
+                let depth = self.end - *v * (self.end - self.start);
+                *v = artwork.map_or_else(|| 1. - depth / 0.29, |span| span.v(depth));
+            }
+        }
+        mesh.with_generated_tangents().expect("cue tangents")
+    }
 }
 
 fn sections(kind: CueKind) -> Vec<Section> {
@@ -429,15 +489,14 @@ pub fn spawn(
         let mut crown = Vec::new();
         let profile = sections(kind);
         let mut artwork = HashMap::new();
-        const SIDES: u32 = 48;
-        for &Section {
-            start: position,
-            end,
-            radius,
-            bottom,
-            finish,
-        } in &profile
-        {
+        for &section in &profile {
+            let Section {
+                start: position,
+                end,
+                radius,
+                bottom,
+                finish,
+            } = section;
             let base = match finish {
                 Finish::Copper => &copper,
                 Finish::Brass => &palette.brass,
@@ -469,42 +528,15 @@ pub fn spawn(
                 [position, end, radius, bottom],
                 tint.extend(coat.metallic).to_array(),
             ]);
-            let mut piece = ConicalFrustum {
-                radius_top: radius,
-                radius_bottom: bottom,
-                height: end - position,
-            }
-            .mesh()
-            .resolution(SIDES)
-            .build();
-            if finish == Finish::Chalk {
-                // All six rings and the small disc closing the apex share one
-                // projection. Frustum cap UVs would repeat the entire texture.
-                let uvs: Vec<_> = crown_vertices(&piece)
-                    .iter()
-                    .map(|&[x, _, z]| [0.5 + x / (2. * tip), 0.5 - z / (2. * tip)])
-                    .collect();
-                piece.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
-                // Include the vertex-colour pipeline in the initial GPU warmup.
-                piece.insert_attribute(
-                    Mesh::ATTRIBUTE_COLOR,
-                    vec![[1.0; 4]; piece.count_vertices()],
-                );
-            } else if (finish == Finish::Graphite || art.is_some())
-                && let Some(VertexAttributeValues::Float32x2(uvs)) =
-                    piece.attribute_mut(Mesh::ATTRIBUTE_UV_0)
-            {
-                // Only remap the sides. The stock graphite repeats every 29 cm.
-                for [_, v] in uvs.iter_mut().take(2 * (SIDES as usize + 1)) {
-                    let depth = end - *v * (end - position);
-                    *v = art.map_or_else(|| 1. - depth / 0.29, |a| a.span.v(depth));
-                }
-            }
-            let mesh = meshes.add(piece.with_generated_tangents().expect("cue tangents"));
+            let piece = section.mesh(kind, art.map(|a| a.span));
+            let flexible = section
+                .is_snooker_shaft(kind)
+                .then(|| bending::AshMesh::new(&piece));
+            let mesh = meshes.add(piece);
             if finish == Finish::Chalk {
                 crown.push(mesh.clone());
             }
-            commands.spawn((
+            let mut entity = commands.spawn((
                 ChildOf(cue),
                 Span {
                     start: position,
@@ -514,6 +546,9 @@ pub fn spawn(
                 MeshMaterial3d(material.clone()),
                 Transform::from_xyz(0., -(position + end) * 0.5, 0.),
             ));
+            if let Some(flexible) = flexible {
+                entity.insert(flexible);
+            }
         }
         commands
             .entity(cue)
@@ -552,11 +587,22 @@ type SectionFilter = (
 
 pub fn clip_near_eye(
     eye: Single<&Transform, With<Camera3d>>,
-    cue: Single<&Transform, With<crate::scene::Cue>>,
-    mut pieces: Query<(&Span, &mut Transform, &mut Visibility), SectionFilter>,
+    cue: Single<(&Transform, &ShaftBend), With<crate::scene::Cue>>,
+    mut pieces: Query<
+        (
+            &Span,
+            &mut Transform,
+            &mut Visibility,
+            &Mesh3d,
+            Option<&mut bending::AshMesh>,
+        ),
+        SectionFilter,
+    >,
+    mut meshes: ResMut<Assets<Mesh>>,
 ) {
-    let reach = visible_length(eye.translation, &cue);
-    for (span, mut transform, mut visibility) in &mut pieces {
+    let (cue, bend) = cue.into_inner();
+    let reach = visible_length(eye.translation, cue);
+    for (span, mut transform, mut visibility, mesh, ash) in &mut pieces {
         let length = (reach - span.start).min(span.length);
         if length <= 0. {
             visibility.set_if_neq(Visibility::Hidden);
@@ -565,6 +611,9 @@ pub fn clip_near_eye(
         visibility.set_if_neq(Visibility::Inherited);
         let mut pose = Transform::from_xyz(0., -span.start - 0.5 * length, 0.);
         pose.scale.y = length / span.length;
+        if let Some(mut ash) = ash {
+            ash.update(&mut meshes, mesh, span, pose.scale.y, *bend);
+        }
         transform.set_if_neq(pose);
     }
 }
@@ -668,9 +717,17 @@ mod tests {
 
     #[test]
     fn all_tapers_fit_the_shader_shadow_and_reflection_bound() {
+        use crate::table_light::{BENT_SHAFT_SECTIONS, MAX_SECTIONS};
+
         for kind in CueKind::ALL {
             let profile = sections(kind);
-            assert!(profile.len() <= 24, "{kind:?} exceeds the light buffer");
+            let flexible = profile.iter().filter(|s| s.is_snooker_shaft(kind)).count();
+            assert_eq!(flexible, usize::from(kind == CueKind::Snooker));
+            let count = profile.len() + flexible * (BENT_SHAFT_SECTIONS - 1);
+            assert!(
+                count <= MAX_SECTIONS,
+                "{kind:?} needs {count} light sections"
+            );
             for s in profile {
                 assert!(s.end > s.start);
                 assert!(s.radius.max(s.bottom) <= 0.016);
