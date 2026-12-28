@@ -1,4 +1,4 @@
-//! Numbered-ball openings for the free-play table. Rows run from head to foot.
+//! Numbered-ball openings and practice layouts for the free-play table.
 use billiards_domain::{BallRole, BallSpec, Point, PracticeSpec, Setup, TableSpec};
 use fastrand::Rng;
 
@@ -8,13 +8,26 @@ pub enum Rack {
     Nine,
     Six,
     Four,
+    SnakeHorizontal,
+    SnakeVertical,
 }
 
 impl Rack {
-    pub const ALL: [Self; 4] = [Self::ChineseEight, Self::Nine, Self::Six, Self::Four];
+    pub const ALL: [Self; 6] = [
+        Self::ChineseEight,
+        Self::Nine,
+        Self::Six,
+        Self::Four,
+        Self::SnakeHorizontal,
+        Self::SnakeVertical,
+    ];
 
-    /// Nominal positions and miniature menu diagrams. Chinese eight shuffles
-    /// the numbers on these spots every time a new rack is requested.
+    pub fn is_practice(self) -> bool {
+        matches!(self, Self::SnakeHorizontal | Self::SnakeVertical)
+    }
+
+    /// Rows run left to right in the overview, with each row numbered top to
+    /// bottom. Chinese eight shuffles the numbers on these spots at each break.
     pub fn rows(self) -> &'static [&'static [u8]] {
         match self {
             Self::ChineseEight => &[
@@ -27,6 +40,24 @@ impl Rack {
             Self::Nine => &[&[1], &[3, 7], &[5, 9, 4], &[8, 6], &[2]],
             Self::Six => &[&[1], &[2, 3], &[4, 6, 5]],
             Self::Four => &[&[1], &[2, 3], &[4]],
+            Self::SnakeHorizontal => &[
+                &[1],
+                &[2],
+                &[3],
+                &[4],
+                &[5],
+                &[6],
+                &[7],
+                &[8],
+                &[9],
+                &[10],
+                &[11],
+                &[12],
+                &[13],
+                &[14],
+                &[15],
+            ],
+            Self::SnakeVertical => &[&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]],
         }
     }
 
@@ -50,7 +81,7 @@ impl Rack {
         2. * table.ball_radius_m + 0.000002
     }
 
-    fn tight(self, base: &PracticeSpec, table: &TableSpec) -> PracticeSpec {
+    fn layout(self, base: &PracticeSpec, table: &TableSpec) -> PracticeSpec {
         let mut practice = base.clone();
         let foot = table.length_m * 0.25;
         let spacing = Self::pitch(table);
@@ -65,15 +96,28 @@ impl Rack {
         for (i, row) in self.rows().iter().enumerate() {
             let middle = (row.len() - 1) as f32 * 0.5;
             for (j, number) in row.iter().enumerate() {
-                practice.balls.push(BallSpec {
-                    id: number.to_string(),
-                    role: BallRole::Object,
-                    position: Point::new(
+                let position = match self {
+                    Self::SnakeHorizontal => Point::new((i as f32 - 7.) * table.length_m / 16., 0.),
+                    Self::SnakeVertical => Point::new(0., (j as f32 - 7.) * table.width_m / 16.),
+                    _ => Point::new(
                         round_m(foot + i as f32 * step),
                         round_m((j as f32 - middle) * spacing),
                     ),
+                };
+                practice.balls.push(BallSpec {
+                    id: number.to_string(),
+                    role: BallRole::Object,
+                    position,
                 });
             }
+        }
+        if self.is_practice() {
+            // Pocket 0 is the upper-left corner (-X, -Z) in the overview.
+            let [a, b] = table.geometry().pockets[0].mouth;
+            let first = practice.balls[1].position;
+            let line = (a + b) * 0.5 - first;
+            practice.aim = line * (1. / line.length());
+            practice.balls[0].position = first - practice.aim * (table.width_m * 0.25);
         }
         practice
     }
@@ -91,7 +135,7 @@ impl RackState {
     fn preset(rack: Rack) -> Self {
         Self {
             selected: Some(rack),
-            paper: (rack != Rack::Four).then_some(rack),
+            paper: matches!(rack, Rack::ChineseEight | Rack::Nine | Rack::Six).then_some(rack),
             removed: false,
         }
     }
@@ -117,7 +161,7 @@ impl RackBuilder {
         // Only replace the authored standard opening. Preserve custom drills,
         // including a full set scattered over the table.
         if let Some(rack) = selected
-            && setup.practice == rack.tight(&setup.practice, &setup.table)
+            && setup.practice == rack.layout(&setup.practice, &setup.table)
             && let Some(state) = self.arrange(rack, setup)
         {
             return state;
@@ -130,7 +174,7 @@ impl RackBuilder {
     }
 
     pub fn arrange(&mut self, rack: Rack, setup: &mut Setup) -> Option<RackState> {
-        let mut practice = rack.tight(&setup.practice, &setup.table);
+        let mut practice = rack.layout(&setup.practice, &setup.table);
         if rack == Rack::ChineseEight {
             let objects = &mut practice.balls[1..];
             for (ball, number) in objects.iter_mut().zip(chinese_numbers(&mut self.rng)) {
@@ -323,6 +367,29 @@ mod tests {
             assert_ne!(last, Some(gaps));
             last = Some(gaps);
         }
+    }
+
+    #[test]
+    fn snake_spacing_scales_with_the_table_and_an_invalid_layout_is_not_committed() {
+        let mut setup = free();
+        let mut racks = RackBuilder::new(42);
+        setup.table.length_m = 2.8;
+        setup.table.width_m = 1.4;
+        for (rack, first) in [
+            (Rack::SnakeHorizontal, Point::new(-1.225, 0.)),
+            (Rack::SnakeVertical, Point::new(0., -0.6125)),
+        ] {
+            racks.arrange(rack, &mut setup).unwrap();
+            let practice = &setup.practice;
+            assert!((practice.balls[1].position - first).length() < 1e-6);
+            assert!(((practice.cue_ball().position - first).length() - 0.35).abs() < 1e-6);
+        }
+        // With less than a ball diameter per interval, only the long line fits.
+        setup.table.width_m = 0.85;
+        racks.arrange(Rack::SnakeHorizontal, &mut setup).unwrap();
+        let before = setup.practice.clone();
+        assert!(racks.arrange(Rack::SnakeVertical, &mut setup).is_none());
+        assert_eq!(setup.practice, before);
     }
 
     #[test]

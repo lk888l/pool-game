@@ -24,8 +24,9 @@ struct TableLight {
     shelf: vec4<f32>,      // corner and middle shelf half-width and sag
     frame: vec4<f32>,      // outer half-extents and radii of the two slate arcs
     paper: vec4<f32>,      // apex x, pitch (zero when absent), last row, widest half-row
+    bend: vec4<f32>,       // signed downward deflection, support, peak, splice in metres
     tiles: array<u32, 512>,
-    pieces: array<CueSection, 24>,
+    pieces: array<CueSection, 32>,
     balls: array<Ball>,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(106)
@@ -140,6 +141,20 @@ fn canopy(p: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
         energy += strip_response(strip_delta(p,rect),normal,rect).x;
     }
     return scene.lamp.rgb * energy;
+}
+
+// Same cubic spans as ShaftBend::at. Local down stays normal to the shaft.
+fn cue_down() -> vec3<f32> {
+    return normalize(scene.axis.xyz*scene.axis.y-vec3<f32>(0.,1.,0.));
+}
+
+fn cue_bend(depth: f32) -> vec2<f32> {
+    let b = scene.bend;
+    if b.x == 0. || depth <= b.y || depth >= b.w { return vec2<f32>(0.); }
+    let base = select(b.w,b.y,depth<b.z);
+    let width = b.z-base;
+    let t = (depth-base)/width;
+    return b.x*vec2<f32>(t*t*(3.-2.*t),6.*t*(1.-t)/width);
 }
 
 fn cue_radius(t: f32) -> f32 {

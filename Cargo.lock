@@ -1707,6 +1707,7 @@ dependencies = [
  "billiards-domain",
  "billiards-game",
  "billiards-sim",
+ "crossbeam-queue",
  "earcutr",
  "ron",
  "serde",

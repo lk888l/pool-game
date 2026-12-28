@@ -25,7 +25,8 @@ fn flight_review(
     mut replay: ResMut<crate::replay::Replay>,
     mut commands: Commands,
     mut exit: MessageWriter<AppExit>,
-    banks: (
+    #[cfg(feature = "review-sampled")] bank: Res<crate::strike_audio::Bank>,
+    #[cfg(not(feature = "review-sampled"))] banks: (
         Res<crate::strike_audio::StrikeBank>,
         Res<crate::strike_audio::TableBank>,
     ),
@@ -59,7 +60,8 @@ fn flight_review(
                 settings.cycle_cue();
             }
             if take < 2 {
-                let separation = if take == 0 { 0.20 } else { 0.15 };
+                // Same clear / rising contact pair as the simulator's flight tests.
+                let separation = if take == 0 { 0.28 } else { 0.15 };
                 let at = sim.balls["cue"].position + Point::new(separation, 0.);
                 assert!(session.place_ball(&mut sim, "1", at));
             } else if take >= 3 {
@@ -135,15 +137,40 @@ fn flight_review(
             let report = session.last_report().unwrap();
             assert_eq!(clip.contacts, report.impacts);
             assert_eq!(clip.launch_speed_mps, report.launch_speed_mps);
+            // Unlike the two manually placed jump targets, the rack apex
+            // has a shuffled number on the Chinese table.
+            let target = if take == 2 {
+                session.setup().practice.balls[1].id.as_str()
+            } else {
+                "1"
+            };
             let front = clip.contacts.iter().find(|hit| {
                 hit.ball == "cue"
                     && hit.time_secs() < 0.20
-                    && matches!(&hit.kind, ImpactKind::Ball(id) if id == "1")
+                    && matches!(&hit.kind, ImpactKind::Ball(id) if id == target)
             });
             match take {
-                0 => assert!(front.is_none() && report.cue_peak_m >= 0.092),
+                0 => {
+                    let setup = session.setup();
+                    let v = billiards_sim::launch_velocity(
+                        clip.impact.shot,
+                        setup.table.ball_radius_m,
+                        &setup.cloth,
+                    )
+                    .unwrap();
+                    let peak = v.linear.y.powi(2) / (2. * billiards_sim::GRAVITY);
+                    assert!(front.is_none() && peak > 2. * setup.table.ball_radius_m);
+                    assert!((report.cue_peak_m - peak).abs() < 0.0001);
+                }
                 1 => assert!(front.is_some_and(|hit| hit.incoming.y > 0.)),
-                2 => assert!(front.is_some_and(|hit| hit.outgoing.y > 0.7 && hit.outgoing.x < 0.)),
+                2 => assert!(
+                    front.is_some_and(|hit| {
+                        // A backward rebound with at least 3 mm of lift.
+                        hit.outgoing.x < 0.
+                            && hit.outgoing.y > (2. * billiards_sim::GRAVITY * 0.003).sqrt()
+                    }),
+                    "apex {target}, first hit {front:?}"
+                ),
                 3 => {
                     assert!(clip.contacts.iter().any(|hit| {
                         hit.ball == "cue" && hit.kind == ImpactKind::Jaw && hit.outgoing.y > 1.
@@ -159,13 +186,40 @@ fn flight_review(
                 }
                 _ => unreachable!(),
             }
+            #[cfg(not(feature = "review-sampled"))]
             let mut pcm = vec![0_f32; FLIGHT_FRAMES * 1600];
             let mut samples = String::from("frame,shot_s,x,z,height_mm\n");
             let start = flight_sample(take, 0);
+            #[cfg(feature = "review-sampled")]
+            let pcm: Vec<f32> = {
+                let mut mix = crate::strike_audio::Mixer::default();
+                let step = flight_sample(take, 1) - start;
+                let sample = |time: f64| ((time - start) / step * 1600.).round() as u64;
+                if start <= 0. {
+                    mix.schedule(
+                        sample(0.),
+                        bank.cue(clip.impact, clip.audio_take, default(), clip.anchor),
+                    );
+                }
+                for hit in &clip.contacts {
+                    let t = hit.time_secs();
+                    if t >= start
+                        && t < flight_sample(take, FLIGHT_FRAMES)
+                        && let Some(voice) = bank.contact(hit, clip.audio_take, default())
+                    {
+                        mix.schedule(sample(t), voice);
+                    }
+                }
+                (0..FLIGHT_FRAMES * 1600)
+                    .map(|_| {
+                        let lr = mix.next(&bank);
+                        (lr.x + lr.y) * 0.5 * 0.7
+                    })
+                    .collect()
+            };
             let r = session.setup().table.ball_radius_m;
             for f in 0..FLIGHT_FRAMES {
                 let t = flight_sample(take, f);
-                let next = flight_sample(take, f + 1);
                 if let Some(b) = clip.pose("cue", clip.strike_time() + t) {
                     samples.push_str(&format!(
                         "{f},{t:.7},{:.6},{:.6},{:.4}\n",
@@ -174,20 +228,24 @@ fn flight_review(
                         (b.position.y - r) * 1000.
                     ));
                 }
-                let mut add = |sound: crate::strike_audio::StrikeSound| {
-                    for (a, b) in pcm[1600 * f..].iter_mut().zip(sound.decoder()) {
-                        *a += b * 0.7;
+                #[cfg(not(feature = "review-sampled"))]
+                {
+                    let next = flight_sample(take, f + 1);
+                    let mut add = |sound: crate::strike_audio::StrikeSound| {
+                        for (a, b) in pcm[1600 * f..].iter_mut().zip(sound.decoder()) {
+                            *a += b * 0.7;
+                        }
+                    };
+                    if start <= 0. && t <= 0. && next > 0. {
+                        add(banks.0.sound(clip.impact));
                     }
-                };
-                if start <= 0. && t <= 0. && next > 0. {
-                    add(banks.0.sound(clip.impact));
-                }
-                if let Some(sound) = banks.1.sound(
-                    clip.contacts
-                        .iter()
-                        .filter(|e| t <= e.time_secs() && e.time_secs() < next),
-                ) {
-                    add(sound);
+                    if let Some(sound) = banks.1.sound(
+                        clip.contacts
+                            .iter()
+                            .filter(|e| t <= e.time_secs() && e.time_secs() < next),
+                    ) {
+                        add(sound);
+                    }
                 }
             }
             assert!(pcm.iter().all(|x| x.is_finite() && x.abs() <= 1.));

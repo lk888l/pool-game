@@ -19,6 +19,7 @@ bevy_rapier3d.workspace = true
 billiards-domain.workspace = true
 billiards-game.workspace = true
 billiards-sim.workspace = true
+crossbeam-queue = "0.3"
 earcutr = "0.5"
 ron.workspace = true
 serde.workspace = true

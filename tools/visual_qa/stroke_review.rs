@@ -148,20 +148,28 @@ fn delivery_measurements(
     }
 }
 
-#[cfg(feature = "review-flight")]
+#[cfg(all(feature = "review-flight", not(feature = "review-sampled")))]
 type VoiceFilter = (
     Added<AudioPlayer<crate::strike_audio::StrikeSound>>,
     With<crate::strike_audio::CueVoice>,
 );
-#[cfg(all(feature = "review-delivery",not(feature = "review-flight")))]
+#[cfg(all(
+    feature = "review-delivery",
+    not(feature = "review-flight"),
+    not(feature = "review-sampled")
+))]
 type VoiceFilter = Added<AudioPlayer<crate::strike_audio::StrikeSound>>;
 
 // Capture the same PCM passed to Bevy. The review process itself is muted.
 #[cfg(feature = "review-delivery")]
 fn capture_impact(
     review: Res<Review>,
-    sounds: Res<Assets<crate::strike_audio::StrikeSound>>,
-    players: Query<
+    #[cfg(feature = "review-sampled")] mut strikes: MessageReader<crate::impact::CueImpact>,
+    #[cfg(feature = "review-sampled")] bank: Res<crate::strike_audio::Bank>,
+    #[cfg(feature = "review-sampled")] replay: Res<crate::replay::Replay>,
+    #[cfg(feature = "review-sampled")] settings: Res<crate::settings::Settings>,
+    #[cfg(not(feature = "review-sampled"))] sounds: Res<Assets<crate::strike_audio::StrikeSound>>,
+    #[cfg(not(feature = "review-sampled"))] players: Query<
         (
             &AudioPlayer<crate::strike_audio::StrikeSound>,
             &PlaybackSettings,
@@ -169,7 +177,7 @@ fn capture_impact(
         VoiceFilter,
     >,
 ) {
-    for (source, settings) in &players {
+    let save = |pcm: Vec<u8>| {
         assert_ne!(review.mode, "dry-run");
         if matches!(review.mode.as_str(), "delivery" | "profiles") {
             let idx = review.snapshots - 1;
@@ -183,13 +191,43 @@ fn capture_impact(
                 .output
                 .join(format!("{prefix}-{}.f32le", idx / frames));
             assert!(!path.exists(), "duplicate impact");
-            let pcm: Vec<u8> = sounds
+            fs::write(path, pcm).unwrap();
+        }
+    };
+    #[cfg(not(feature = "review-sampled"))]
+    for (source, settings) in &players {
+        save(
+            sounds
                 .get(&source.0)
                 .unwrap()
                 .decoder()
                 .flat_map(|sample| (sample * settings.volume.to_linear()).to_le_bytes())
-                .collect();
-            fs::write(path, pcm).unwrap();
+                .collect(),
+        );
+    }
+    #[cfg(feature = "review-sampled")]
+    for &strike in strikes.read() {
+        let volume = settings.aim().strike_volume;
+        if volume > 0. {
+            let take = replay
+                .active()
+                .map(|(clip, _)| clip)
+                .or(replay.clip.as_ref())
+                .unwrap()
+                .audio_take;
+            let mut mix = crate::strike_audio::Mixer::default();
+            mix.schedule(0, bank.cue(strike, take, default(), Vec3::ZERO));
+            save(
+                (0..5280)
+                    .flat_map(|i| {
+                        let lr = mix.next(&bank);
+                        // Only the 110 ms review excerpt ends here. Fade
+                        // the last 12 ms of room tail into the video edit.
+                        let fade = ((5279 - i) as f32 / 576.).min(1.);
+                        ((lr.x + lr.y) * 0.5 * volume * fade).to_le_bytes()
+                    })
+                    .collect(),
+            );
         }
     }
 }
@@ -215,7 +253,7 @@ fn profile_review(
 ) {
     use crate::{
         panel::Action,
-        settings::{CueKind, CueProfile, TipHardness},
+        settings::{CueKind, TipHardness},
     };
     use KeyCode::*;
     if review.mode != "profiles" || !review.full_size || review.elapsed < 8. {
@@ -230,10 +268,9 @@ fn profile_review(
         }
         return;
     }
-    let profile = CueProfile {
-        hardness: 5 + (take / 3) as u8,
-        tip: TipHardness::ALL[take % 3],
-    };
+    let mut profile = CueKind::Chinese.default_profile();
+    profile.hardness = 5 + (take / 3) as u8;
+    profile.tip = TipHardness::ALL[take % 3];
     if !(21..=43).contains(&i) {
         keys.reset_all();
     }

@@ -3,7 +3,10 @@
 use bevy::prelude::Message;
 use billiards_domain::ShotCommand;
 
-use crate::settings::{CueKind, CueProfile, TipHardness};
+use crate::{
+    flex::SnookerFlex,
+    settings::{CueKind, CueProfile, TipHardness},
+};
 
 impl TipHardness {
     fn efficiency(self) -> f64 {
@@ -62,6 +65,7 @@ pub struct CueImpact {
     pub shot: ShotCommand,
     pub cue: CueKind,
     pub profile: CueProfile,
+    pub flex: SnookerFlex,
     pub transfer_ratio: f32,
     pub impulse_ns: f32,
     pub residual_cue_mps: f32,
@@ -85,6 +89,7 @@ impl CueImpact {
             shot,
             cue,
             profile,
+            flex: SnookerFlex::default(),
             transfer_ratio,
             impulse_ns,
             residual_cue_mps: (incident - impulse_ns / cue.mass_kg()).max(0.),
@@ -99,5 +104,10 @@ impl CueImpact {
     pub fn vibration_strength(self) -> f32 {
         let force = self.mean_force_n();
         (force / (force + 220.)).sqrt() * (1. - 0.55 * self.profile.stiffness())
+    }
+
+    pub fn bend_m(self, elapsed: f64) -> f32 {
+        self.flex
+            .ring_m(elapsed, self.profile.stiffness(), self.mean_force_n())
     }
 }

@@ -24,6 +24,9 @@ include!("flight_review.rs");
 #[cfg(feature = "review-clearance")]
 include!("clearance_review.rs");
 
+#[cfg(feature = "review-flex")]
+include!("flex_review.rs");
+
 const PROFILE_FRAMES: usize = 84;
 
 pub struct VisualReview;
@@ -39,6 +42,8 @@ impl Plugin for VisualReview {
                     input,
                     #[cfg(feature = "review-clearance")]
                     clearance_review,
+                    #[cfg(feature = "review-flex")]
+                    flex_review,
                     #[cfg(feature = "review-flight")]
                     flight_review,
                     free_play,
@@ -100,7 +105,7 @@ impl Plugin for VisualReview {
         let view = view.before(crate::cue::clip_near_eye);
         app.add_systems(Update, view);
         let review = app.world().resource::<Review>();
-        if review.is_break() || matches!(review.mode.as_str(), "motion" | "shots" | "replay") {
+        if review.is_break() || matches!(review.mode.as_str(), "motion" | "shots" | "replay" | "flex") {
             app.add_systems(
                 bevy::app::RunFixedMainLoop,
                 align_capture_clock.in_set(bevy::app::RunFixedMainLoopSystems::AfterFixedMainLoop),
@@ -122,6 +127,14 @@ impl Plugin for VisualReview {
                 clearance_camera
                     .after(review_view)
                     .before(crate::cue::clip_near_eye),
+            );
+        }
+        #[cfg(feature = "review-flex")]
+        if app.world().resource::<Review>().mode == "flex" {
+            app.add_systems(Last, flex_audio);
+            app.add_systems(
+                Update,
+                flex_camera.after(review_view).before(crate::cue::clip_near_eye),
             );
         }
         if app.world().resource::<Review>().mode == "views" {
@@ -670,8 +683,39 @@ fn rack_review(
                 }
             }
         }
+        #[cfg(feature = "review-snakes")]
+        67 => keys.press(KeyP),
+        #[cfg(feature = "review-snakes")]
+        68..=73 => {
+            let (rack, name) = if i < 71 {
+                (Rack::SnakeHorizontal, "snake-horizontal")
+            } else {
+                (Rack::SnakeVertical, "snake-vertical")
+            };
+            assert!(controls.overhead() && controls.practice_racks);
+            match (i - 68) % 3 {
+                0 => {
+                    let (_, rect) = menu.iter().find(|(b, _)| b.0 == rack).unwrap();
+                    window.set_cursor_position(Some(rect.translation));
+                    buttons.press(MouseButton::Left);
+                }
+                1 => {
+                    assert_eq!(session.current_rack(), Some(rack));
+                    assert_eq!(session.rack_template(), None);
+                    assert_eq!(sim.balls.len(), 16);
+                    assert_eq!(sim.balls["8"].position, Point::default());
+                    assert!(controls.placement.is_none() && !sim.moving);
+                }
+                _ => capture(name),
+            }
+        }
         _ => {
-            if review.output.join("racks-no-template-four.rgba").exists() {
+            let last = if cfg!(feature = "review-snakes") {
+                "racks-snake-vertical.rgba"
+            } else {
+                "racks-no-template-four.rgba"
+            };
+            if review.output.join(last).exists() {
                 exit.write(AppExit::Success);
             }
             return;
@@ -1332,6 +1376,7 @@ fn input(
             review.mode.as_str(),
             "free"
                 | "clearance"
+                | "flex"
                 | "racks"
                 | "spin"
                 | "stroke"
@@ -1835,7 +1880,7 @@ fn review_view(
                 center + Vec3::new(-0.34, 0.24, 0.09),
                 center + Vec3::Y * 0.025,
             )),
-            49.. => Some((center + Vec3::new(-0.001, 0.38, 0.), center)),
+            49..=67 => Some((center + Vec3::new(-0.001, 0.38, 0.), center)),
             _ => None,
         }
     } else if review.mode == "contact"

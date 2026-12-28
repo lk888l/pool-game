@@ -7,15 +7,39 @@ use billiards_game::{Rack, Session, SessionPhase};
 pub struct RackButton(pub Rack);
 
 #[derive(Component)]
-pub struct RackMenu;
+pub struct RackMenu {
+    practice: bool,
+}
 
 pub(super) fn spawn(
     p: &mut ChildSpawnerCommands,
     lang: &Language,
     font: impl Fn(f32, FontWeight) -> TextFont,
 ) {
+    for practice in [false, true] {
+        spawn_page(p, lang, &font, practice);
+    }
+}
+
+fn spawn_page(
+    p: &mut ChildSpawnerCommands,
+    lang: &Language,
+    font: &impl Fn(f32, FontWeight) -> TextFont,
+    practice: bool,
+) {
+    let (title, toggle) = if practice {
+        (
+            lang.text("练球球形", "Practice"),
+            lang.text("P  普通摆球", "P  Opening racks"),
+        )
+    } else {
+        (
+            lang.text("一键摆球", "Rack"),
+            lang.text("P  练球球形", "P  Practice"),
+        )
+    };
     p.spawn((
-        RackMenu,
+        RackMenu { practice },
         Node {
             display: Display::None,
             align_items: AlignItems::Center,
@@ -27,7 +51,7 @@ pub(super) fn spawn(
     ))
     .with_children(|menu| {
         menu.spawn((
-            Text::new(lang.text("一键摆球", "Rack")),
+            Text::new(title),
             font(13., FontWeight::MEDIUM),
             TextColor(ink(222, 184, 114)),
             Node {
@@ -35,12 +59,17 @@ pub(super) fn spawn(
                 ..default()
             },
         ));
-        for rack in Rack::ALL {
+        for rack in Rack::ALL
+            .into_iter()
+            .filter(|r| r.is_practice() == practice)
+        {
             let name = match rack {
                 Rack::ChineseEight => lang.text("中式 8 球", "Chinese 8"),
                 Rack::Nine => lang.text("9 球", "9-ball"),
                 Rack::Six => lang.text("6 球", "6-ball"),
                 Rack::Four => lang.text("4 球", "4-ball"),
+                Rack::SnakeHorizontal => lang.text("1  横向蛇彩", "1  Horizontal snake"),
+                Rack::SnakeVertical => lang.text("2  纵向蛇彩", "2  Vertical snake"),
             };
             menu.spawn((
                 RackButton(rack),
@@ -58,9 +87,15 @@ pub(super) fn spawn(
                 BackgroundColor::default(),
             ))
             .with_children(|button| {
-                // The diagram faces the same direction as the rack on the cloth.
-                let rows = rack.rows();
-                let pitch = if rows.len() == 5 { 5. } else { 6. };
+                // Five markers keep a long line readable in the 24 px diagram.
+                let rows: &[&[u8]] = match rack {
+                    Rack::SnakeHorizontal => &[&[1], &[4], &[8], &[12], &[15]],
+                    Rack::SnakeVertical => &[&[1, 4, 8, 12, 15]],
+                    _ => rack.rows(),
+                };
+                let dy = if practice || rows.len() == 5 { 5. } else { 6. };
+                let dx = if practice { dy } else { dy * 0.866 };
+                let size = dy - 1.;
                 button
                     .spawn(Node {
                         width: px(24),
@@ -72,12 +107,11 @@ pub(super) fn spawn(
                             for (j, &number) in row.iter().enumerate() {
                                 let x = i as f32 - (rows.len() - 1) as f32 * 0.5;
                                 let y = j as f32 - (row.len() - 1) as f32 * 0.5;
-                                let size = pitch - 1.;
                                 icon.spawn((
                                     Node {
                                         position_type: PositionType::Absolute,
-                                        left: px(12. + x * pitch * 0.866 - size * 0.5),
-                                        top: px(13. + y * pitch - size * 0.5),
+                                        left: px(12. + x * dx - size * 0.5),
+                                        top: px(13. + y * dy - size * 0.5),
                                         width: px(size),
                                         height: px(size),
                                         border_radius: BorderRadius::MAX,
@@ -101,6 +135,15 @@ pub(super) fn spawn(
                 ));
             });
         }
+        menu.spawn((
+            Text::new(toggle),
+            font(13., FontWeight::MEDIUM),
+            TextColor(ink(122, 198, 158)),
+            Node {
+                margin: UiRect::left(px(6)),
+                ..default()
+            },
+        ));
     });
 }
 
@@ -109,7 +152,7 @@ pub fn update_racks(
     controls: Res<Controls>,
     settings: Res<Settings>,
     replay: Res<Replay>,
-    mut menu: Single<&mut Node, With<RackMenu>>,
+    mut menus: Query<(&RackMenu, &mut Node)>,
     mut buttons: Query<(
         &RackButton,
         &RelativeCursorPosition,
@@ -125,9 +168,15 @@ pub fn update_racks(
         && controls.placement.is_none()
         && replay.player.is_none()
         && settings.draft.is_none();
-    let display = if show { Display::Flex } else { Display::None };
-    if menu.display != display {
-        menu.display = display;
+    for (menu, mut node) in &mut menus {
+        let display = if show && menu.practice == controls.practice_racks {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if node.display != display {
+            node.display = display;
+        }
     }
     if !show {
         return;

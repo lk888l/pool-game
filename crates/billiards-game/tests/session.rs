@@ -1019,11 +1019,11 @@ fn opening_presets_replace_the_whole_set_and_only_shuffle_active_balls() {
             .resource_mut::<Session>()
             .set_cloth(tuned.clone())
     );
-    for (rack, widths) in [
-        (Rack::Nine, &[1, 2, 3, 2, 1][..]),
-        (Rack::Six, &[1, 2, 3]),
-        (Rack::Four, &[1, 2, 1]),
-        (Rack::ChineseEight, &[1, 2, 3, 4, 5]),
+    for (rack, widths, center) in [
+        (Rack::Nine, &[1, 2, 3, 2, 1][..], "9"),
+        (Rack::Six, &[1, 2, 3], "6"),
+        (Rack::Four, &[1, 2, 1], "4"),
+        (Rack::ChineseEight, &[1, 2, 3, 4, 5], "8"),
     ] {
         let mut session = app.world_mut().resource_mut::<Session>();
         assert!(session.rerack(rack));
@@ -1059,12 +1059,6 @@ fn opening_presets_replace_the_whole_set_and_only_shuffle_active_balls() {
             }
         }
         assert_eq!(rows, widths);
-        let center = match rack {
-            Rack::ChineseEight => "8",
-            Rack::Nine => "9",
-            Rack::Six => "6",
-            Rack::Four => "4",
-        };
         assert_eq!(sim.balls[center].position.z, 0.);
         assert!((sim.balls[center].position.x - foot - diameter * 3_f32.sqrt()).abs() < 0.0004);
         let paper = (rack != Rack::Four).then_some(rack);
@@ -1087,12 +1081,66 @@ fn opening_presets_replace_the_whole_set_and_only_shuffle_active_balls() {
     let mut session = drill.world_mut().resource_mut::<Session>();
     assert_eq!(session.current_rack(), None);
     assert!(!session.rerack(Rack::Nine));
+    assert!(!session.rerack(Rack::SnakeHorizontal));
 }
 
 #[test]
-fn full_power_breaks_hit_every_rack_and_settle_before_the_next_rerack() {
+fn snake_racks_restore_all_fifteen_balls_and_aim_through_one_at_the_upper_left_corner() {
+    let mut app = host(catalog(), TrainingRules, 4);
+    let table = app.world().resource::<Session>().setup().table.clone();
+    let [a, b] = table.geometry().pockets[0].mouth;
+    let pocket = (a + b) * 0.5;
+    assert!(pocket.x < 0. && pocket.z < 0.);
+    // Start from a subset to exercise restoring omitted numbers as well.
+    assert!(app.world_mut().resource_mut::<Session>().rerack(Rack::Four));
+    app.update();
+    for (rack, pitch) in [
+        (Rack::SnakeHorizontal, Point::new(0.15875, 0.)),
+        (Rack::SnakeVertical, Point::new(0., 0.079375)),
+    ] {
+        assert!(app.world_mut().resource_mut::<Session>().rerack(rack));
+        app.update();
+        let session = app.world().resource::<Session>();
+        let practice = session.setup().practice.clone();
+        assert_eq!(session.current_rack(), Some(rack));
+        assert_eq!(session.rack_template(), None);
+        let sim = app.world().resource::<SimState>();
+        assert_eq!(sim.balls.len(), 16);
+        assert!(sim.returns.is_empty() && !sim.moving);
+        for n in 1..=15 {
+            let id = n.to_string();
+            let at = sim.balls[&id].position;
+            assert!((at - pitch * (n as f32 - 8.)).length() < 1e-6);
+            assert!(sim.can_place(&id, at));
+        }
+        let first = sim.balls["1"].position;
+        let cue = sim.balls["cue"].position;
+        assert!(sim.can_place("cue", cue));
+        assert!((cue + practice.aim * (table.width_m / 4.) - first).length() < 1e-6);
+        assert!((first + practice.aim * (pocket - first).length() - pocket).length() < 1e-6);
+
+        shoot(&mut app, 2.);
+        assert!(!app.world_mut().resource_mut::<Session>().rerack(rack));
+        let report = finish_shot(&mut app);
+        assert!(matches!(
+            &report.facts[0].kind, FactKind::BallContact { first, second }
+            if (first == "cue" && second == "1") || (first == "1" && second == "cue")
+        ));
+        assert!(shuffle(&mut app));
+        assert!(app.world_mut().resource_mut::<Session>().rerack(rack));
+        app.update();
+        assert_eq!(app.world().resource::<Session>().setup().practice, practice);
+        let sim = app.world().resource::<SimState>();
+        for ball in &practice.balls {
+            assert_eq!(sim.balls[&ball.id].position, ball.position);
+        }
+    }
+}
+
+#[test]
+fn full_power_breaks_hit_every_opening_rack_and_settle_before_the_next_rerack() {
     let mut app = host(catalog(), TrainingRules, 8);
-    for rack in Rack::ALL {
+    for rack in Rack::ALL.into_iter().filter(|rack| !rack.is_practice()) {
         assert!(app.world_mut().resource_mut::<Session>().rerack(rack));
         app.update();
         let count = app.world().resource::<SimState>().balls.len();

@@ -87,18 +87,10 @@ impl CueKind {
 
     pub const fn default_profile(self) -> CueProfile {
         match self {
-            Self::Chinese | Self::American => CueProfile {
-                hardness: 6,
-                tip: TipHardness::Medium,
-            },
-            Self::Snooker => CueProfile {
-                hardness: 7,
-                tip: TipHardness::Medium,
-            },
-            Self::Break | Self::Jump => CueProfile {
-                hardness: 9,
-                tip: TipHardness::Hard,
-            },
+            Self::Chinese | Self::Snooker | Self::American => {
+                CueProfile::new(6, TipHardness::Medium)
+            }
+            Self::Break | Self::Jump => CueProfile::new(9, TipHardness::Hard),
         }
     }
 
@@ -134,21 +126,39 @@ impl TipHardness {
 }
 
 /// One ten-part feel scale. Flex is always the complement of stiffness.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CueProfile {
     pub hardness: u8,
     pub tip: TipHardness,
+    /// Full draw on a clear, low line. An absent setting follows shaft stiffness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bend_mm: Option<f32>,
 }
 
 impl CueProfile {
     pub const MIN: u8 = 3;
     pub const MAX: u8 = 9;
+    pub const MAX_BEND_MM: f32 = 6.;
+
+    pub const fn new(hardness: u8, tip: TipHardness) -> Self {
+        Self {
+            hardness,
+            tip,
+            bend_mm: None,
+        }
+    }
+
+    pub fn snooker_bend_mm(self) -> f32 {
+        self.bend_mm
+            .unwrap_or(f32::from(10 - self.hardness) + 0.5)
+            .clamp(0., Self::MAX_BEND_MM)
+    }
 
     #[cfg(test)]
     pub fn all() -> impl Iterator<Item = Self> {
         (Self::MIN..=Self::MAX)
-            .flat_map(|hardness| TipHardness::ALL.map(|tip| Self { hardness, tip }))
+            .flat_map(|hardness| TipHardness::ALL.map(|tip| Self::new(hardness, tip)))
     }
 
     pub fn ratio_label(self, chinese: bool) -> String {
@@ -192,9 +202,12 @@ impl CueProfiles {
     }
 
     fn valid(&self) -> bool {
-        self.0
-            .values()
-            .all(|p| (CueProfile::MIN..=CueProfile::MAX).contains(&p.hardness))
+        self.0.iter().all(|(&cue, p)| {
+            (CueProfile::MIN..=CueProfile::MAX).contains(&p.hardness)
+                && p.bend_mm.is_none_or(|mm| {
+                    cue == CueKind::Snooker && (0. ..=CueProfile::MAX_BEND_MM).contains(&mm)
+                })
+        })
     }
 }
 
@@ -229,6 +242,20 @@ pub enum SideSpinMode {
     Parallel,
 }
 
+// Some saved profiles include a plain FOV number. Retain it across edits
+// without adding a field to new profiles or changing the current camera.
+mod legacy_fov {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f32>, D::Error> {
+        f32::deserialize(d).map(Some)
+    }
+
+    pub(super) fn serialize<S: Serializer>(value: &Option<f32>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_f32(value.expect("missing FOV is skipped"))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Aim {
@@ -243,6 +270,8 @@ pub struct Aim {
     pub strike_volume: f32,
     pub squirt_scale: f32,
     pub side_spin_mode: SideSpinMode,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "legacy_fov")]
+    pub camera_fov_deg: Option<f32>,
 }
 
 impl Default for Aim {
@@ -257,6 +286,7 @@ impl Default for Aim {
             strike_volume: 0.65,
             squirt_scale: 1.0,
             side_spin_mode: SideSpinMode::default(),
+            camera_fov_deg: None,
         }
     }
 }
@@ -283,6 +313,7 @@ impl Preferences {
             && a.natural_cps > 0.
             && (0.0..=1.0).contains(&a.strike_volume)
             && (0.0..=ShotCommand::MAX_SQUIRT_SCALE).contains(&a.squirt_scale)
+            && a.camera_fov_deg.is_none_or(|deg| deg > 0. && deg < 180.)
             && self.cue_speeds_mps.valid()
             && self.cue_profiles.valid()
             && self
@@ -560,6 +591,25 @@ mod tests {
     }
 
     #[test]
+    fn legacy_camera_field_survives_a_snooker_bend_edit() {
+        let path = std::env::temp_dir().join(format!("pool-fov-{}.ron", std::process::id()));
+        fs::write(&path, "(cue: Snooker, aim: (camera_fov_deg: 20.0, stroke_scale: 0.6), cue_profiles: {Snooker: (hardness: 5, tip: Medium)})").unwrap();
+        let mut prefs = Preferences::read(&path).unwrap();
+        assert_eq!(prefs.aim.camera_fov_deg, Some(20.));
+        assert_eq!(prefs.aim.stroke_scale, 0.6);
+        assert_eq!(prefs.cue_profiles.get(prefs.cue).snooker_bend_mm(), 5.5);
+        prefs.cue_profiles.edit(prefs.cue).bend_mm = Some(2.5);
+        prefs.write(&path).unwrap();
+        assert_eq!(Preferences::read(&path).unwrap(), prefs);
+        assert!(
+            !ron::to_string(&Aim::default())
+                .unwrap()
+                .contains("camera_fov_deg")
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn player_file_round_trips_and_rejects_invalid_controls() {
         let path = std::env::temp_dir().join(format!("billiards-{}-prefs.ron", std::process::id()));
         let mut prefs = Preferences::default();
@@ -574,12 +624,12 @@ mod tests {
         assert_eq!(legacy.cue, CueKind::Snooker);
         for (cue, hardness, tip) in [
             (CueKind::Chinese, 6, TipHardness::Medium),
-            (CueKind::Snooker, 7, TipHardness::Medium),
+            (CueKind::Snooker, 6, TipHardness::Medium),
             (CueKind::American, 6, TipHardness::Medium),
             (CueKind::Break, 9, TipHardness::Hard),
             (CueKind::Jump, 9, TipHardness::Hard),
         ] {
-            assert_eq!(legacy.cue_profiles.get(cue), CueProfile { hardness, tip });
+            assert_eq!(legacy.cue_profiles.get(cue), CueProfile::new(hardness, tip));
             let expected = if cue == CueKind::Break { 12. } else { 6.5 };
             assert_eq!(legacy.cue_speeds_mps.limit(cue, 15.), expected);
         }
@@ -595,6 +645,7 @@ mod tests {
         *prefs.cue_profiles.edit(CueKind::Snooker) = CueProfile {
             hardness: 5,
             tip: TipHardness::Soft,
+            bend_mm: Some(5.1),
         };
         prefs.cue_profiles.edit(CueKind::Break).tip = TipHardness::Medium;
         prefs.write(&path).unwrap();
@@ -608,6 +659,8 @@ mod tests {
             "natural_cps: -1.",
             "strike_volume: 1.2",
             "strike_volume: -0.1",
+            "camera_fov_deg: NaN",
+            "unrecognized_setting: 20.0",
         ] {
             fs::write(&path, format!("(aim: ({invalid}))")).unwrap();
             assert!(Preferences::read(&path).is_err());
@@ -624,6 +677,21 @@ mod tests {
             .unwrap();
             assert!(Preferences::read(&path).is_err());
         }
+        for invalid in ["-0.1", "6.1", "NaN", "inf"] {
+            fs::write(
+                &path,
+                format!("(cue_profiles: {{Snooker: (hardness: 6, tip: Medium, bend_mm: Some({invalid}))}})"),
+            )
+            .unwrap();
+            assert!(Preferences::read(&path).is_err());
+        }
+        fs::write(&path, "(cue_profiles: {Snooker: (hardness: 7, tip: Hard)})").unwrap();
+        let saved = Preferences::read(&path)
+            .unwrap()
+            .cue_profiles
+            .get(CueKind::Snooker);
+        assert_eq!(saved, CueProfile::new(7, TipHardness::Hard));
+        assert_eq!(saved.snooker_bend_mm(), 3.5);
         fs::remove_file(&path).unwrap();
     }
 }

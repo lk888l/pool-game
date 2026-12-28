@@ -149,14 +149,20 @@ def prepare(source, work, binary="billiards-visual-review", *, vsync=False):
     shutil.copy2(Path(__file__).with_name("stroke_review.rs"), desktop / "src/stroke_review.rs")
     shutil.copy2(Path(__file__).with_name("flight_review.rs"), desktop / "src/flight_review.rs")
     shutil.copy2(Path(__file__).with_name("clearance_review.rs"), desktop / "src/clearance_review.rs")
+    shutil.copy2(Path(__file__).with_name("flex_review.rs"), desktop / "src/flex_review.rs")
     with (desktop / "Cargo.toml").open("a", encoding="utf-8") as manifest:
         manifest.write(f'\n[[bin]]\nname="{binary}"\npath="src/review.rs"\n')
         # The comparative view and timing passes also build pre-spin versions.
-        manifest.write('\n[features]\nreview-spin=[]\nreview-replay=[]\nreview-racks=[]\nreview-stroke=[]\nreview-delivery=[]\nreview-profiles=[]\nreview-flight=[]\nreview-clearance=[]\n')
+        manifest.write('\n[features]\nreview-spin=[]\nreview-replay=[]\nreview-racks=[]\nreview-snakes=[]\nreview-stroke=[]\nreview-delivery=[]\nreview-profiles=[]\nreview-flight=[]\nreview-clearance=[]\n')
+        manifest.write('review-sampled=[]\nreview-flex=[]\n')
         features = []
+        if (desktop / "src/strike_audio/mixer.rs").is_file():
+            features.append("review-sampled")
         controls = (desktop / "src/controls.rs").read_text(encoding="utf-8")
         if 'fn auto_adjusted(' in controls:
             features.append("review-clearance")
+        if (desktop / "src/flex.rs").is_file():
+            features.append("review-flex")
         if 'fn adjusting_angle(' in controls:
             features.append("review-flight")
         if 'fn adjusting_tip(' in controls:
@@ -171,6 +177,8 @@ def prepare(source, work, binary="billiards-visual-review", *, vsync=False):
             features.append("review-replay")
         if (desktop / "src/hud/racks.rs").is_file():
             features.append("review-racks")
+            if "SnakeHorizontal" in (desktop / "src/hud/racks.rs").read_text(encoding="utf-8"):
+                features.append("review-snakes")
         manifest.write(f'default={json.dumps(features)}\n')
     add_review_layouts(work / "assets")
 
@@ -181,6 +189,10 @@ def export_frames(output, mode, keep_native=False):
 
     if mode == "flight":
         from flight import export
+        export(output, keep_native)
+        return
+    if mode == "flex":
+        from compare_flex import export
         export(output, keep_native)
         return
     if mode == "switch":
@@ -236,6 +248,8 @@ def export_frames(output, mode, keep_native=False):
             "spin": [f"spin-{s}" for s in SPIN_VIEWS],
             "dry-run": ["dry-run-panel", "dry-run-pull", "dry-run-hit", "dry-run-result"],
         }[mode]
+        if mode == "racks" and (output / "racks-snake-vertical.rgba").exists():
+            names.extend(["racks-snake-horizontal", "racks-snake-vertical"])
         for key in names:
             raw = output / (key + ".rgba")
             open_frame(raw).save(raw.with_suffix(".png"), compress_level=2)
@@ -271,6 +285,8 @@ def clear_outputs(output, mode):
         names = [take + suffix for take, _, _ in CLIPS[mode] for suffix in ("-*.rgba", "-*.png", ".webp")]
     elif mode == "flight":
         names = ["flight-*.rgba", "flight-*.png", "flight-*.f32le", "flight-*.csv", "flight.mp4"]
+    elif mode == "flex":
+        names = ["flex-*.rgba", "flex-*.png", "flex-*.f32le", "flex*.csv", "flex.mp4", "flex-?-?.mp4"]
     elif mode == "calibrate":
         names = ["bank-*.rgba", "bank-*.png"]
     elif mode in ("free", "spin", "switch", "racks", "resize", "dry-run", "profiles", "clearance"):
@@ -381,10 +397,10 @@ def summarize(output, log, mode, *, vsync=False, cycles=1, fullscreen=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("label", choices=["before", "after", "review", "control", "feel", "physics", "free", "spin", "racks", "template", "stroke", "studio-before", "studio-after", "studio-test", "pockets", "pockets-test", "stroke-before", "stroke-after", "profiles", "flight", "clearance"])
+    parser.add_argument("label", choices=["before", "after", "review", "control", "feel", "physics", "free", "spin", "racks", "template", "stroke", "studio-before", "studio-after", "studio-test", "pockets", "pockets-test", "stroke-before", "stroke-after", "profiles", "flight", "clearance", "flex"])
     parser.add_argument(
         "--modes", nargs="+", default=MODES,
-        choices=(*MODES, "bench16", "benchplay", "break", "power", "follow", "power-slow", "follow-slow", "opening", "repeat", "calibrate", "free", "racks", "spin", "spin-demo", "stroke", "switch", "replay", "resize", "delivery", "contact", "dry-run", "profiles", "flight", "clearance"),
+        choices=(*MODES, "bench16", "benchplay", "break", "power", "follow", "power-slow", "follow-slow", "opening", "repeat", "calibrate", "free", "racks", "spin", "spin-demo", "stroke", "switch", "replay", "resize", "delivery", "contact", "dry-run", "profiles", "flight", "clearance", "flex"),
     )
     parser.add_argument("--keep-native", action="store_true", help="save unscaled, lossless PNG motion sequences")
     parser.add_argument("--quick-views", action="store_true", help="shorten pauses between stills during material development")
@@ -484,7 +500,7 @@ def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=Fal
         try:
             if monitor:
                 monitor(result)
-            result.wait(timeout=600 if mode == "flight" else 200 + 30 * (cycles - 1))
+            result.wait(timeout=600 if mode in ("flight", "flex") else 200 + 30 * (cycles - 1))
         except BaseException:
             result.kill()
             raise

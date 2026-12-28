@@ -16,6 +16,7 @@ enum Field {
     BallGrip,
     CueSpeed(CueKind),
     Shaft,
+    Bend,
     Volume,
 }
 
@@ -45,6 +46,7 @@ impl Slider {
             Field::BallGrip => d.cloth.ball_friction_scale,
             Field::CueSpeed(cue) => d.cue_speeds_mps.limit(cue, d.cloth.max_speed_mps),
             Field::Shaft => d.cue_profiles.get(d.cue).hardness as f32,
+            Field::Bend => d.cue_profiles.get(d.cue).snooker_bend_mm(),
             Field::Volume => d.aim.strike_volume,
         }
     }
@@ -81,6 +83,10 @@ impl Slider {
             }
             Field::Shaft => {
                 d.cue_profiles.edit(d.cue).hardness = rounded as u8;
+                return;
+            }
+            Field::Bend => {
+                d.cue_profiles.edit(d.cue).bend_mm = Some((rounded * 10.).round() / 10.);
                 return;
             }
             Field::Volume => {
@@ -255,18 +261,35 @@ const MOUSE_PAGE: usize = 2;
 const SIDE_SPIN_ROW: usize = PAGES[MOUSE_PAGE].len();
 const CUE_PAGE: usize = PAGES.len();
 const FEEL_PAGE: usize = CUE_PAGE + 1;
-const FEEL_SLIDERS: &[Slider] = &[Slider {
-    label: ["杆身硬弹", "Stiff / flex"],
-    min: CueProfile::MIN as f32,
-    max: CueProfile::MAX as f32,
-    step: 1.,
-    field: Field::Shaft,
-}];
+const FEEL_SLIDERS: &[Slider] = &[
+    Slider {
+        label: ["杆身硬弹", "Stiff / flex"],
+        min: CueProfile::MIN as f32,
+        max: CueProfile::MAX as f32,
+        step: 1.,
+        field: Field::Shaft,
+    },
+    Slider {
+        label: ["压杆幅度", "Cue bend"],
+        min: 0.,
+        max: CueProfile::MAX_BEND_MM,
+        step: 0.1,
+        field: Field::Bend,
+    },
+];
 
-fn sliders(page: usize, cues: &[Slider]) -> &[Slider] {
+fn feel_sliders(cue: CueKind) -> &'static [Slider] {
+    if cue == CueKind::Snooker {
+        FEEL_SLIDERS
+    } else {
+        &FEEL_SLIDERS[..1]
+    }
+}
+
+fn sliders(page: usize, cue: CueKind, cues: &[Slider]) -> &[Slider] {
     match page {
         CUE_PAGE => cues,
-        FEEL_PAGE => FEEL_SLIDERS,
+        FEEL_PAGE => feel_sliders(cue),
         _ => PAGES[page],
     }
 }
@@ -724,8 +747,18 @@ pub fn input(
         d.row = 0;
         d.dragging = None;
     }
+    let cues = cue_sliders(d.cloth.max_speed_mps);
+    let page = sliders(d.page, d.cue, &cues);
     if d.cue != previous_cue {
         d.dragging = None;
+        if d.page == FEEL_PAGE {
+            // Preserve the tip selection when the snooker-only row comes or goes.
+            d.row = if d.row == feel_sliders(previous_cue).len() {
+                page.len()
+            } else {
+                0
+            };
+        }
     }
     if d.page == CUE_PAGE && (next_page.is_some() || d.cue != previous_cue) {
         d.row = CueKind::ALL.iter().position(|&cue| cue == d.cue).unwrap();
@@ -740,7 +773,7 @@ pub fn input(
     if d.page == FEEL_PAGE {
         match clicked {
             Some(Action::Tip(tip)) => {
-                d.row = 1;
+                d.row = page.len();
                 d.dragging = None;
                 d.cue_profiles.edit(d.cue).tip = tip;
             }
@@ -750,9 +783,15 @@ pub fn input(
             }
             _ => {}
         }
+        if buttons.just_pressed(MouseButton::Right)
+            && let Some((Action::Slide(i), _)) = actions.iter().find(|(_, c)| c.cursor_over())
+            && page.get(*i).is_some_and(|s| matches!(s.field, Field::Bend))
+        {
+            d.row = *i;
+            d.dragging = None;
+            d.cue_profiles.edit(d.cue).bend_mm = None;
+        }
     }
-    let cues = cue_sliders(d.cloth.max_speed_mps);
-    let page = sliders(d.page, &cues);
     let rows = page.len() + usize::from(matches!(d.page, MOUSE_PAGE | FEEL_PAGE));
     if keys.just_pressed(KeyCode::ArrowDown) {
         d.row = (d.row + 1) % rows;
@@ -821,7 +860,7 @@ pub fn refresh(
         return;
     };
     let cues = cue_sliders(d.cloth.max_speed_mps);
-    let page = sliders(d.page, &cues);
+    let page = sliders(d.page, d.cue, &cues);
     let profile = d.cue_profiles.get(d.cue);
     let limit = d.cue_speeds_mps.limit(d.cue, d.cloth.max_speed_mps);
     let speeds = preview_speeds(d.cue, profile, limit);
@@ -871,13 +910,20 @@ pub fn refresh(
         let value = match *caption {
             Caption::Label(i) if i < page.len() => {
                 color.set_if_neq(TextColor(if d.row == i { MINT } else { PAPER }));
-                page[i].label[usize::from(!lang.chinese)].to_owned()
+                if matches!(page[i].field, Field::Bend) && profile.bend_mm.is_none() {
+                    lang.text("压杆幅度 · 自动", "Cue bend · auto").to_owned()
+                } else {
+                    page[i].label[usize::from(!lang.chinese)].to_owned()
+                }
             }
             Caption::Value(i) if i < page.len() && matches!(page[i].field, Field::Volume) => {
                 format!("{:.0}%", 100. * d.aim.strike_volume)
             }
             Caption::Value(i) if i < page.len() && matches!(page[i].field, Field::Shaft) => {
                 profile.ratio_label(lang.chinese)
+            }
+            Caption::Value(i) if i < page.len() && matches!(page[i].field, Field::Bend) => {
+                format!("{:.1} mm", page[i].value(d))
             }
             Caption::Value(i) if i < page.len() => {
                 let precision = if page[i].step < 0.001 {
@@ -901,7 +947,7 @@ pub fn refresh(
                 continue;
             }
             Caption::Tip if d.page == FEEL_PAGE => {
-                color.set_if_neq(TextColor(if d.row == 1 { MINT } else { PAPER }));
+                color.set_if_neq(TextColor(if d.row == page.len() { MINT } else { PAPER }));
                 continue;
             }
             Caption::Preview(i) if d.page == FEEL_PAGE => format!("{:.3}", speeds[i]),
@@ -910,6 +956,11 @@ pub fn refresh(
                     lang.text(
                         "开球杆按后拉至少 40 cm 计算。",
                         "Break preview assumes a draw of at least 40 cm.",
+                    )
+                } else if d.cue == CueKind::Snooker {
+                    lang.text(
+                        "预览按 S 充分后拉计算。0 关闭压杆，右键滑块恢复自动。T 定速。",
+                        "Full S stroke. 0 turns bend off. Right-click for auto. T is fixed.",
                     )
                 } else {
                     lang.text(
@@ -997,6 +1048,10 @@ mod tests {
     use billiards_game::GamePlugin;
 
     fn click(app: &mut App, action: Action, x: f32) {
+        click_with(app, action, x, MouseButton::Left);
+    }
+
+    fn click_with(app: &mut App, action: Action, x: f32, button: MouseButton) {
         let target = app
             .world_mut()
             .spawn((
@@ -1009,7 +1064,7 @@ mod tests {
             .id();
         app.world_mut()
             .resource_mut::<ButtonInput<MouseButton>>()
-            .press(MouseButton::Left);
+            .press(button);
         app.update();
         app.world_mut()
             .resource_mut::<ButtonInput<MouseButton>>()
@@ -1174,11 +1229,16 @@ mod tests {
         key(&mut app, KeyCode::Tab); // Cue feel
         let profile = |app: &App| app.world().resource::<Settings>().profile();
         assert_eq!(profile(&app), CueKind::Snooker.default_profile());
+        assert_eq!(profile(&app).snooker_bend_mm(), 4.5);
         click(&mut app, Action::Slide(0), -0.17);
+        assert_eq!(profile(&app).snooker_bend_mm(), 5.5);
+        click(&mut app, Action::Slide(1), 0.);
+        key(&mut app, KeyCode::ArrowRight);
         click(&mut app, Action::Tip(TipHardness::Soft), 0.);
         let custom = CueProfile {
             hardness: 5,
             tip: TipHardness::Soft,
+            bend_mm: Some(3.1),
         };
         assert_eq!(profile(&app), custom);
         key(&mut app, KeyCode::KeyC);
@@ -1226,6 +1286,21 @@ mod tests {
         assert_eq!(cloth.spin_decel_rad_s2, 0.1);
         assert!((cloth.rail_roll_loss_scale - 0.95).abs() < 1e-6);
         key(&mut app, KeyCode::F2);
+        click(&mut app, Action::Page(FEEL_PAGE), 0.);
+        key(&mut app, KeyCode::ArrowRight);
+        assert_eq!(profile(&app).bend_mm, Some(3.1));
+        click_with(&mut app, Action::Slide(1), 0., MouseButton::Right);
+        assert_eq!(profile(&app), CueProfile::new(6, TipHardness::Soft));
+        assert_eq!(profile(&app).snooker_bend_mm(), 4.5);
+        click(&mut app, Action::Slide(1), -0.5);
+        assert_eq!(profile(&app).bend_mm, Some(0.));
+        click(&mut app, Action::Slide(1), 0.5);
+        assert_eq!(profile(&app).bend_mm, Some(6.));
+        click(&mut app, Action::ResetCue, 0.);
+        assert_eq!(profile(&app), CueKind::Snooker.default_profile());
+        key(&mut app, KeyCode::KeyC);
+        key(&mut app, KeyCode::ArrowRight);
+        assert_eq!(profile(&app), CueProfile::new(7, TipHardness::Medium));
         key(&mut app, KeyCode::Home);
         assert_eq!(mode(&app), SideSpinMode::BridgePivot);
         key(&mut app, KeyCode::Escape);
