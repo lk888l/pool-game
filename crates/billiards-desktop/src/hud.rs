@@ -397,8 +397,8 @@ fn phase_label(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'s
     if !controls.engaged {
         return lang.text("操作已暂停", "Input paused");
     }
-    if controls.observer.is_some() {
-        return lang.text("自由观察", "Free camera");
+    if controls.observation().is_some() {
+        return lang.text("定点观察", "Orbit view");
     }
     match phase {
         SessionPhase::AwaitReset => lang.text("等待重置", "Reset needed"),
@@ -571,7 +571,7 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
                 "按住左键前推缩小、后拉放大（默认 0.6 倍）  ·  按住 M 移母球，松开放下  ·  右键取消\n",
                 "O 俯视  ·  拖动桌上球或球盘里的球  ·  点选摆法或按 8 / 9 / 6 / 4 重摆\n",
                 "俯视时按 P 切换普通摆球和练球球形  ·  练球页按 1 横向蛇彩、2 纵向蛇彩\n",
-                "按住 V 自由观察  ·  鼠标转向  ·  WASD 移动  ·  Q / E 升降  ·  松开返回\n",
+                "V 定点观察  ·  按住 V 移动鼠标平移焦点，松开后绕焦点旋转  ·  按 S 退出观察\n",
                 "按住 E 移动鼠标调打点  ·  Shift 微调  ·  右键回中  ·  松开 E 确认\n",
                 "G 给当前球杆补粉  ·  右上白圈标出皮头接触区，蓝色为巧粉，褐色为磨损\n",
                 "按住 S 后拉再前推，触球前松开取消，触球后可继续前推送杆，松开隐藏\n",
@@ -587,7 +587,7 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
                 "Zoom starts at 0.6×. Hold M to move the cue ball, release to place. RMB cancels.\n",
                 "O  Overview. Drag balls from table or tray. Click a rack or press 8 / 9 / 6 / 4.\n",
                 "In overview, P switches between opening racks and practice. 1  Horizontal snake, 2  Vertical snake.\n",
-                "Hold V to look around. Mouse to turn, WASD to move, Q / E for height. Release to return.\n",
+                "V  Observe. Hold V and move the mouse to pan. Release V to orbit. Tap S to leave.\n",
                 "Hold E and move to set spin. Shift for precision, RMB to center. Release E to confirm.\n",
                 "G  Chalk the current cue. The white ring marks contact. Blue is chalk, brown is exposed leather.\n",
                 "Hold S to stroke and follow through. Release early to cancel or after contact to hide.\n",
@@ -643,8 +643,8 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
         );
     }
     lang.text(
-        "按住 S  后拉前推    按住 B  抬杆    轻点 B  开球杆    E  打点    按住 M  移母球    按住 V  观察    O  摆球    C  换杆    F1  重打上一杆    F2  设置    R  回放    H  帮助",
-        "Hold S  Stroke    Hold B  Elevate    Tap B  Break    E  Spin    Hold M  Move cue ball    Hold V  Look    O  Racks    C  Cue    F1  Retry    F2  Settings    R  Replay    H  Help",
+        "按住 S  后拉前推    按住 B  抬杆    轻点 B  开球杆    E  打点    按住 M  移母球    V  定点观察    O  摆球    C  换杆    F1  重打上一杆    F2  设置    R  回放    H  帮助",
+        "Hold S  Stroke    Hold B  Elevate    Tap B  Break    E  Spin    Hold M  Move cue ball    V  Observe    O  Racks    C  Cue    F1  Retry    F2  Settings    R  Replay    H  Help",
     )
 }
 
@@ -671,10 +671,11 @@ fn replay_text(
             } else if player.paused {
                 lang.text("已暂停", "Paused")
             } else {
-                lang.text("自由镜头", "Free camera")
+                lang.text("回放中", "Playing")
             };
             format!("{state}    {}×", player.speed)
         }
+        Label::Readout if player.observer.zooming => format!("{:.2} ×", player.observer.camera.zoom),
         Label::Readout => format!(
             "{}\n{:.1}°   ·   {:.3} m/s   ·   {:05.2}  /  {:05.2} s",
             clip.impact.profile.description(clip.impact.cue, lang.chinese),
@@ -683,18 +684,20 @@ fn replay_text(
         Label::Hint if !controls.engaged => lang.text("点击球桌恢复操作，按空格继续回放", "Click to recapture, then press Space to resume").to_owned(),
         Label::Hint if controls.help => lang.text(
             concat!(
-                "鼠标转向  ·  WASD 移动  ·  Q 降低  E 升高  ·  滚轮前后移动  ·  Shift 加速  Ctrl 微移\n",
+                "按住 V 移动鼠标平移焦点，松开后绕焦点旋转  ·  Shift 微调  ·  滚轮调视距  ·  左键拖动缩放\n",
+                "手动调整的机位会保留到游戏关闭  ·  F 逐个查看落袋  ·  X 切换袋口和滑道  ·  O 全台\n",
                 "空格 暂停或继续  ·  ← → 快退快进，暂停时逐帧查看  ·  ↓ ↑ 调速  ·  Home 从头播放\n",
-                "金色刻度是落袋时刻  ·  F 逐个查看落袋  ·  V 切换袋口与滑道特写  ·  O 全台  ·  R 或 Esc 退出"
+                "金色刻度是落袋时刻  ·  R 或 Esc 退出回放"
             ),
             concat!(
-                "Mouse  Look     WASD  Fly     Q / E  Down / up     Scroll  Dolly     Shift  Fast     Ctrl  Fine\n",
+                "Hold V and move the mouse to pan. Release V to orbit. Shift  Fine     Scroll  Distance     Drag LMB  Zoom\n",
+                "Manual views last until you quit.     F  Next pot     X  Pocket / return     O  Wide\n",
                 "Space  Pause / resume     Left / right  Seek or step while paused     Down / up  Speed     Home  Restart\n",
-                "Gold ticks mark pots     F  Next pot     V  Pocket / return     O  Wide     R / Esc  Exit"
+                "Gold ticks mark pots     R / Esc  Exit replay"
             )
         ).to_owned(),
         Label::Hint => {
-            let view = lang.text("鼠标转向   WASD 移动   Q/E 升降", "Mouse  Look   WASD  Move   Q/E  Height");
+            let view = lang.text("按住 V 移焦点   松开后转视角", "Hold V  Pan   Release V  Orbit");
             let transport = if player.time >= end {
                 lang.text("空格 重播", "Space  Restart")
             } else if player.paused {
@@ -702,7 +705,7 @@ fn replay_text(
             } else {
                 lang.text("空格 暂停   ← → 快退快进", "Space  Pause   Left/right  Seek")
             };
-            let pots = if clip.pots.is_empty() { "" } else { lang.text("   F 落袋   V 滑道", "   F  Pots   V  Return") };
+            let pots = if clip.pots.is_empty() { "" } else { lang.text("   F 落袋   X 滑道", "   F  Pots   X  Return") };
             let more = lang.text("↓ ↑ 调速   H 帮助   R 退出", "Down/up  Speed   H  Help   R  Exit");
             format!("{view}   ·   {transport}{pots}   ·   {more}")
         }
@@ -826,10 +829,19 @@ pub fn refresh(
             Label::Hint if replay.notice > 0. && settings.draft.is_none() => {
                 lang.text("暂无上一杆", "No completed shot to replay yet").to_owned()
             }
-            Label::Hint if controls.observer.is_some() => lang.text(
-                "鼠标转向     WASD  移动     Q / E  降低 / 升高     滚轮  推拉     Shift  加速     Ctrl  微调     R  回放上一杆     松开 V 返回",
-                "Mouse  Look     WASD  Move     Q / E  Down / up     Scroll  Dolly     Shift  Fast     Ctrl  Fine     R  Replay last shot     Release V to return"
-            ).to_owned(),
+            Label::Hint if controls.observer.is_some() && controls.engaged && settings.draft.is_none() => {
+                if controls.help {
+                    lang.text(
+                        "按住 V 前后左右移动鼠标，平移焦点，按住 Shift 微调。松开 V 后，移动鼠标绕焦点旋转。\n滚轮调视距，按住左键前推缩小、后拉放大。按 R 看回放，返回时保留当前视角。\n观察时不能出杆。轻按 S 退出，松开后再按 S 运杆。",
+                        "Hold V and move the mouse to pan. Hold Shift for fine movement. Release V to orbit.\nScroll for distance. Drag LMB to zoom. R opens replay and keeps your live view.\nShooting is disabled. Tap S to leave, then press S again to stroke.",
+                    )
+                } else {
+                    lang.text(
+                        "按住 V  移动焦点     松开 V  旋转视角     Shift  微调     滚轮  调视距     左键拖动  缩放     R  回放     S  退出观察",
+                        "Hold V  Pan     Release V  Orbit     Shift  Fine     Scroll  Distance     Drag LMB  Zoom     R  Replay     S  Exit observation",
+                    )
+                }.to_owned()
+            }
             Label::Mode if controls.overhead() && out > 0 => {
                 format!("{} {pocketed}  ·  {} {out}", lang.text("落袋", "Potted"), lang.text("出界", "Out"))
             }
@@ -854,6 +866,7 @@ pub fn refresh(
                     "Session only. Check settings file",
                 )
                 .to_owned(),
+            Label::Readout if let Some(view) = controls.observation().filter(|o| o.zooming) => format!("{:.2} ×", view.camera.zoom),
             Label::Readout if controls.zooming => format!("{:.2} ×", controls.zoom),
             Label::Readout if let Some(p) = &controls.placement => {
                 let cue = session.setup().practice.cue_ball();
@@ -966,8 +979,8 @@ pub fn refresh(
                     )
                 } else {
                     lang.text(
-                        "松开 S  隐藏球杆     按住 V  自由观察     O  俯视     R  回放上一杆",
-                        "Release S to hide the cue     Hold V  Free camera     O  Overview     R  Replay last shot",
+                        "松开 S  隐藏球杆     V  定点观察     O  俯视     R  回放上一杆",
+                        "Release S to hide the cue     V  Observe     O  Overview     R  Replay last shot",
                     )
                 }.to_owned()
             }
@@ -983,8 +996,8 @@ pub fn refresh(
                     && !controls.help =>
             {
                 lang.text(
-                    "按住 V  自由观察     O  俯视     R  回放上一杆     停球后按 F2 调整打感",
-                    "Hold V  Free camera     O  Overview     R  Replay last shot     F2  Adjust when settled",
+                    "V  定点观察     O  俯视     R  回放上一杆     停球后按 F2 调整打感",
+                    "V  Observe     O  Overview     R  Replay last shot     F2  Adjust when settled",
                 )
                 .to_owned()
             }

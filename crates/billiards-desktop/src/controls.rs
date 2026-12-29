@@ -1,15 +1,18 @@
+mod observer;
 mod placement;
 mod retry;
 mod stroke;
 
+pub use observer::Observer;
 pub use placement::{Placement, TableInput};
 pub(crate) use stroke::{ADDRESS_GAP_M, preview_speeds};
 use stroke::{Stroke, StrokeEvents, StrokeFrame};
 
+use crate::camera::{self, DEFAULT_DISTANCE, DEFAULT_ELEVATION, DEFAULT_ZOOM, OrbitCamera};
 use crate::chalk::Chalk;
 use crate::cue::clearance::{Clearance, CueAim};
 use crate::impact::CueImpact;
-use crate::replay::{FreeCamera, Replay, TEST_CUE_SECONDS, TableImpact};
+use crate::replay::{Replay, TEST_CUE_SECONDS, TableImpact};
 use crate::settings::{Aim, CueKind, QuickBreak, Settings};
 use bevy::{
     app::{RunFixedMainLoop, RunFixedMainLoopSystems},
@@ -23,11 +26,6 @@ use billiards_domain::{
 };
 use billiards_game::{Session, SessionPhase};
 use billiards_sim::{SimSet, SimState};
-
-// At 1x the eye is about 1.22 m behind the cue ball and 0.28 m above the cloth.
-const DEFAULT_ELEVATION: f32 = 11.7_f32.to_radians();
-const DEFAULT_DISTANCE: f32 = 1.25;
-const DEFAULT_ZOOM: f32 = 0.6;
 
 pub struct ControlsPlugin;
 
@@ -210,7 +208,7 @@ pub struct Controls {
     /// The visible rack page is independent of the layout on the cloth.
     pub practice_racks: bool,
     calibrating: bool,
-    pub observer: Option<FreeCamera>,
+    pub observer: Option<Observer>,
     pub engaged: bool,
     pub help: bool,
     pub fine: bool,
@@ -268,7 +266,15 @@ impl Default for Controls {
 impl Controls {
     /// Player's sight line, also used for camera-relative ball placement.
     pub fn direction(&self) -> Vec3 {
-        Vec3::new(self.yaw.cos(), 0.0, self.yaw.sin())
+        camera::direction(self.yaw)
+    }
+
+    pub fn camera(&self, focus: Vec3) -> OrbitCamera {
+        OrbitCamera::cue(focus, self.yaw, self.elevation, self.distance, self.zoom)
+    }
+
+    pub fn observation(&self) -> Option<&Observer> {
+        self.observer.as_ref().filter(|_| !self.calibrating)
     }
 
     pub fn shaft_direction(&self, radius: f32, settings: &Settings) -> Vec3 {
@@ -457,6 +463,15 @@ pub struct Pointer<'w> {
     wheel: Res<'w, AccumulatedMouseScroll>,
 }
 
+impl Pointer<'_> {
+    fn scroll_lines(&self) -> f32 {
+        match self.wheel.unit {
+            MouseScrollUnit::Line => self.wheel.delta.y,
+            MouseScrollUnit::Pixel => self.wheel.delta.y / 100.,
+        }
+    }
+}
+
 #[derive(SystemParam)]
 struct InputTime<'w> {
     real: Res<'w, Time<Real>>,
@@ -557,7 +572,6 @@ fn read_input(
     let was_observing = controls.observer.is_some();
     if !window.focused
         || (!was_replaying
-            && !was_observing
             && !configuring
             && escape
             && controls.placement.is_none()
@@ -610,6 +624,32 @@ fn read_input(
         settings.apply_to(&mut session);
         controls.align(&session);
     }
+    let observing_input = controls.engaged
+        && !configuring
+        && !recapture
+        && !escape
+        && !was_replaying
+        && !replaying
+        && !toggle_view
+        && !new_setup;
+    if observing_input && !was_observing && input.keys.just_pressed(KeyCode::KeyV) {
+        controls.placement = None;
+        // The original pivot remains fixed while the cue ball rolls, even
+        // after the cue disappears and before the first fixed step.
+        let view = if session.phase() == SessionPhase::InMotion || controls.finish.is_some() {
+            replay.strike_camera()
+        } else {
+            None
+        };
+        let camera =
+            view.unwrap_or_else(|| controls.camera(controls.cue_origin(&session, &table.sim)));
+        controls.observer = Some(Observer::new(camera));
+    } else if observing_input && was_observing && input.keys.just_pressed(KeyCode::KeyS) {
+        // Consume the exit press, including its mouse packets, below.
+        controls.observer = None;
+    } else if !observing_input && let Some(observer) = controls.observer.as_mut() {
+        observer.stop_motion();
+    }
     let released = controls.holding_cue() && stroke_frame.released;
     if let Some(finish) = controls.finish
         && finish.metres_per_count.is_some()
@@ -619,7 +659,7 @@ fn read_input(
         && !controls.overview
         && !toggle_view
         && !was_observing
-        && !input.keys.pressed(KeyCode::KeyV)
+        && controls.observer.is_none()
     {
         finish.track(&stroke_frame, 0., &clock, replay);
     }
@@ -633,20 +673,6 @@ fn read_input(
                     || session.phase() != SessionPhase::InMotion)))
     {
         controls.release_cue(replay, if released { release_time } else { now });
-    }
-    let observe = controls.engaged
-        && !configuring
-        && !recapture
-        && !escape
-        && !was_replaying
-        && !replaying
-        && !toggle_view
-        && !new_setup
-        && input.keys.pressed(KeyCode::KeyV);
-    if !observe {
-        controls.observer = None;
-    } else if !was_observing && input.keys.just_pressed(KeyCode::KeyV) {
-        controls.observer = Some(FreeCamera::table(&session.setup().table));
     }
     let grab = if controls.calibrating
         || (controls.engaged && (!controls.overhead() || replaying) && settings.draft.is_none())
@@ -663,10 +689,6 @@ fn read_input(
 
     // Replay owns all input until exit. Preserve the live lens, tip and aim,
     // including the unlocked overhead cursor. Never let S start a real stroke.
-    let lines = match input.wheel.unit {
-        MouseScrollUnit::Line => input.wheel.delta.y,
-        MouseScrollUnit::Pixel => input.wheel.delta.y / 100.0,
-    };
     if was_replaying || replaying {
         controls.stop_aiming();
         controls.placement = None;
@@ -674,18 +696,19 @@ fn read_input(
         if let Some((clip, player)) = replay.active_mut() {
             if !window.focused {
                 player.paused = true;
+                player.observer.stop_motion();
             } else if was_replaying && controls.engaged && !recapture && !grab_changed {
-                if player.controls(
-                    clip,
-                    &session.setup().table,
-                    &input.keys,
-                    input.motion.delta,
-                    lines,
-                    dt,
-                ) {
+                let spec = &session.setup().table;
+                if player.controls(clip, spec, &input.keys, dt) {
                     impacts.write(clip.impact);
                 }
                 sounds.write_batch(player.contacts(clip).iter().cloned().map(TableImpact));
+                if player
+                    .observer
+                    .adjust(&input, spec, settings.aim(), time.delta_secs())
+                {
+                    replay.remembered_camera = Some(player.observer.camera);
+                }
             }
         }
         return;
@@ -707,18 +730,17 @@ fn read_input(
         return;
     }
     controls.help = input.keys.pressed(KeyCode::KeyH);
-    // The free camera owns the whole gesture, including the release frame.
-    // S and E are flight controls here, never a stroke or a tip edit.
-    if was_observing || input.keys.pressed(KeyCode::KeyV) {
+    // Only a fresh S press after leaving observation can start a backswing.
+    if was_observing || controls.observer.is_some() {
         controls.stop_aiming();
         controls.placement = None;
-        if let Some(camera) = &mut controls.observer {
-            let motion = if grab_changed {
-                Vec2::ZERO
-            } else {
-                input.motion.delta
-            };
-            camera.fly(&input.keys, motion, lines, dt);
+        if !grab_changed && let Some(observer) = &mut controls.observer {
+            observer.adjust(
+                &input,
+                &session.setup().table,
+                settings.aim(),
+                time.delta_secs(),
+            );
         }
         return;
     }
@@ -891,7 +913,7 @@ fn read_input(
         controls.stop_aiming();
         controls.zooming = input.buttons.pressed(MouseButton::Left);
         if controls.zooming {
-            controls.zoom = (controls.zoom * (delta.y / 320.0).exp2()).clamp(0.5, 2.0);
+            controls.zoom = camera::drag_zoom(controls.zoom, delta.y);
         }
         return;
     }
@@ -929,13 +951,10 @@ fn read_input(
         ))
     } else if !stroking {
         let angles = controls.filter.advance(delta, time.delta_secs(), aim, fine);
-        controls.yaw += angles.x;
-        if controls.yaw.abs() > std::f32::consts::TAU {
-            controls.yaw %= std::f32::consts::TAU;
-        }
-        controls.elevation = (controls.elevation + angles.y).clamp(0.12, 1.12);
+        (controls.yaw, controls.elevation) =
+            camera::rotate(controls.yaw, controls.elevation, angles);
         // Leave room for the whole cue ball above the bottom HUD at 2x.
-        controls.distance = (controls.distance - lines * 0.065).clamp(0.80, 2.70);
+        controls.distance = camera::scroll(controls.distance, input.scroll_lines(), 0.80);
         None
     } else {
         None
@@ -967,12 +986,13 @@ fn read_input(
                 stroke.trace.delivery.shaft_mps = hit.shaft_mps;
                 stroke.trace
             });
-            replay.prepare(impact, hand);
+            let anchor = controls.cue_origin(&session, &table.sim);
+            replay.prepare(impact, hand, controls.camera(anchor));
             controls.last_shot = Some(shot);
             // Ball rendering interpolates from the previous fixed snapshot.
             // Tick one's starting pose is displayed one fixed interval later.
             let finish = FollowThrough {
-                anchor: controls.cue_origin(&session, &table.sim),
+                anchor,
                 start,
                 metres_per_count: hit.map(|_| stroke::metres_per_count(cue, aim.stroke_scale)),
             };
@@ -1014,6 +1034,7 @@ mod tests {
     mod chalk;
     mod clearance;
     mod flex;
+    mod observation;
     mod racks;
     mod replay;
     mod retry;
@@ -1083,6 +1104,39 @@ mod tests {
 
         fn controls(&self) -> &Controls {
             self.app.world().resource()
+        }
+
+        fn view(&self) -> Transform {
+            *self.app.world().get::<Transform>(self.camera).unwrap()
+        }
+
+        fn observer(&self) -> OrbitCamera {
+            self.controls().observer.as_ref().unwrap().camera
+        }
+
+        fn replay_camera(&self) -> OrbitCamera {
+            self.app
+                .world()
+                .resource::<Replay>()
+                .player
+                .as_ref()
+                .unwrap()
+                .observer
+                .camera
+        }
+
+        fn scroll(&mut self, lines: f32) {
+            let mut scroll = self
+                .app
+                .world_mut()
+                .resource_mut::<AccumulatedMouseScroll>();
+            scroll.unit = MouseScrollUnit::Line;
+            scroll.delta = Vec2::Y * lines;
+            self.frame(&[], false, Vec2::ZERO);
+            self.app
+                .world_mut()
+                .resource_mut::<AccumulatedMouseScroll>()
+                .delta = Vec2::ZERO;
         }
 
         fn ball(&self, id: &str) -> Point {
@@ -2336,89 +2390,6 @@ mod tests {
     }
 
     #[test]
-    fn held_v_can_fly_before_and_after_striking_without_changing_aim_or_tip() {
-        use KeyCode::*;
-        let mut player = Player::new();
-        player.frame(&[], true, Vec2::Y * -70.);
-        player.frame(&[], false, Vec2::ZERO);
-        player.frame(&[], false, Vec2::new(110., 55.));
-        player.frame(&[KeyE], false, Vec2::new(40., -60.));
-        player.frame(&[], false, Vec2::ZERO);
-        let tip = player.controls().tip();
-        let zoom = player.controls().zoom;
-        let pose = |p: &Player| *p.app.world().get::<Transform>(p.camera).unwrap();
-        let original = pose(&player);
-        let ball = player.ball("1");
-        player.key(KeyV);
-        let wide = pose(&player);
-        assert_ne!(wide, original);
-        player.frame(
-            &[KeyV, KeyS, KeyE, KeyM, KeyT, F3, KeyB],
-            true,
-            Vec2::new(130., 250.),
-        );
-        let moved = pose(&player);
-        assert_ne!(wide.translation, moved.translation);
-        assert_ne!(wide.rotation, moved.rotation);
-        assert!(player.controls().placement.is_none() && player.controls().withdrawal().is_none());
-        assert!(!player.controls().adjusting_tip() && player.controls().last_shot.is_none());
-        assert_eq!(player.ball("1"), ball);
-        assert_eq!(
-            player.app.world().resource::<Settings>().cue(),
-            CueKind::Chinese
-        );
-        player.frame(&[], false, Vec2::splat(200.));
-        assert_eq!(pose(&player), original);
-        assert_eq!(player.controls().zoom, zoom);
-        assert_eq!(player.controls().tip(), tip);
-        assert!(player.controls().observer.is_none());
-        player.key(KeyT);
-        let shot = player.controls().last_shot.unwrap();
-        player.key(KeyV);
-        let cue = player.ball("cue");
-        player.frame(&[KeyV, KeyW, KeyD], false, Vec2::splat(-60.));
-        assert_ne!(player.ball("cue"), cue);
-        assert_ne!(pose(&player), wide);
-        player.frame(&[], false, Vec2::ZERO);
-        assert_eq!(pose(&player), original);
-        assert_eq!(
-            player.app.world().resource::<Session>().active_command(),
-            Some(shot)
-        );
-    }
-
-    #[test]
-    fn v_restores_the_overview_cursor_and_cancels_on_focus_loss() {
-        use KeyCode::*;
-        let mut player = Player::new();
-        player.overview();
-        let grab = |p: &Player| {
-            p.app
-                .world()
-                .get::<CursorOptions>(p.window)
-                .unwrap()
-                .grab_mode
-        };
-        player.key(KeyV);
-        assert_eq!(grab(&player), CursorGrabMode::Locked);
-        assert!(!player.controls().overhead());
-        player.frame(&[], false, Vec2::ZERO);
-        assert!(player.controls().overhead());
-        assert_eq!(grab(&player), CursorGrabMode::None);
-        player.key(KeyO);
-        player.key(KeyV);
-        player
-            .app
-            .world_mut()
-            .get_mut::<Window>(player.window)
-            .unwrap()
-            .focused = false;
-        player.held_motion(Vec2::splat(50.));
-        assert!(!player.controls().engaged && player.controls().observer.is_none());
-        assert_eq!(grab(&player), CursorGrabMode::None);
-    }
-
-    #[test]
     fn rack_shortcuts_only_apply_in_ready_overview_and_preserve_the_recording() {
         use KeyCode::*;
         let mut player = Player::new();
@@ -2686,7 +2657,7 @@ mod tests {
             .player
             .as_ref()
             .unwrap();
-        let before = state.camera.pose();
+        let before = state.observer.camera.pose();
         let at = state.time;
         assert!(state.paused && state.speed == 0.25);
         let cue = player.app.world().resource::<Settings>().cue();
@@ -2702,7 +2673,7 @@ mod tests {
                 KeyCode::KeyC,
                 KeyCode::KeyM,
             ],
-            true,
+            false,
             Vec2::new(90., -20.),
         );
         let world = player.app.world();
@@ -2711,7 +2682,7 @@ mod tests {
         let after = *world.get::<Transform>(player.camera).unwrap();
         assert_ne!(before.translation, after.translation);
         assert_ne!(before.rotation, after.rotation);
-        assert_eq!(after, state.camera.pose());
+        assert_eq!(after, state.observer.camera.pose());
         assert!(world.resource::<Settings>().draft.is_none());
         assert_eq!(world.resource::<Settings>().cue(), cue);
         assert!(player.controls().placement.is_none());
@@ -2728,7 +2699,7 @@ mod tests {
                 .time
                 > at
         );
-        player.key(KeyCode::KeyV);
+        player.key(KeyCode::KeyX);
         let view = player
             .app
             .world()
@@ -2743,7 +2714,7 @@ mod tests {
             .setup()
             .table
             .height_m;
-        assert!(view.camera.pose().translation.y < bed && !view.paused);
+        assert!(view.observer.camera.pose().translation.y < bed && !view.paused);
         player.key(KeyCode::KeyR);
         assert!(player.app.world().resource::<Replay>().active().is_none());
         assert_eq!(player.controls().yaw, std::f32::consts::FRAC_PI_2);

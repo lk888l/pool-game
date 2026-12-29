@@ -79,7 +79,7 @@ def analyze(root):
             # The close camera follows the pot. A full-screen percentile can
             # otherwise miss a change confined to the cords around the ball.
             if take.startswith("replay-") and i >= 10:
-                # The F and V camera jumps are scripted at frames 10 and 56.
+                # The pocket and return presets are scripted at frames 10 and 56.
                 box = MOUTH if i < 56 else WEAVE
                 metrics = gt7.measure_color(*(np.asarray(image.crop(box)) for image in pair))
                 patches[f"{name}/net"] = dict(box=box, **metrics)

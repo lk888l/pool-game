@@ -29,6 +29,14 @@ include!("flex_review.rs");
 
 const PROFILE_FRAMES: usize = 84;
 
+// The same driver also builds historical workspaces for visual comparisons.
+#[cfg(feature = "review-replay")]
+const RETURN_VIEW: KeyCode = if cfg!(feature = "review-orbit") {
+    KeyCode::KeyX
+} else {
+    KeyCode::KeyV
+};
+
 pub struct VisualReview;
 impl Plugin for VisualReview {
     fn build(&self, app: &mut App) {
@@ -49,6 +57,8 @@ impl Plugin for VisualReview {
                     free_play,
                     #[cfg(feature = "review-racks")]
                     rack_review,
+                    #[cfg(feature = "review-orbit")]
+                    orbit_review,
                     #[cfg(feature = "review-stroke")]
                     stroke_review,
                     #[cfg(feature = "review-stroke")]
@@ -105,7 +115,12 @@ impl Plugin for VisualReview {
         let view = view.before(crate::cue::clip_near_eye);
         app.add_systems(Update, view);
         let review = app.world().resource::<Review>();
-        if review.is_break() || matches!(review.mode.as_str(), "motion" | "shots" | "replay" | "flex") {
+        if review.is_break()
+            || matches!(
+                review.mode.as_str(),
+                "motion" | "shots" | "replay" | "flex" | "orbit"
+            )
+        {
             app.add_systems(
                 bevy::app::RunFixedMainLoop,
                 align_capture_clock.in_set(bevy::app::RunFixedMainLoopSystems::AfterFixedMainLoop),
@@ -134,7 +149,9 @@ impl Plugin for VisualReview {
             app.add_systems(Last, flex_audio);
             app.add_systems(
                 Update,
-                flex_camera.after(review_view).before(crate::cue::clip_near_eye),
+                flex_camera
+                    .after(review_view)
+                    .before(crate::cue::clip_near_eye),
             );
         }
         if app.world().resource::<Review>().mode == "views" {
@@ -617,15 +634,29 @@ fn rack_review(
             keys.press(KeyV);
         }
         25..=46 => {
-            keys.press(KeyV);
-            keys.press(KeyD);
-            motion.delta.x = -4.;
+            if cfg!(feature = "review-orbit") {
+                if i <= 36 {
+                    keys.press(KeyV);
+                    motion.delta.y = -43.;
+                } else {
+                    motion.delta = Vec2::new(19., 43.);
+                }
+            } else {
+                keys.press(KeyV);
+                keys.press(KeyD);
+                motion.delta.x = -4.;
+            }
             assert!(controls.observer.is_some() && session.phase() == SessionPhase::InMotion);
             if i == 46 {
                 capture("observe");
             }
         }
-        47 => motion.delta = Vec2::splat(150.),
+        47 => {
+            if cfg!(feature = "review-orbit") {
+                keys.press(KeyS);
+            }
+            motion.delta = Vec2::splat(150.);
+        }
         48 => capture("scatter"),
         49 => {
             if obscured(0.20, 0.115) {
@@ -968,6 +999,161 @@ fn stroke_review(
     review.snapshots += 1;
 }
 
+// Drive the real camera. Unlike the material close-ups, these views are never
+// repositioned by review_view. Assertions sample the previous rendered frame.
+#[cfg(feature = "review-orbit")]
+fn orbit_review(
+    mut review: ResMut<Review>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut buttons: ResMut<ButtonInput<MouseButton>>,
+    mut motion: ResMut<AccumulatedMouseMotion>,
+    mut window: Single<&mut Window, With<PrimaryWindow>>,
+    camera: Single<&Transform, With<Camera3d>>,
+    controls: Res<controls::Controls>,
+    session: Res<Session>,
+    replay: Res<crate::replay::Replay>,
+    mut address: Local<Transform>,
+    mut manual: Local<Transform>,
+    mut commands: Commands,
+    mut exit: MessageWriter<AppExit>,
+) {
+    use KeyCode::*;
+    if review.mode != "orbit" || !review.full_size || review.elapsed < 8. {
+        return;
+    }
+    // Keep the exit press physically held for another frame.
+    if review.snapshots != 10 {
+        keys.reset_all();
+    }
+    buttons.reset_all();
+    let mut capture = |name: &str| frame(&mut commands, &review, format!("orbit-{name}"));
+    match review.snapshots {
+        0 => {
+            commands.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(50),
+            ));
+            frame(&mut commands, &review, "orbit-address".into());
+        }
+        1 => {
+            *address = **camera;
+            keys.press(KeyV);
+            capture("enter");
+        }
+        2 => {
+            assert!(controls.observer.is_some() && **camera == *address);
+            keys.press(KeyV);
+            motion.delta.y = -900.;
+            capture("pan");
+        }
+        3 => {
+            assert_eq!(camera.rotation, address.rotation);
+            assert!(camera.translation.distance(address.translation) > 1.);
+            keys.press(KeyT);
+            motion.delta = Vec2::new(720., 680.);
+            capture("rotate");
+        }
+        4 => {
+            assert_ne!(camera.rotation, address.rotation);
+            assert!(controls.last_shot.is_none());
+            keys.press(KeyH);
+            capture("help");
+        }
+        5 => keys.press(F2),
+        6 => keys.press(Escape),
+        7 => window.focused = false,
+        8 => {
+            assert!(!controls.engaged && controls.observer.is_some());
+            buttons.press(MouseButton::Left);
+            motion.delta = Vec2::splat(180.);
+        }
+        9 => {
+            assert!(controls.engaged && controls.observer.is_some() && !controls.overhead());
+            keys.press(KeyS);
+            capture("exit");
+        }
+        10 => {
+            assert!(controls.observer.is_none() && **camera == *address);
+            assert!(keys.pressed(KeyS) && controls.withdrawal().is_none());
+            motion.delta.y = 200.;
+            capture("exit-held");
+        }
+        11 => {
+            assert!(controls.withdrawal().is_none() && controls.last_shot.is_none());
+            assert_eq!(**camera, *address);
+            keys.press(KeyT);
+        }
+        12 => {
+            assert_eq!(session.phase(), SessionPhase::InMotion);
+            keys.press(KeyV);
+            capture("rolling");
+        }
+        13 => {
+            assert!(controls.observer.is_some() && **camera == *address);
+            keys.press(KeyS);
+        }
+        14 if session.phase() == SessionPhase::InMotion => return,
+        14 => {
+            keys.press(KeyR);
+            capture("replay");
+        }
+        15 => {
+            assert!(replay.active().is_some() && **camera == *address);
+            keys.press(Space);
+            keys.press(KeyH);
+            capture("replay-help");
+        }
+        16 => {
+            keys.press(KeyV);
+            motion.delta.y = -830.;
+        }
+        17 => motion.delta = Vec2::new(-930., 680.),
+        18 => {
+            buttons.press(MouseButton::Left);
+            motion.delta.y = 180.;
+            capture("manual");
+        }
+        19 => {
+            *manual = **camera;
+            assert!(*manual != *address && replay.active().unwrap().1.paused);
+            keys.press(KeyO);
+        }
+        20 => {
+            assert!(**camera != *manual);
+            keys.press(KeyR);
+        }
+        21 => keys.press(KeyV),
+        22 => keys.press(F1),
+        23 => {
+            assert!(controls.observer.is_some());
+            keys.press(KeyR);
+            capture("restored");
+        }
+        24 => {
+            assert!(**camera == *manual && !replay.active().unwrap().1.paused);
+            keys.press(Escape);
+        }
+        25 => {
+            assert!(controls.observer.is_some());
+            keys.press(KeyS);
+        }
+        26 => keys.press(KeyO),
+        27 => keys.press(Digit9),
+        28 => {
+            assert_eq!(session.current_rack(), Some(billiards_game::Rack::Nine));
+            keys.press(KeyR);
+            capture("rerack");
+        }
+        _ => {
+            assert!(**camera == *manual);
+            if review.output.join("orbit-rerack.rgba").is_file() {
+                exit.write(AppExit::Success);
+            }
+            return;
+        }
+    }
+    review.snapshots += 1;
+}
+
 // Each layout starts without a previous shot. Press R after the first shot
 // settles, then capture both camera presets and the return to live play.
 #[cfg(feature = "review-replay")]
@@ -1022,7 +1208,7 @@ fn replay_review(
                 10 => keys.press(KeyCode::KeyF),
                 11 | 83 | 86 => keys.press(KeyCode::ArrowUp),
                 23 => keys.press(KeyCode::ArrowDown),
-                56 => keys.press(KeyCode::KeyV),
+                56 => keys.press(RETURN_VIEW),
                 82 => {
                     let pose = clip.pose(id, player.time).unwrap();
                     assert!(pose.position.y < -0.04, "missing descent: {pose:?}");
@@ -1140,7 +1326,7 @@ fn play_benchmark(
             Stage::Finish => {
                 let (_, player) = replay.active().unwrap();
                 if player.paused {
-                    keys.press(KeyCode::KeyV);
+                    keys.press(RETURN_VIEW);
                 }
             }
             _ => {}
@@ -1223,7 +1409,9 @@ fn input(
     }
     window.0.focused = true;
     window.1.grab_mode = CursorGrabMode::Locked;
-    controls.engaged = true;
+    if review.mode != "orbit" || review.snapshots == 0 {
+        controls.engaged = true;
+    }
     keys.clear();
     motion.delta = Vec2::ZERO;
     if review.mode == "views" {
@@ -1375,6 +1563,7 @@ fn input(
         || matches!(
             review.mode.as_str(),
             "free"
+                | "orbit"
                 | "clearance"
                 | "flex"
                 | "racks"

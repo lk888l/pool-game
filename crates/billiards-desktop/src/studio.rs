@@ -13,7 +13,10 @@ use bevy::{
     },
     gltf::GltfMaterialName,
     image::{ImageLoaderSettings, ImageSampler},
-    light::NotShadowCaster,
+    light::{
+        NotShadowCaster,
+        cluster::{ClusterConfig, ClusterFarZMode},
+    },
     pbr::{DefaultOpaqueRendererMethod, Lightmap},
     post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter},
     prelude::*,
@@ -191,8 +194,15 @@ pub fn spawn(
         DebandDither::Enabled,
     );
 
+    // A cut from a high orbit to the cue can put the rails beyond the
+    // previous view's light clusters. Keep the depth range valid on frame one.
+    let mut clusters = ClusterConfig::default();
+    if let ClusterConfig::FixedZ { z_config, .. } = &mut clusters {
+        z_config.far_z_mode = ClusterFarZMode::Constant(crate::camera::FAR_M);
+    }
     commands.spawn((
         Camera3d::default(),
+        clusters,
         crate::gt7::Gt7Camera,
         // The single table has few instances. Drawing the visible batches
         // directly saves the per-view GPU binning and indirect argument passes.

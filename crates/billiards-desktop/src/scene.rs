@@ -7,6 +7,7 @@ use billiards_sim::SimState;
 use serde::Deserialize;
 
 use crate::{
+    camera::{FAR_M, Lens, NEAR_M},
     controls::Controls,
     cue::{CueLine, ShaftBend},
     delivery,
@@ -421,16 +422,7 @@ pub fn update_balls(
     }
 }
 
-const NEAR_M: f32 = 0.035;
-
-#[derive(Clone, Copy, PartialEq)]
-enum Lens {
-    Overview,
-    Cue { fov: f32, near: f32 },
-}
-
 fn view_projection(table: &TableSpec, lens: Lens) -> Projection {
-    const FAR_M: f32 = 22.0;
     // Use Bevy's general matrix path for both of its stock lenses. This shares
     // the mesh and depth pipelines across the two views. With separate lens
     // specializations, the first O during a shot could show just the balls
@@ -468,36 +460,7 @@ fn camera_view(table: &TableSpec, anchor: Vec3, controls: &Controls) -> (Transfo
             .looking_to(Vec3::NEG_Y, Vec3::NEG_Z);
         return (pose, Lens::Overview);
     }
-    // Below 1x, back away along the line to the cue ball with a narrow
-    // standard lens (about 35° horizontal at 16:9, ~57 mm eq.) so balls
-    // appear larger and more of the cue butt stays in frame without
-    // wide-angle distortion. Above 1x, magnify from the same position so
-    // distant targets grow along with the cue ball.
-    const NORMAL_FOV: f32 = 20.0_f32.to_radians();
-    let distance = controls.distance / controls.zoom.min(1.0);
-    let tan_half_fov = (NORMAL_FOV * 0.5).tan() / controls.zoom.max(1.0);
-    let fov = 2.0 * tan_half_fov.atan();
-    let direction = controls.direction();
-    let (rise, run) = controls.elevation.sin_cos();
-    let eye = anchor + (Vec3::Y * rise - direction * run) * distance;
-    // Keep the cue ball near vertical centre at address so the table and cue
-    // butt fill the frame, shifting lower only when looking steeply down.
-    let below_center =
-        ((controls.elevation - 0.125).max(0.0) * 0.85).min(0.47) * controls.zoom.min(1.0);
-    let offset = (below_center * tan_half_fov).atan();
-    let (s, c) = (controls.elevation - offset).sin_cos();
-    let forward = direction * c - Vec3::Y * s;
-    let pose = Transform::from_translation(eye).looking_to(forward, Vec3::Y);
-
-    // At maximum pullback the eye can pass through a wall. Clip the room
-    // behind the player, leaving space for the full backswing and all rails
-    // even when aiming out from the opposite end of the table.
-    let center_depth = (Vec3::Y * anchor.y - eye).dot(forward);
-    let table_radius = surface::outer_rail_size(table).length() * 0.5 + table.ball_radius_m;
-    let near = (distance - 2.0)
-        .min(center_depth - table_radius)
-        .max(NEAR_M);
-    (pose, Lens::Cue { fov, near })
+    controls.camera(anchor).view(table, 16. / 9.)
 }
 
 type PlayerCamera = (With<Camera3d>, Without<Cue>);
@@ -576,22 +539,15 @@ pub fn update_view(
         state.anchor = controls.cue_origin(&session, &sim);
     }
     let (mut camera, mut projection, viewport) = camera.into_inner();
-    let free_camera = replay
+    let observer = replay
         .active()
-        .map(|(_, player)| &player.camera)
-        .or(controls.observer.as_ref());
-    let (pose, lens) = if let Some(view) = free_camera {
-        (
-            view.pose(),
-            Lens::Cue {
-                fov: view.fov(
-                    viewport
-                        .logical_viewport_size()
-                        .map_or(16. / 9., |s| s.x / s.y.max(1.)),
-                ),
-                near: 0.008,
-            },
-        )
+        .map(|(_, player)| &player.observer)
+        .or_else(|| controls.observation());
+    let (pose, lens) = if let Some(observer) = observer {
+        let aspect = viewport
+            .logical_viewport_size()
+            .map_or(16. / 9., |s| s.x / s.y.max(1.));
+        observer.camera.view(table, aspect)
     } else {
         camera_view(table, state.anchor, &controls)
     };

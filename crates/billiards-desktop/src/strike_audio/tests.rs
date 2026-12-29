@@ -413,7 +413,11 @@ fn record_live(app: &mut App, strike: CueImpact, fps: u32) -> Vec<f32> {
     }
     .decoder();
     assert!(world.resource_mut::<Session>().shoot(strike.shot));
-    world.resource_mut::<Replay>().prepare(strike, None);
+    world.resource_mut::<Replay>().prepare(
+        strike,
+        None,
+        crate::camera::OrbitCamera::address(Vec3::ZERO, 0.),
+    );
     let mut pcm = Vec::new();
     for i in 1..=fps {
         app.update();
@@ -586,7 +590,7 @@ fn advance_replay(app: &mut App, decoder: &mut Samples, key: Option<KeyCode>) ->
         .resource_scope(|world, mut replay: Mut<Replay>| {
             let table = &world.resource::<Session>().setup().table;
             let (clip, player) = replay.active_mut().unwrap();
-            if player.controls(clip, table, &keys, Vec2::ZERO, 0., 0.02) {
+            if player.controls(clip, table, &keys, 0.02) {
                 world.write_message(clip.impact);
             }
             for h in player.contacts(clip) {
@@ -618,7 +622,11 @@ fn verify_replay_audio(strike: CueImpact) {
     }
     .decoder();
     assert!(world.resource_mut::<Session>().shoot(strike.shot));
-    world.resource_mut::<Replay>().prepare(strike, None);
+    world.resource_mut::<Replay>().prepare(
+        strike,
+        None,
+        crate::camera::OrbitCamera::address(Vec3::ZERO, 0.),
+    );
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         Duration::from_millis(200),
     ));
