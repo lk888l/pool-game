@@ -49,6 +49,7 @@ fn tuft_visibility(span: vec2<f32>) -> f32 {
 struct Tuft {
     density: f32,
     bend_m: f32,
+    lay_delta: vec2<f32>,
 }
 
 // The mesh UVs wrap around each cushion in metres. Rotate the noise
@@ -64,8 +65,22 @@ fn tuft_field(uv: vec2<f32>) -> Tuft {
     // Neighbouring tufts bend together. Fade their shared density later
     // than the fine detail, keeping the diffuse modulation within bounds.
     let fine = 2. * brushed_patch(lattice * bent) * tuft_visibility(span);
-    let density = clamp(fine + 1.1 * cluster * tuft_visibility(span * scale), -1., 1.);
-    return Tuft(density * baize.tuft_strength, bend * baize.tuft_size_m.y * baize.tuft_strength);
+    let group = cluster * tuft_visibility(span * scale);
+    let density = clamp(fine + 1.1 * group, -1., 1.);
+
+    // A fresh brush leaves a common grain, with short runs of tips lying
+    // the other way. Warp 16 x 2 mm runs with a softer 60 x 8 mm pass.
+    // Only filter the response: the pattern stays fixed in the metre UVs.
+    let pass_scale = vec2<f32>(.10,.15);
+    let run_scale = vec2<f32>(.375,.60);
+    let drift = brushed_patch(lattice * (cell * pass_scale) + vec2<f32>(7.1,43.7));
+    let run = brushed_patch(transpose(lattice) * (cell * run_scale + vec2<f32>(0.,1.25*drift)));
+    let stroke = drift * tuft_visibility(span * pass_scale);
+    let variation = 1.3 * stroke + 3. * run * tuft_visibility(span * run_scale) + 1.4 * group;
+    // Relative to the brushed slope, -2 reverses it and +1 doubles it.
+    let lay_delta = vec2<f32>(clamp(variation, -2., 1.), .48 * stroke - .22 * group);
+    return Tuft(density * baize.tuft_strength, bend * baize.tuft_size_m.y * baize.tuft_strength,
+                lay_delta * baize.tuft_strength);
 }
 
 @fragment
@@ -82,12 +97,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let p = pbr.world_position.xyz;
     let n = pbr.N;
     let t = normalize(in.world_tangent.xyz);
+    let b = cross(in.world_normal,t) * in.world_tangent.w;
+    let tilt = t * tuft.lay_delta.x + b * tuft.lay_delta.y;
     let view = pbr.V;
     let nv = clamp(dot(n,view),0.001,1.);
     let along = dot(view,t);
-    let sweep = brushed_patch(p.xz * vec2<f32>(1.65,9.2)+vec2<f32>(0.72,3.1));
-    let lay = baize.pile.x + tuft.density*baize.tuft_response.x + sweep*0.044;
-    let fibre = normalize(n+t*lay);
+    let view_tilt = dot(view,tilt);
+    let lay = baize.pile.x + tuft.density*baize.tuft_response.x;
+    let fibre = normalize(n + t*lay + tilt*baize.pile.x);
     // Mix chalk into the dyed fibres before lighting. Ball contact and
     // the cue shadow now cross the string without a bright overlay.
     let bed = select(0.,1.,abs(p.y-scene.bed.z)<0.00005 && in.world_normal.y>.9);
@@ -96,7 +113,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let paper = paper_mask(p.xz,max(width.x,width.y)) * bed;
     let dye = mix(pbr.material.base_color.rgb * DYE,vec3<f32>(0.76,0.80,0.70),mark);
     let sheen = mix(dye,sqrt(dye),0.22) * baize.pile.z;
-    let nap = 1. + baize.pile.y*along + sweep*(0.019+0.017*along);
+    // The roots retain the overall grain. Only the tips fully follow the local lay.
+    let nap = 1. + baize.pile.y*(along+.56*view_tilt);
     let reflectance = dye * nap * (1.+tuft.density*baize.tuft_response.y) * (1.-max(sheen.g,sheen.r));
 
     let mask = tile_mask(p.xz);
@@ -168,19 +186,22 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // mip chain already filters this finer detail independently of the tufts.
     let tips = clamp((.89-orm.g)*16.,-1.,1.);
     let tip_light = 1. + tuft.density*baize.tuft_response.z + tips*baize.tuft_strength*baize.tuft_response.w;
-    var fuzz = vec3<f32>(0.019,0.021,0.018)*grazing*tip_light;
+    var fuzz = vec3<f32>(0.019,0.021,0.018)*grazing*tip_light*(1.+.10*view_tilt);
     // Match the baked occlusion already applied to the cushion dye.
     @if(VERTEX_COLORS)
     fuzz *= in.color.rgb;
     let indirect = (ambient * room + bounce) * (reflectance+sheen*grazing) + bounce*fuzz;
     let direct = scene.lamp.rgb * (lambert*(reflectance+fuzz) + velvet*sheen);
+    var cloth = (direct + indirect) * min(pbr.diffuse_occlusion,vec3<f32>(orm.r));
     // The paper receives the same ball shadows, interreflection and cue
     // occlusion as the bed, without the grazing fuzz of the exposed cloth.
-    let sheet = (PAPER_DYE*(1.+.05*sweep) + vec3<f32>(.018*paper.y + .009*grazing)) *
-        (scene.lamp.rgb*lambert + ambient*room + bounce);
-    let cloth = (direct + indirect) * min(pbr.diffuse_occlusion,vec3<f32>(orm.r));
+    if paper.x > 0. {
+        let sweep = brushed_patch(p.xz * vec2<f32>(1.65,9.2)+vec2<f32>(0.72,3.1));
+        let sheet = (PAPER_DYE*(1.+.05*sweep) + vec3<f32>(.018*paper.y + .009*grazing)) *
+            (scene.lamp.rgb*lambert + ambient*room + bounce);
+        cloth = mix(cloth,sheet,paper.x);
+    }
     var out: FragmentOutput;
-    out.color = main_pass_post_lighting_processing(pbr,vec4<f32>(
-        bindings::view.exposure * mix(cloth,sheet,paper.x),1.));
+    out.color = main_pass_post_lighting_processing(pbr,vec4<f32>(bindings::view.exposure*cloth,1.));
     return out;
 }

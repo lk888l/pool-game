@@ -281,7 +281,7 @@ cargo run --release
 
 乔氏配置表列出的台呢为利百文 8848。台面采用 2048² 的颜色、法线和粗糙度贴图，每块纹理覆盖 96 mm，附完整 mip 链和 16 倍各向异性过滤。短绒的纤维方向沿台面长轴，各条库布沿自身长轴包覆库鼻。着色器沿七块灯面计算直射光，用 Charlie 分布和 Neubelt 可见性表现短绒的掠射光泽。开球线和三个球点参与同一套光照，球影从线上经过时白线也会变暗。[利百文中式 8848](https://www.liberwintex.com/Chinese/76.html) · [Filament 布料反射模型](https://google.github.io/filament/main/filament.html#materialsystem/clothmodel)
 
-杆后瞄准时，约 6 × 1.2 mm 的绒束让母球前后的台呢呈现细微的明暗变化。相邻绒束会一起弯曲，远处的细节随像素覆盖范围逐渐淡出。库布的新增绒束强度为台面的 70%。这些参数只影响画面，详见[台呢实机对照与性能测试](docs/visual-review/baize.md)。
+新台呢以顺毛为主，部分短绒束成簇地逆向倒伏或稍稍偏向两侧。在球桌两端压低视角看，同一处毛尖的明暗会随观察方向变化。远处的细节逐渐淡出，库布的绒向变化强度为台面的 70%。随机绒向固定在布面上，不随击球磨损，也不影响球路。详见[台呢实机对照与性能测试](docs/visual-review/baize.md)。
 
 桌面程序默认最大化，以原生窗口像素前向渲染，采用深度预通道、4× MSAA 和轻量 HDR 辉光。球组参考 [Aramith Tournament Pro-Cup TV](https://aramith.com/regular-range-pool/) 和 [TV 配色说明](https://www.pooldawg.com/pool-table-accessories/pool-and-billiard-balls/billiards-snooker-and-pool-ball-sets/aramith-tournament-pro-cup-tv-set)。母球六红点，4/12 粉色，7/15 棕色，9–15 为条纹球。自制数字图集、双色嵌圈和条纹随物理姿态旋转。球面使用同一层抛光树脂，法线采用线性 RGBA16F，粗糙度包含稀疏微磨痕。顶灯由两条长灯和五条横灯组成。球面按反射方向比较台面、库边、袋口、球杆和全桌可见球的距离。邻球反射包含旋转后的号码、条纹和母球红点。台面按 32 × 16 个区域筛选附近的球，再计算灯面被球和球杆遮住的比例。
 

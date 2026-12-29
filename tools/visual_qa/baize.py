@@ -10,12 +10,13 @@ import re
 from pathlib import Path
 
 import numpy as np
-from scipy.ndimage import gaussian_filter
+from scipy.ndimage import gaussian_filter, map_coordinates
 
 from gt7 import load
-from run import TEMP, read_trajectory
+from run import SIZE, TEMP, read_trajectory
 
 
+LUMA = (0.2126, 0.7152, 0.0722)
 # Native pixels, away from balls, chalk, the shaft and cushion silhouettes.
 AIM_MIDDLE = (420, 490, 800, 580)
 REGIONS = {
@@ -23,7 +24,7 @@ REGIONS = {
         "far": (530, 415, 820, 460),
         "middle": AIM_MIDDLE,
         "bed": (250, 720, 730, 805),
-        "near": (250, 915, 730, 1000),
+        "near": (250, 635, 730, 705),
     },
     "aim": {"middle": AIM_MIDDLE},
     "free-zoom": {"middle": AIM_MIDDLE},
@@ -43,13 +44,35 @@ REGIONS = {
 
 def measure(image, box):
     rgb = np.asarray(image.crop(box))
-    y = rgb @ [0.2126, 0.7152, 0.0722]
+    y = rgb @ LUMA
     # Remove pixel-scale dither and broad gradients from the overhead lights.
     band = gaussian_filter(y, 0.8) - gaussian_filter(y, 3.0)
     return np.median(rgb, axis=(0, 1)), float(band.std())
 
 
-def compare(root):
+def nap_delta(images, sign):
+    """Measure the added texture at the same table positions from either end."""
+    # Match the two 46-degree grazing views in driver.rs. Sample a clear
+    # strip of the bed at 2 mm along the grain and 1 mm across it.
+    x, z = np.mgrid[-.30:.30:.002, -.20:-.08:.001]
+    bed = np.stack([x, np.full_like(x, .812), z], axis=-1)
+    target = np.array([0., .801, -.045])
+    eye = target + [sign * 1.12, .18, sign * .16]
+    forward = (target - eye) / np.linalg.norm(target - eye)
+    right = np.cross(forward, [0, 1, 0])
+    right /= np.linalg.norm(right)
+    up = np.cross(right, forward)
+    rays = bed - eye
+    w, h = SIZE
+    scale = (h / 2 / np.tan(np.radians(46 / 2))) / (rays @ forward)
+    pixels = [(h - 1) / 2 - scale * (rays @ up), (w - 1) / 2 + scale * (rays @ right)]
+    before, after = [np.asarray(image) @ LUMA for image in images]
+    delta = map_coordinates(after - before, pixels, order=1)
+    # Suppress broad illumination changes while retaining the short runs of pile.
+    return (delta - gaussian_filter(delta, 12)).ravel()
+
+
+def compare(root, *, check_nap=False):
     builds = ("studio-before", "studio-after")
     for build in builds:
         for mode in ("views", "free", "opening"):
@@ -61,8 +84,11 @@ def compare(root):
     if stride != other_stride or old != new:
         raise ValueError("Opening trajectory incomplete or changed")
     samples = {}
+    nap = {}
     for view, boxes in REGIONS.items():
         images = [load(root, build, view) for build in builds]
+        if check_nap and view in ("nap-with", "nap-against"):
+            nap[view] = nap_delta(images, -1 if view == "nap-with" else 1)
         for name, box in boxes.items():
             (a, x), (b, y) = (measure(image, box) for image in images)
             if min(x, y) == 0:
@@ -71,20 +97,28 @@ def compare(root):
                 box=box, rgb=[a.tolist(), b.tolist()], contrast=[round(x, 4), round(y, 4)],
                 gain_pct=round(100 * (y / x - 1), 2), max_channel_shift=float(np.abs(a - b).max()),
             )
-    return {
+    result = {
         "opening_steps": len(old) // stride,
         "opening_sha256": hashlib.sha256(old).hexdigest(),
         "regions": samples,
         "passed": (samples["free-opening/bed"]["max_channel_shift"] <= 3
                    and 30 <= samples["free-opening/middle"]["gain_pct"] <= 60),
     }
+    if check_nap:
+        # The added highlights should reverse from the other end of the table.
+        a, b = nap["nap-with"], nap["nap-against"]
+        correlation = float(np.corrcoef(a, b)[0, 1]) if min(a.std(), b.std()) > 0 else 0.
+        result["nap_correlation"] = round(correlation, 4)
+        result["passed"] &= correlation < -.3
+    return result
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=TEMP)
+    parser.add_argument("--nap", action="store_true", help="check local nap reversal against a uniform-lay build")
     args = parser.parse_args()
-    result = compare(args.root)
+    result = compare(args.root, check_nap=args.nap)
     print(json.dumps(result, indent=2))
     if not result["passed"]:
-        raise SystemExit("Check the cloth colour and aiming-view contrast")
+        raise SystemExit("Check the cloth colour, aiming-view contrast and nap response")
