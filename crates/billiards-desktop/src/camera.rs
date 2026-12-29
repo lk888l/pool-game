@@ -1,5 +1,9 @@
 //! A view is just the position of the pivot and the lens around it. Mouse
 //! gestures and smoothing belong to the person controlling it, never to a clip.
+mod follow;
+
+pub use follow::ShotCamera;
+
 use bevy::prelude::*;
 use billiards_domain::TableSpec;
 use billiards_sim::pocket::PocketPath;
@@ -10,6 +14,7 @@ use crate::surface;
 pub const DEFAULT_ELEVATION: f32 = 11.7_f32.to_radians();
 pub const DEFAULT_DISTANCE: f32 = 1.25;
 pub const DEFAULT_ZOOM: f32 = 0.6;
+pub const MIN_ZOOM: f32 = 0.5;
 pub const NEAR_M: f32 = 0.035;
 pub const FAR_M: f32 = 22.0;
 
@@ -32,7 +37,7 @@ pub fn rotate(yaw: f32, elevation: f32, angles: Vec2) -> (f32, f32) {
 }
 
 pub fn drag_zoom(zoom: f32, dy: f32) -> f32 {
-    (zoom * (dy / 320.).exp2()).clamp(0.5, 2.)
+    (zoom * (dy / 320.).exp2()).clamp(MIN_ZOOM, 2.)
 }
 
 pub fn scroll(distance: f32, lines: f32, minimum: f32) -> f32 {

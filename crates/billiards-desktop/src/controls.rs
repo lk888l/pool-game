@@ -8,7 +8,9 @@ pub use placement::{Placement, TableInput};
 pub(crate) use stroke::{ADDRESS_GAP_M, preview_speeds};
 use stroke::{Stroke, StrokeEvents, StrokeFrame};
 
-use crate::camera::{self, DEFAULT_DISTANCE, DEFAULT_ELEVATION, DEFAULT_ZOOM, OrbitCamera};
+use crate::camera::{
+    self, DEFAULT_DISTANCE, DEFAULT_ELEVATION, DEFAULT_ZOOM, OrbitCamera, ShotCamera,
+};
 use crate::chalk::Chalk;
 use crate::cue::clearance::{Clearance, CueAim};
 use crate::impact::CueImpact;
@@ -52,6 +54,7 @@ impl Plugin for ControlsPlugin {
                 RunFixedMainLoop,
                 (
                     return_break_cue,
+                    follow_shot,
                     refresh_aim.run_if(crate::hud::warmup::ready),
                 )
                     .chain()
@@ -169,7 +172,7 @@ impl ElevationEdit {
     }
 }
 
-/// The shot owns the cue and camera origin until release, even if a soft
+/// The shot owns the cue origin until release, even if a soft
 /// shot has already settled or the cue ball has been re-spotted.
 #[derive(Clone, Copy)]
 pub struct FollowThrough {
@@ -203,6 +206,7 @@ pub struct Controls {
     pub distance: f32,
     pub zoom: f32,
     pub zooming: bool,
+    shot_camera: Option<ShotCamera>,
     pub placement: Option<Placement>,
     pub overview: bool,
     /// The visible rack page is independent of the layout on the cloth.
@@ -236,6 +240,7 @@ impl Default for Controls {
             distance: DEFAULT_DISTANCE,
             zoom: DEFAULT_ZOOM,
             zooming: false,
+            shot_camera: None,
             placement: None,
             overview: false,
             practice_racks: false,
@@ -271,6 +276,12 @@ impl Controls {
 
     pub fn camera(&self, focus: Vec3) -> OrbitCamera {
         OrbitCamera::cue(focus, self.yaw, self.elevation, self.distance, self.zoom)
+    }
+
+    pub fn live_camera(&self, focus: Vec3) -> OrbitCamera {
+        self.shot_camera
+            .as_ref()
+            .map_or_else(|| self.camera(focus), |shot| shot.view)
     }
 
     pub fn observation(&self) -> Option<&Observer> {
@@ -446,6 +457,7 @@ impl Controls {
         self.stop_aiming();
         self.placement = None;
         self.last_shot = None;
+        self.shot_camera = None;
         self.retry_notice = 0.;
         self.finish = None;
         self.tip = CueTipOffset::CENTER;
@@ -504,6 +516,43 @@ fn return_break_cue(
         && !controls.holding_cue()
     {
         settings.quick_break = QuickBreak::Off;
+    }
+}
+
+/// Sample the same interval as the rendered balls. Keep this view current
+/// behind O, V and replay without touching their independent cameras.
+fn follow_shot(
+    mut controls: ResMut<Controls>,
+    session: Res<Session>,
+    sim: Res<SimState>,
+    time: Res<Time<Virtual>>,
+    fixed: Res<Time<Fixed>>,
+    camera: Single<&Camera, With<Camera3d>>,
+) {
+    let dt = time.delta_secs().min(0.05);
+    if session.phase() == SessionPhase::Ready {
+        // A very soft shot can settle while the player still holds S.
+        if controls.shot_camera.is_some() && controls.finish.is_none() {
+            let address = controls.camera(controls.cue_origin(&session, &sim));
+            controls
+                .shot_camera
+                .take_if(|shot| shot.restore(address, dt));
+        }
+        return;
+    }
+    let id = &session.setup().practice.cue_ball().id;
+    // Do not follow a scratch into the bag or along the return wires.
+    if let Some(shot) = &mut controls.shot_camera
+        && session.active_report().is_some()
+        && sim.balls.get(id).is_some_and(|b| !b.removed())
+        && let Some([a, b]) = sim.poses(id)
+    {
+        let pos = a.position.lerp(b.position, fixed.overstep_fraction());
+        let aspect = camera
+            .logical_viewport_size()
+            .filter(|s| s.min_element() > 0.)
+            .map_or(16. / 9., |s| s.x / s.y);
+        shot.follow(pos.xz(), aspect, dt);
     }
 }
 
@@ -634,8 +683,8 @@ fn read_input(
         && !new_setup;
     if observing_input && !was_observing && input.keys.just_pressed(KeyCode::KeyV) {
         controls.placement = None;
-        // The original pivot remains fixed while the cue ball rolls, even
-        // after the cue disappears and before the first fixed step.
+        // Observation always opens at the recorded strike, independently
+        // of how far the live camera has travelled since contact.
         let view = if session.phase() == SessionPhase::InMotion || controls.finish.is_some() {
             replay.strike_camera()
         } else {
@@ -761,6 +810,20 @@ fn read_input(
     }
     if controls.holding_cue() {
         return;
+    }
+    // Once the player takes aim again, no residual camera movement may
+    // change the sight line while adjusting the shot or placing a ball.
+    if controls.shot_camera.is_some() {
+        use KeyCode::*;
+        if (!released && input.motion.delta != Vec2::ZERO)
+            || input.scroll_lines() != 0.
+            || left_click
+            || input
+                .keys
+                .any_just_pressed([KeyS, KeyT, KeyW, KeyM, KeyB, KeyE])
+        {
+            controls.shot_camera = None;
+        }
     }
     // A short shot can settle while S is still held. Return the borrowed cue
     // before handling e.g. Shift+T on the same frame as the later release.
@@ -907,12 +970,17 @@ fn read_input(
     }
     let stroking = input.keys.pressed(KeyCode::KeyS) || controls.stroke.is_some();
     let fine = shift || input.buttons.pressed(MouseButton::Right);
+    let wide = !controls.overview && input.keys.just_pressed(KeyCode::KeyW);
+    if wide {
+        controls.zoom = camera::MIN_ZOOM;
+    }
     // Only start a drag in cue view. Recapture, placing a ball and stroking
     // cannot turn into a zoom even if the left button is still held.
-    if !controls.overview && !stroking && (left_click || controls.zooming) {
+    let drag = !controls.overview && !stroking && (left_click || controls.zooming);
+    if drag || (wide && !stroking && !test_stroke) {
         controls.stop_aiming();
-        controls.zooming = input.buttons.pressed(MouseButton::Left);
-        if controls.zooming {
+        controls.zooming = drag && input.buttons.pressed(MouseButton::Left);
+        if controls.zooming && !wide {
             controls.zoom = camera::drag_zoom(controls.zoom, delta.y);
         }
         return;
@@ -987,7 +1055,9 @@ fn read_input(
                 stroke.trace
             });
             let anchor = controls.cue_origin(&session, &table.sim);
-            replay.prepare(impact, hand, controls.camera(anchor));
+            let camera = controls.camera(anchor);
+            replay.prepare(impact, hand, camera);
+            controls.shot_camera = Some(ShotCamera::new(camera));
             controls.last_shot = Some(shot);
             // Ball rendering interpolates from the previous fixed snapshot.
             // Tick one's starting pose is displayed one fixed interval later.
@@ -1038,6 +1108,7 @@ mod tests {
     mod racks;
     mod replay;
     mod retry;
+    mod shot_camera;
     mod side_spin;
     use super::*;
 

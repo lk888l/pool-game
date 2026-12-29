@@ -460,16 +460,10 @@ fn camera_view(table: &TableSpec, anchor: Vec3, controls: &Controls) -> (Transfo
             .looking_to(Vec3::NEG_Y, Vec3::NEG_Z);
         return (pose, Lens::Overview);
     }
-    controls.camera(anchor).view(table, 16. / 9.)
+    controls.live_camera(anchor).view(table, 16. / 9.)
 }
 
 type PlayerCamera = (With<Camera3d>, Without<Cue>);
-
-#[derive(Default)]
-pub struct ViewState {
-    anchor: Vec3,
-    projection: Option<(u64, Lens)>,
-}
 
 impl CueLine {
     fn strike(shot: ShotCommand, radius: f32, kind: CueKind) -> Self {
@@ -529,15 +523,11 @@ pub fn update_view(
     (time, fixed): (Res<Time>, Res<Time<Fixed>>),
     camera: Single<(&mut Transform, &mut Projection, &Camera), PlayerCamera>,
     cue: Single<(&mut Transform, &mut Visibility, &mut ShaftBend), With<Cue>>,
-    mut state: Local<ViewState>,
+    mut last_projection: Local<Option<(u64, Lens)>>,
 ) {
     let table = &session.setup().table;
     let ready = session.phase() == SessionPhase::Ready;
-    if let Some(finish) = controls.finish {
-        state.anchor = finish.anchor;
-    } else if ready || state.anchor == Vec3::ZERO {
-        state.anchor = controls.cue_origin(&session, &sim);
-    }
+    let cue_origin = controls.cue_origin(&session, &sim);
     let (mut camera, mut projection, viewport) = camera.into_inner();
     let observer = replay
         .active()
@@ -549,7 +539,7 @@ pub fn update_view(
             .map_or(16. / 9., |s| s.x / s.y.max(1.));
         observer.camera.view(table, aspect)
     } else {
-        camera_view(table, state.anchor, &controls)
+        camera_view(table, cue_origin, &controls)
     };
     camera.set_if_neq(pose);
     let (mut cue, mut visible, mut bend) = cue.into_inner();
@@ -580,14 +570,14 @@ pub fn update_view(
             controls.cue_angle(),
         );
         let pose = (ready && !controls.blocked()).then(|| (-controls.cue_gap(), line.axis));
-        (state.anchor, line, pose, controls.bend_m())
+        (cue_origin, line, pose, controls.bend_m())
     };
     let show_cue =
         replay.player.is_some() || (!controls.overhead() && controls.placement.is_none());
     let view = (session.generation(), lens);
-    if state.projection != Some(view) {
+    if *last_projection != Some(view) {
         *projection = view_projection(table, lens);
-        state.projection = Some(view);
+        *last_projection = Some(view);
     }
     let Some((mut advance, axis)) = pose.filter(|_| show_cue) else {
         visible.set_if_neq(Visibility::Hidden);

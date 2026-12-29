@@ -568,13 +568,13 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
         return lang.text(
             concat!(
                 "横移瞄准  ·  纵移调整视角  ·  滚轮调视距  ·  Shift 或右键精瞄\n",
-                "按住左键前推缩小、后拉放大（默认 0.6 倍）  ·  按住 M 移母球，松开放下  ·  右键取消\n",
+                "左键前推缩小、后拉放大  ·  W 缩到 0.5 倍  ·  按住 M 移母球，松开放下  ·  右键取消\n",
                 "O 俯视  ·  拖动桌上球或球盘里的球  ·  点选摆法或按 8 / 9 / 6 / 4 重摆\n",
                 "俯视时按 P 切换普通摆球和练球球形  ·  练球页按 1 横向蛇彩、2 纵向蛇彩\n",
                 "V 定点观察  ·  按住 V 移动鼠标平移焦点，松开后绕焦点旋转  ·  按 S 退出观察\n",
                 "按住 E 移动鼠标调打点  ·  Shift 微调  ·  右键回中  ·  松开 E 确认\n",
                 "G 给当前球杆补粉  ·  右上白圈标出皮头接触区，蓝色为巧粉，褐色为磨损\n",
-                "按住 S 后拉再前推，触球前松开取消，触球后可继续前推送杆，松开隐藏\n",
+                "按住 S 后拉前推，触球前松开取消，触球后可送杆  ·  镜头自动跟随白球，停稳后恢复倍率\n",
                 "避障优先保留打点，抬到 7° 仍受阻时上移打点  ·  仅剩原地侧旋时，按空格跳过余转\n",
                 "按住 B 向上抬杆、向下降杆  ·  Shift 微调  ·  右键复位  ·  松开 B 确认  ·  Esc 取消\n",
                 "轻点 B 单次开球，打完自动换回  ·  C 换杆  ·  F2 调硬弹、皮头与音量  ·  F2 后按 K 三杆校准\n",
@@ -584,13 +584,13 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
             ),
             concat!(
                 "Move to aim and tilt. Scroll to adjust distance. Drag LMB up to zoom out, down to zoom in.\n",
-                "Zoom starts at 0.6×. Hold M to move the cue ball, release to place. RMB cancels.\n",
+                "W  Zoom out to 0.5×. Hold M to move the cue ball, release to place. RMB cancels.\n",
                 "O  Overview. Drag balls from table or tray. Click a rack or press 8 / 9 / 6 / 4.\n",
                 "In overview, P switches between opening racks and practice. 1  Horizontal snake, 2  Vertical snake.\n",
                 "V  Observe. Hold V and move the mouse to pan. Release V to orbit. Tap S to leave.\n",
                 "Hold E and move to set spin. Shift for precision, RMB to center. Release E to confirm.\n",
                 "G  Chalk the current cue. The white ring marks contact. Blue is chalk, brown is exposed leather.\n",
-                "Hold S to stroke and follow through. Release early to cancel or after contact to hide.\n",
+                "Hold S to stroke. Release early to cancel. The camera follows the cue ball and restores zoom at rest.\n",
                 "Auto clearance raises the cue to 7° before raising the tip. Space skips spin in place.\n",
                 "Hold B and move up or down to elevate. Shift for precision, RMB resets. Release to confirm.\n",
                 "Tap B  Single break     C  Cycle cue     F2  Cue feel, tip & volume     F2 then K  Calibrate\n",
@@ -638,8 +638,8 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
     }
     if controls.withdrawal().is_some() {
         return lang.text(
-            "前推越快力度越大     提前松开 S 取消     触球后继续前推送杆，手停收杆",
-            "Push faster for power. Release S early to cancel. Keep pushing after contact to follow through.",
+            "前推越快力度越大     W 缩到 0.5 倍     提前松开 S 取消     触球后继续前推送杆，手停收杆",
+            "Push faster for power. W  Zoom out to 0.5×. Release S early to cancel. Keep pushing to follow through.",
         );
     }
     lang.text(
