@@ -568,13 +568,13 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
         return lang.text(
             concat!(
                 "横移瞄准  ·  纵移调整视角  ·  滚轮调视距  ·  Shift 或右键精瞄\n",
-                "左键前推缩小、后拉放大  ·  W 缩到 0.5 倍  ·  按住 M 移母球，松开放下  ·  右键取消\n",
+                "左键前推缩小、后拉放大  ·  按住 W 缩到 0.45 倍，松开恢复  ·  按住 M 移母球，松开放下，右键取消\n",
                 "O 俯视  ·  拖动桌上球或球盘里的球  ·  点选摆法或按 8 / 9 / 6 / 4 重摆\n",
                 "俯视时按 P 切换普通摆球和练球球形  ·  练球页按 1 横向蛇彩、2 纵向蛇彩\n",
                 "V 定点观察  ·  按住 V 移动鼠标平移焦点，松开后绕焦点旋转  ·  按 S 退出观察\n",
                 "按住 E 移动鼠标调打点  ·  Shift 微调  ·  右键回中  ·  松开 E 确认\n",
                 "G 给当前球杆补粉  ·  右上白圈标出皮头接触区，蓝色为巧粉，褐色为磨损\n",
-                "按住 S 后拉前推，触球前松开取消，触球后可送杆  ·  镜头自动跟随白球，停稳后恢复倍率\n",
+                "按住 S 后拉前推，触球前松开取消，触球后可送杆  ·  走球时按 W 固定 0.45 倍，鼠标转动，按住 V 平移焦点\n",
                 "避障优先保留打点，抬到 7° 仍受阻时上移打点  ·  仅剩原地侧旋时，按空格跳过余转\n",
                 "按住 B 向上抬杆、向下降杆  ·  Shift 微调  ·  右键复位  ·  松开 B 确认  ·  Esc 取消\n",
                 "轻点 B 单次开球，打完自动换回  ·  C 换杆  ·  F2 调硬弹、皮头与音量  ·  F2 后按 K 三杆校准\n",
@@ -584,13 +584,13 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
             ),
             concat!(
                 "Move to aim and tilt. Scroll to adjust distance. Drag LMB up to zoom out, down to zoom in.\n",
-                "W  Zoom out to 0.5×. Hold M to move the cue ball, release to place. RMB cancels.\n",
+                "Hold W for 0.45×. Release to restore zoom. Hold M to move the cue ball, release to place. RMB cancels.\n",
                 "O  Overview. Drag balls from table or tray. Click a rack or press 8 / 9 / 6 / 4.\n",
                 "In overview, P switches between opening racks and practice. 1  Horizontal snake, 2  Vertical snake.\n",
                 "V  Observe. Hold V and move the mouse to pan. Release V to orbit. Tap S to leave.\n",
                 "Hold E and move to set spin. Shift for precision, RMB to center. Release E to confirm.\n",
                 "G  Chalk the current cue. The white ring marks contact. Blue is chalk, brown is exposed leather.\n",
-                "Hold S to stroke. Release early to cancel. The camera follows the cue ball and restores zoom at rest.\n",
+                "Hold S to stroke. Release early to cancel. After impact, tap W to lock 0.45×. Move to orbit, hold V to pan.\n",
                 "Auto clearance raises the cue to 7° before raising the tip. Space skips spin in place.\n",
                 "Hold B and move up or down to elevate. Shift for precision, RMB resets. Release to confirm.\n",
                 "Tap B  Single break     C  Cycle cue     F2  Cue feel, tip & volume     F2 then K  Calibrate\n",
@@ -638,13 +638,13 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
     }
     if controls.withdrawal().is_some() {
         return lang.text(
-            "前推越快力度越大     W 缩到 0.5 倍     提前松开 S 取消     触球后继续前推送杆，手停收杆",
-            "Push faster for power. W  Zoom out to 0.5×. Release S early to cancel. Keep pushing to follow through.",
+            "前推越快力度越大     按住 W 缩到 0.45 倍，松开恢复     提前松开 S 取消     触球后可继续前推送杆",
+            "Push faster for power. Hold W for 0.45×. Release S early to cancel. Keep pushing to follow through.",
         );
     }
     lang.text(
-        "按住 S  后拉前推    按住 B  抬杆    轻点 B  开球杆    E  打点    按住 M  移母球    V  定点观察    O  摆球    C  换杆    F1  重打上一杆    F2  设置    R  回放    H  帮助",
-        "Hold S  Stroke    Hold B  Elevate    Tap B  Break    E  Spin    Hold M  Move cue ball    V  Observe    O  Racks    C  Cue    F1  Retry    F2  Settings    R  Replay    H  Help",
+        "按住 S  后拉前推    按住 W  拉远    按住 B  抬杆    轻点 B  开球杆    E  打点    按住 M  移母球    V  观察    O  摆球    C  换杆    F1  重打    F2  设置    R  回放    H  帮助",
+        "Hold S  Stroke    Hold W  Zoom out    Hold B  Elevate    Tap B  Break    E  Spin    M  Move cue ball    V  Observe    O  Racks    C  Cue    F1  Retry    F2  Settings    R  Replay    H  Help",
     )
 }
 
@@ -966,40 +966,34 @@ pub fn refresh(
                     "开球杆仅用于这一杆     按住 S 后拉再快速前推     Shift + T  大力试杆     B  换回常用杆",
                     "Break cue for one shot     Hold S, pull back and push quickly     Shift + T  Hard shot     B  Cancel",
                 ).to_owned(),
-            Label::Hint if controls.engaged && !controls.help && controls.holding_cue() => {
-                if session.phase() == SessionPhase::Ready {
-                    lang.text(
-                        "松开 S，瞄准下一杆     F1  重打上一杆     R  回放上一杆",
-                        "Release S to aim the next shot     F1  Retry last shot     R  Replay last shot",
-                    )
-                } else if sim.only_spinning() {
-                    lang.text(
-                        "松开 S  隐藏球杆     空格  跳过余转     R  回放上一杆",
-                        "Release S to hide the cue     Space  Skip remaining spin     R  Replay last shot",
-                    )
+            Label::Hint if controls.engaged && !controls.help && controls.holding_cue()
+                && session.phase() == SessionPhase::Ready => lang.text(
+                "松开 S，瞄准下一杆     F1  重打上一杆     R  回放上一杆",
+                "Release S to aim the next shot     F1  Retry last shot     R  Replay last shot",
+            ).to_owned(),
+            Label::Hint if session.phase() == SessionPhase::InMotion
+                && controls.engaged && !controls.help => {
+                let hand = if controls.holding_cue() {
+                    lang.text("松开 S  隐藏球杆     ", "Release S to hide the cue     ")
                 } else {
-                    lang.text(
-                        "松开 S  隐藏球杆     V  定点观察     O  俯视     R  回放上一杆",
-                        "Release S to hide the cue     V  Observe     O  Overview     R  Replay last shot",
-                    )
-                }.to_owned()
-            }
-            Label::Hint if controls.engaged && !controls.help && sim.only_spinning() => lang
-                .text(
-                    "空格  跳过余转     O  俯视     R  回放上一杆",
-                    "Space  Skip remaining spin     O  Overview     R  Replay last shot",
-                )
-                .to_owned(),
-            Label::Hint
-                if session.phase() == SessionPhase::InMotion
-                    && controls.engaged
-                    && !controls.help =>
-            {
-                lang.text(
-                    "V  定点观察     O  俯视     R  回放上一杆     停球后按 F2 调整打感",
-                    "V  Observe     O  Overview     R  Replay last shot     F2  Adjust when settled",
-                )
-                .to_owned()
+                    ""
+                };
+                let view = if controls.overview {
+                    lang.text("O  返回杆后     V  定点观察", "O  Cue view     V  Observe")
+                } else if controls.wide_shot() {
+                    lang.text("0.45 倍     鼠标旋转     按住 V 平移焦点     滚轮调视距     O  俯视", "0.45×     Move to orbit     Hold V to pan     Scroll for distance     O  Overview")
+                } else if controls.wide_held {
+                    lang.text("松开 W 恢复倍率，再按 W 自由观察     O  俯视     V  定点观察", "Release W to restore zoom, tap W again to orbit     O  Overview     V  Observe")
+                } else {
+                    lang.text("W  0.45 倍自由观察     O  俯视     V  定点观察", "W  Orbit at 0.45×     O  Overview     V  Observe")
+                };
+                let replay = lang.text("R  回放上一杆", "R  Replay last shot");
+                let extra = if sim.only_spinning() {
+                    lang.text("     空格  跳过余转", "     Space  Skip remaining spin")
+                } else {
+                    lang.text("     停球后按 F2 调整打感", "     F2  Adjust when settled")
+                };
+                format!("{hand}{view}     {replay}{extra}")
             }
             Label::Hint => hint(&lang, &controls, session.phase()).to_owned(),
         };

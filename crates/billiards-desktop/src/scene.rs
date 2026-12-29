@@ -623,6 +623,7 @@ pub fn update_view(
 #[cfg(test)]
 mod view_tests {
     use super::*;
+    use crate::camera::MIN_ZOOM;
 
     fn table() -> TableSpec {
         ron::from_str(include_str!("../../../assets/tables/chinese-nine-foot.ron")).unwrap()
@@ -793,7 +794,7 @@ mod view_tests {
         let edge = Vec3::Z * table.ball_radius_m;
         controls.zoom = 1.0;
         let normal = clip_from_world(&table, Vec3::ZERO, &controls, viewport);
-        for expected in [0.5, 0.6, 0.68, 0.95, 1.0, 1.21, 1.61, 2.0] {
+        for expected in [MIN_ZOOM, 0.5, 0.6, 0.68, 0.95, 1.0, 1.21, 1.61, 2.0] {
             controls.zoom = expected;
             let zoomed = clip_from_world(&table, Vec3::ZERO, &controls, viewport);
             let scale = zoomed.project_point3(edge).x / normal.project_point3(edge).x;
@@ -814,7 +815,7 @@ mod view_tests {
             let projection = view_projection(&table, lens).get_clip_from_view();
             let vertical_fov = 2.0 * projection.y_axis.y.recip().atan();
             assert!((vertical_fov.to_degrees() - 20.0).abs() < 1e-4);
-            for zoom in [0.5, 0.7, 0.99] {
+            for zoom in [MIN_ZOOM, 0.5, 0.7, 0.99] {
                 controls.zoom = zoom;
                 let (pose, lens) = camera_view(&table, ball, &controls);
                 let pulled_back = view_projection(&table, lens).get_clip_from_view();
@@ -829,7 +830,7 @@ mod view_tests {
     fn maximum_pullback_clips_nearby_walls_but_keeps_the_table() {
         let table = table();
         let mut controls = Controls::default();
-        controls.zoom = 0.5;
+        controls.zoom = MIN_ZOOM;
         controls.distance = 2.70;
         controls.elevation = 0.12;
         let ball = Vec3::new(1.16, table.height_m + table.ball_radius_m, 0.53);
@@ -859,7 +860,7 @@ mod view_tests {
         let viewport = Vec2::new(1920.0, 1080.0);
         controls.zoom = 1.0;
         let normal = clip_from_world(&table, Vec3::ZERO, &controls, viewport);
-        controls.zoom = 0.5;
+        controls.zoom = MIN_ZOOM;
         let pulled_back = clip_from_world(&table, Vec3::ZERO, &controls, viewport);
         for z in [-table.width_m / 2.0, table.width_m / 2.0] {
             let rail = Vec3::Z * z;

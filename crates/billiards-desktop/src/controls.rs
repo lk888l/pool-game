@@ -4,6 +4,7 @@ mod retry;
 mod stroke;
 
 pub use observer::Observer;
+use observer::ShotView;
 pub use placement::{Placement, TableInput};
 pub(crate) use stroke::{ADDRESS_GAP_M, preview_speeds};
 use stroke::{Stroke, StrokeEvents, StrokeFrame};
@@ -204,9 +205,11 @@ pub struct Controls {
     pub yaw: f32,
     pub elevation: f32,
     pub distance: f32,
+    /// Magnification chosen by dragging. W only overrides the live view.
     pub zoom: f32,
     pub zooming: bool,
-    shot_camera: Option<ShotCamera>,
+    pub wide_held: bool,
+    shot_camera: Option<ShotView>,
     pub placement: Option<Placement>,
     pub overview: bool,
     /// The visible rack page is independent of the layout on the cloth.
@@ -240,6 +243,7 @@ impl Default for Controls {
             distance: DEFAULT_DISTANCE,
             zoom: DEFAULT_ZOOM,
             zooming: false,
+            wide_held: false,
             shot_camera: None,
             placement: None,
             overview: false,
@@ -274,14 +278,32 @@ impl Controls {
         camera::direction(self.yaw)
     }
 
+    fn aim_zoom(&self) -> f32 {
+        if self.wide_held {
+            camera::MIN_ZOOM
+        } else {
+            self.zoom
+        }
+    }
+
     pub fn camera(&self, focus: Vec3) -> OrbitCamera {
-        OrbitCamera::cue(focus, self.yaw, self.elevation, self.distance, self.zoom)
+        OrbitCamera::cue(
+            focus,
+            self.yaw,
+            self.elevation,
+            self.distance,
+            self.aim_zoom(),
+        )
     }
 
     pub fn live_camera(&self, focus: Vec3) -> OrbitCamera {
         self.shot_camera
             .as_ref()
-            .map_or_else(|| self.camera(focus), |shot| shot.view)
+            .map_or_else(|| self.camera(focus), ShotView::camera)
+    }
+
+    pub fn wide_shot(&self) -> bool {
+        matches!(self.shot_camera, Some(ShotView::Wide { .. }))
     }
 
     pub fn observation(&self) -> Option<&Observer> {
@@ -454,6 +476,7 @@ impl Controls {
         self.yaw = aim.z.atan2(aim.x);
         self.elevation = DEFAULT_ELEVATION;
         self.distance = DEFAULT_DISTANCE;
+        self.wide_held = false;
         self.stop_aiming();
         self.placement = None;
         self.last_shot = None;
@@ -530,20 +553,30 @@ fn follow_shot(
     camera: Single<&Camera, With<Camera3d>>,
 ) {
     let dt = time.delta_secs().min(0.05);
-    if session.phase() == SessionPhase::Ready {
-        // A very soft shot can settle while the player still holds S.
-        if controls.shot_camera.is_some() && controls.finish.is_none() {
-            let address = controls.camera(controls.cue_origin(&session, &sim));
-            controls
-                .shot_camera
-                .take_if(|shot| shot.restore(address, dt));
-        }
+    let zoom = controls.aim_zoom();
+    // A very soft shot can settle while the player still holds S.
+    let restore = session.phase() == SessionPhase::Ready && controls.finish.is_none();
+    let Some(shot) = &mut controls.shot_camera else {
+        return;
+    };
+    if let ShotView::Follow(camera) = shot
+        && camera.sync_zoom(zoom)
+    {
         return;
     }
+    if restore {
+        let address = controls.camera(controls.cue_origin(&session, &sim));
+        controls
+            .shot_camera
+            .take_if(|shot| shot.restore(address, dt));
+        return;
+    }
+    let ShotView::Follow(shot) = shot else {
+        return;
+    };
     let id = &session.setup().practice.cue_ball().id;
     // Do not follow a scratch into the bag or along the return wires.
-    if let Some(shot) = &mut controls.shot_camera
-        && session.active_report().is_some()
+    if session.active_report().is_some()
         && sim.balls.get(id).is_some_and(|b| !b.removed())
         && let Some([a, b]) = sim.poses(id)
     {
@@ -599,6 +632,11 @@ fn read_input(
     ),
 ) {
     let (window, mut cursor) = window.into_inner();
+    // Only a press made in cue view can start a hold. Early exits (settings,
+    // observation, focus loss, etc.) must never leave a temporary zoom behind.
+    let holding_wide = std::mem::take(&mut controls.wide_held)
+        && input.keys.pressed(KeyCode::KeyW)
+        && !input.keys.just_released(KeyCode::KeyW);
     let stroke_frame = events.read(
         controls.stroke.is_some() || controls.holding_cue(),
         &input.keys,
@@ -681,7 +719,24 @@ fn read_input(
         && !replaying
         && !toggle_view
         && !new_setup;
-    if observing_input && !was_observing && input.keys.just_pressed(KeyCode::KeyV) {
+    // A hold carried through contact is still temporary. Only a fresh W
+    // press takes over tracking, and V then pans this view in place.
+    let rolling_view = observing_input
+        && !was_observing
+        && !controls.overview
+        && session.phase() == SessionPhase::InMotion;
+    let start_wide = rolling_view
+        && !holding_wide
+        && !controls.wide_shot()
+        && input.keys.just_pressed(KeyCode::KeyW);
+    if start_wide && let Some(shot) = &mut controls.shot_camera {
+        shot.widen();
+    }
+    let wide_input = rolling_view && controls.wide_shot();
+    if !wide_input && let Some(ShotView::Wide { observer, .. }) = &mut controls.shot_camera {
+        observer.stop_motion();
+    }
+    if observing_input && !was_observing && !wide_input && input.keys.just_pressed(KeyCode::KeyV) {
         controls.placement = None;
         // Observation always opens at the recorded strike, independently
         // of how far the live camera has travelled since contact.
@@ -708,6 +763,7 @@ fn read_input(
         && !controls.overview
         && !toggle_view
         && !was_observing
+        && !wide_input
         && controls.observer.is_none()
     {
         finish.track(&stroke_frame, 0., &clock, replay);
@@ -801,6 +857,19 @@ fn read_input(
         controls.chalk_notice = Some((settings.cue(), time.elapsed_secs_f64() + 0.85));
     }
     if session.phase() != SessionPhase::Ready {
+        controls.wide_held = holding_wide;
+        if wide_input
+            && !grab_changed
+            && (!start_wide || input.keys.pressed(KeyCode::KeyV))
+            && let Some(ShotView::Wide { observer, .. }) = &mut controls.shot_camera
+        {
+            observer.adjust(
+                &input,
+                &session.setup().table,
+                settings.aim(),
+                time.delta_secs(),
+            );
+        }
         if input.keys.just_pressed(KeyCode::Space) {
             session.skip_spin(&mut table.sim);
         }
@@ -809,13 +878,18 @@ fn read_input(
         return;
     }
     if controls.holding_cue() {
+        controls.wide_held = holding_wide;
         return;
     }
+    // A V pan can outlast the moving balls. Its remaining mouse motion
+    // belongs to the previous shot, even after the camera has returned.
+    let mut ignore_motion =
+        new_setup || grab_changed || released || input.keys.pressed(KeyCode::KeyV);
     // Once the player takes aim again, no residual camera movement may
     // change the sight line while adjusting the shot or placing a ball.
     if controls.shot_camera.is_some() {
         use KeyCode::*;
-        if (!released && input.motion.delta != Vec2::ZERO)
+        if (!ignore_motion && input.motion.delta != Vec2::ZERO)
             || input.scroll_lines() != 0.
             || left_click
             || input
@@ -879,7 +953,6 @@ fn read_input(
         controls.stop_aiming();
         return;
     }
-    let mut ignore_motion = new_setup || grab_changed || released;
     let mut delta = if ignore_motion {
         Vec2::ZERO
     } else {
@@ -954,6 +1027,8 @@ fn read_input(
         delta = Vec2::ZERO;
         ignore_motion = true;
     }
+    let wide = !controls.overview && input.keys.just_pressed(KeyCode::KeyW);
+    controls.wide_held = holding_wide || (wide && input.keys.pressed(KeyCode::KeyW));
     // A single input frame can commit E/B, switch cues, and strike, without
     // an intervening render. Resolve that setup before accepting the gesture.
     if controls.stroke.is_none() && (test_stroke || start_stroke) {
@@ -970,17 +1045,16 @@ fn read_input(
     }
     let stroking = input.keys.pressed(KeyCode::KeyS) || controls.stroke.is_some();
     let fine = shift || input.buttons.pressed(MouseButton::Right);
-    let wide = !controls.overview && input.keys.just_pressed(KeyCode::KeyW);
-    if wide {
-        controls.zoom = camera::MIN_ZOOM;
-    }
     // Only start a drag in cue view. Recapture, placing a ball and stroking
     // cannot turn into a zoom even if the left button is still held.
-    let drag = !controls.overview && !stroking && (left_click || controls.zooming);
+    let left_down = input.buttons.pressed(MouseButton::Left);
+    let drag = !controls.overview
+        && !stroking
+        && (left_click || controls.zooming || (controls.wide_held && left_down));
     if drag || (wide && !stroking && !test_stroke) {
         controls.stop_aiming();
-        controls.zooming = drag && input.buttons.pressed(MouseButton::Left);
-        if controls.zooming && !wide {
+        controls.zooming = drag && !controls.wide_held && left_down;
+        if controls.zooming {
             controls.zoom = camera::drag_zoom(controls.zoom, delta.y);
         }
         return;
@@ -1057,7 +1131,7 @@ fn read_input(
             let anchor = controls.cue_origin(&session, &table.sim);
             let camera = controls.camera(anchor);
             replay.prepare(impact, hand, camera);
-            controls.shot_camera = Some(ShotCamera::new(camera));
+            controls.shot_camera = Some(ShotView::Follow(ShotCamera::new(camera)));
             controls.last_shot = Some(shot);
             // Ball rendering interpolates from the previous fixed snapshot.
             // Tick one's starting pose is displayed one fixed interval later.
@@ -2309,7 +2383,7 @@ mod tests {
         player.frame(&[], true, Vec2::new(0., 400.));
         assert_eq!(player.controls().zoom, 2.);
         player.frame(&[], true, Vec2::new(100., -920.));
-        assert_eq!(player.controls().zoom, 0.5);
+        assert_eq!(player.controls().zoom, camera::MIN_ZOOM);
         player.frame(&[], false, Vec2::ZERO);
         assert_eq!(player.controls().yaw, 0.);
         assert_eq!(player.controls().elevation, DEFAULT_ELEVATION);
@@ -2319,7 +2393,7 @@ mod tests {
         player.key(KeyCode::KeyO);
         player.frame(&[], true, Vec2::splat(100.));
         player.key(KeyCode::KeyO);
-        assert_eq!(player.controls().zoom, 0.5);
+        assert_eq!(player.controls().zoom, camera::MIN_ZOOM);
     }
 
     #[test]

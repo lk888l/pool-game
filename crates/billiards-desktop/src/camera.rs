@@ -14,7 +14,7 @@ use crate::surface;
 pub const DEFAULT_ELEVATION: f32 = 11.7_f32.to_radians();
 pub const DEFAULT_DISTANCE: f32 = 1.25;
 pub const DEFAULT_ZOOM: f32 = 0.6;
-pub const MIN_ZOOM: f32 = 0.5;
+pub const MIN_ZOOM: f32 = 0.45;
 pub const NEAR_M: f32 = 0.035;
 pub const FAR_M: f32 = 22.0;
 

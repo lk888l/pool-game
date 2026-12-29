@@ -22,7 +22,9 @@ fn panning_stops_at_the_table_edges_and_reverses_without_overshoot() {
         );
     }
     let point = p.observer().focus;
-    for (sign, zoom, distance, elevation) in [(1., 2., 0.80, 1.12), (-1., 0.5, 2.70, 0.12)] {
+    for (sign, zoom, distance, elevation) in
+        [(1., 2., 0.80, 1.12), (-1., camera::MIN_ZOOM, 2.70, 0.12)]
+    {
         p.frame(&[], true, Vec2::Y * sign * 5000.);
         p.frame(&[], false, Vec2::ZERO);
         p.scroll(sign * 100.);

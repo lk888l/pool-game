@@ -32,6 +32,19 @@ impl ShotCamera {
         }
     }
 
+    /// Releasing W after contact restores the player's lens without losing
+    /// the pan. Let that exact magnification reach the screen before tracking.
+    pub fn sync_zoom(&mut self, zoom: f32) -> bool {
+        if self.initial_zoom == zoom {
+            return false;
+        }
+        self.view.zoom = zoom;
+        self.initial_zoom = zoom;
+        self.target_zoom = zoom;
+        self.returning = None;
+        true
+    }
+
     fn screen_offset(&self, ball: Vec3, aspect: f32) -> Vec2 {
         let eye = self.view.pose();
         let rotation = eye.rotation.inverse();
@@ -152,7 +165,7 @@ mod tests {
     #[test]
     fn dead_zone_uses_the_projected_pivot_and_has_hysteresis() {
         for aspect in [0.75, 1.6, 16. / 9., 2.4] {
-            for zoom in [0.5, 0.6, 1., 2.] {
+            for zoom in [MIN_ZOOM, 0.6, 1., 2.] {
                 let view = OrbitCamera::cue(Vec3::Y, 0., 1.12, 1.25, zoom);
                 let mut shot = ShotCamera::new(view);
                 let eye = view.pose();

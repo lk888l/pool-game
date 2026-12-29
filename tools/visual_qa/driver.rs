@@ -439,11 +439,15 @@ fn free_play(
             let ball = Vec3::new(cue.x, table.height_m + table.ball_radius_m, cue.z);
             let distance = camera.1.translation().distance(ball);
             if review.snapshots == 2 {
-                assert_eq!(controls.zoom, 0.5);
+                #[cfg(feature = "review-orbit")]
+                let minimum = crate::camera::MIN_ZOOM;
+                #[cfg(not(feature = "review-orbit"))]
+                let minimum = 0.5_f32;
+                assert_eq!(controls.zoom, minimum);
                 assert!((lens.fov.to_degrees() - 20.).abs() < 0.01);
-                assert!((distance - 2. * controls.distance).abs() < 1e-4);
-                // Drag from 0.5x through 1x to sqrt(2)x.
-                motion.delta = Vec2::new(80., 480.);
+                assert!((distance - controls.distance / minimum).abs() < 1e-4);
+                // Drag from the current minimum through 1x to sqrt(2)x.
+                motion.delta = Vec2::new(80., 320. * (std::f32::consts::SQRT_2 / minimum).log2());
             } else {
                 assert!((controls.zoom - std::f32::consts::SQRT_2).abs() < 1e-5);
                 assert!((13.8..14.6).contains(&lens.fov.to_degrees()));
