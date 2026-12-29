@@ -27,6 +27,9 @@ include!("clearance_review.rs");
 #[cfg(feature = "review-flex")]
 include!("flex_review.rs");
 
+#[cfg(feature = "review-orbit")]
+include!("cue_review.rs");
+
 const PROFILE_FRAMES: usize = 84;
 
 // The same driver also builds historical workspaces for visual comparisons.
@@ -59,6 +62,8 @@ impl Plugin for VisualReview {
                     rack_review,
                     #[cfg(feature = "review-orbit")]
                     orbit_review,
+                    #[cfg(feature = "review-orbit")]
+                    cue_review,
                     #[cfg(feature = "review-stroke")]
                     stroke_review,
                     #[cfg(feature = "review-stroke")]
@@ -128,7 +133,7 @@ impl Plugin for VisualReview {
         if review.is_break()
             || matches!(
                 review.mode.as_str(),
-                "motion" | "shots" | "replay" | "flex" | "orbit"
+                "motion" | "shots" | "replay" | "flex" | "orbit" | "cue-finish"
             )
         {
             app.add_systems(
@@ -169,7 +174,7 @@ impl Plugin for VisualReview {
                 .add_systems(ExtractSchedule, advance_view_clock);
         } else if matches!(
             app.world().resource::<Review>().mode.as_str(),
-            "bench" | "bench16" | "benchplay"
+            "bench" | "bench16" | "benchplay" | "benchcue"
         ) {
             app.sub_app_mut(RenderApp)
                 .add_systems(ExtractSchedule, check_measured_frame);
@@ -1412,7 +1417,10 @@ fn input(
     review.full_size = window.0.resolution.physical_size() == UVec2::new(1920, 1080);
     if !review.full_size {
         // Never include minimized/small-window samples in the 1080p measurements.
-        if matches!(review.mode.as_str(), "bench" | "bench16" | "benchplay") {
+        if matches!(
+            review.mode.as_str(),
+            "bench" | "bench16" | "benchplay" | "benchcue"
+        ) {
             review.samples.clear();
             review.elapsed = 0.;
             review.bench_seconds = 0.;
@@ -1536,7 +1544,10 @@ fn input(
     review.elapsed += dt;
     review.timer += dt;
     // Count real, unfiltered wall-clock intervals; do not capture while benchmarking.
-    if matches!(review.mode.as_str(), "bench" | "bench16" | "benchplay") {
+    if matches!(
+        review.mode.as_str(),
+        "bench" | "bench16" | "benchplay" | "benchcue"
+    ) {
         // Keep the four phases aligned with the CSV even after a 15-minute run.
         review.bench_seconds += time.delta_secs_f64();
         // The same HUD strings recur every cycle. A fresh atlas page for each
@@ -1567,6 +1578,7 @@ fn input(
             let name = match review.mode.as_str() {
                 "bench16" => "frame-ms-16.csv",
                 "benchplay" => "frame-ms-play.csv",
+                "benchcue" => "frame-ms-cue.csv",
                 _ => "frame-ms.csv",
             };
             fs::write(review.output.join(name), csv).unwrap();
@@ -1574,7 +1586,10 @@ fn input(
             return;
         }
     }
-    if review.mode == "benchplay" {
+    if matches!(
+        review.mode.as_str(),
+        "benchplay" | "benchcue" | "cue-finish"
+    ) {
         return;
     }
     if review.mode == "bench16" {
@@ -2160,6 +2175,9 @@ fn review_view(
             }
             _ => None,
         }
+    } else if review.mode == "cue-finish" && matches!(review.stage, Stage::Backswing) {
+        // See the whole cue as the raised butt passes near the canopy.
+        Some((Vec3::new(-0.32, 1.62, 2.4), Vec3::new(-0.32, 1.62, 0.)))
     } else if review.mode == "racks" {
         let table = &session.setup().table;
         let rows = if review.snapshots >= 58 { 1. } else { 2. };

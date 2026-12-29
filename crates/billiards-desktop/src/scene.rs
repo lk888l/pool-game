@@ -15,7 +15,7 @@ use crate::{
     occlusion::ContactPatches,
     replay::Replay,
     settings::{CueKind, Settings},
-    shaders::{BaizeMaterial, ResinBallMaterial},
+    shaders::{BaizeMaterial, CueMaterial, ResinBallMaterial},
     surface::{self, Palette},
     table_light::TableLight,
 };
@@ -127,7 +127,10 @@ pub fn equipment(
     mut commands: Commands,
     (server, settings): (Res<AssetServer>, Res<Settings>),
     mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    (mut materials, mut cue_materials): (
+        ResMut<Assets<StandardMaterial>>,
+        ResMut<Assets<CueMaterial>>,
+    ),
     (mut baize_materials, mut ball_materials): (
         ResMut<Assets<BaizeMaterial>>,
         ResMut<Assets<ResinBallMaterial>>,
@@ -155,6 +158,7 @@ pub fn equipment(
         &palette,
         &mut meshes,
         &mut materials,
+        &mut cue_materials,
         &mut images,
     );
     commands.insert_resource(palette);

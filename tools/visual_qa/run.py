@@ -154,6 +154,7 @@ def prepare(source, work, binary="billiards-visual-review", *, vsync=False):
     shutil.copy2(Path(__file__).with_name("flight_review.rs"), desktop / "src/flight_review.rs")
     shutil.copy2(Path(__file__).with_name("clearance_review.rs"), desktop / "src/clearance_review.rs")
     shutil.copy2(Path(__file__).with_name("flex_review.rs"), desktop / "src/flex_review.rs")
+    shutil.copy2(Path(__file__).with_name("cue_review.rs"), desktop / "src/cue_review.rs")
     with (desktop / "Cargo.toml").open("a", encoding="utf-8") as manifest:
         manifest.write(f'\n[[bin]]\nname="{binary}"\npath="src/review.rs"\n')
         # The comparative view and timing passes also build pre-spin versions.
@@ -211,7 +212,7 @@ def check_orbit_views(output):
                 raise RuntimeError(f"Orbit view differs from {reference} on {view}")
 
 
-def export_frames(output, mode, keep_native=False):
+def export_frames(output, mode, keep_native=False, quick_views=False):
     def open_frame(raw):
         return Image.frombytes("RGBA", SIZE, raw.read_bytes()).convert("RGB")
 
@@ -222,6 +223,10 @@ def export_frames(output, mode, keep_native=False):
     if mode == "flex":
         from compare_flex import export
         export(output, keep_native)
+        return
+    if mode == "cue-finish":
+        from cue_finish import export
+        export(output, open_frame, quick_views)
         return
     if mode in ("transport", "lighting"):
         for i in range(64 if mode == "transport" else 43):
@@ -316,6 +321,10 @@ def clear_outputs(output, mode):
         names = ["perf-16.json", "frame-ms-16.csv"]
     elif mode == "benchplay":
         names = ["perf-play.json", "frame-ms-play.csv"]
+    elif mode == "benchcue":
+        names = ["perf-cue.json", "frame-ms-cue.csv"]
+    elif mode == "cue-finish":
+        names = ["cue-*.rgba", "cue-*.strip", "cue-*.png", "cue-yaw.csv", "cue-zoom.csv"]
     elif mode == "shots":
         names = ["shot-*.rgba", "shot-*.png"]
     elif mode in CLIPS:
@@ -366,14 +375,15 @@ def frame_stats(series):
 
 
 def summarize(output, log, mode, *, vsync=False, cycles=1, fullscreen=False):
-    suffix = {"bench": "", "bench16": "-16", "benchplay": "-play"}[mode]
+    suffix = {"bench": "", "bench16": "-16", "benchplay": "-play", "benchcue": "-cue"}[mode]
     raw = list(map(float, (output / f"frame-ms{suffix}.csv").read_text().splitlines()))
     adapter = re.search(r'AdapterInfo \{ name: "([^"]+)"', log)
     if not adapter:
         raise RuntimeError("missing adapter in renderer startup log")
     presentation = "AutoVsync" if vsync else "AutoNoVsync"
     scenario = {"bench": "pan/stroke/rolling", "bench16": "16 balls, four 7.5s periods",
-                "benchplay": "aim/pan/place/replay, four 7.5s periods"}[mode]
+                "benchplay": "aim/pan/place/replay, four 7.5s periods",
+                "benchcue": "low break cue facing the windows"}[mode]
     window = "borderless fullscreen" if fullscreen else "hidden window"
     summary = {
         "width": SIZE[0],
@@ -439,10 +449,10 @@ def main():
     parser.add_argument("label", choices=["before", "after", "review", "control", "feel", "physics", "free", "spin", "racks", "template", "stroke", "studio-before", "studio-after", "studio-test", "pockets", "pockets-test", "stroke-before", "stroke-after", "profiles", "flight", "clearance", "flex"])
     parser.add_argument(
         "--modes", nargs="+", default=MODES,
-        choices=(*MODES, "bench16", "benchplay", "break", "power", "follow", "power-slow", "follow-slow", "opening", "repeat", "calibrate", "free", "racks", "orbit", "spin", "spin-demo", "stroke", "switch", "replay", "resize", "delivery", "contact", "dry-run", "profiles", "flight", "clearance", "flex", "transport", "lighting"),
+        choices=(*MODES, "bench16", "benchplay", "benchcue", "cue-finish", "break", "power", "follow", "power-slow", "follow-slow", "opening", "repeat", "calibrate", "free", "racks", "orbit", "spin", "spin-demo", "stroke", "switch", "replay", "resize", "delivery", "contact", "dry-run", "profiles", "flight", "clearance", "flex", "transport", "lighting"),
     )
     parser.add_argument("--keep-native", action="store_true", help="save unscaled, lossless PNG motion sequences")
-    parser.add_argument("--quick-views", action="store_true", help="shorten pauses between stills during material development")
+    parser.add_argument("--quick-views", action="store_true", help="shorten views pauses or omit cue angle and zoom sweeps")
     parser.add_argument("--reuse-exe", action="store_true", help="rerun a previously prepared copy")
     parser.add_argument("--vsync", action="store_true", help="test game presentation in a separate <label>-vsync copy")
     parser.add_argument("--adapter", help="require a specific GPU name or substring")
@@ -531,10 +541,10 @@ def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=Fal
         env["BILLIARDS_QA_MASK"] = "1" if mapping == "mask" else "0"
     if adapter:
         env["WGPU_ADAPTER_NAME"] = adapter
-    if quick_views and mode == "views":
+    if quick_views and mode in ("views", "cue-finish"):
         env["BILLIARDS_QA_QUICK"] = "1"
     log_path = output / (mode + ".log")
-    native_layout = mode in ("free", "racks", "orbit", "spin", "spin-demo", "stroke", "switch", "opening", "repeat", "power", "follow", "power-slow", "follow-slow", "delivery", "contact", "dry-run", "profiles", "flight", "clearance", "transport", "lighting")
+    native_layout = mode in ("free", "racks", "orbit", "spin", "spin-demo", "stroke", "switch", "opening", "repeat", "power", "follow", "power-slow", "follow-slow", "delivery", "contact", "dry-run", "profiles", "flight", "clearance", "transport", "lighting", "cue-finish", "benchcue")
     catalog = "catalog.ron" if native_layout else "qa-catalog.ron"
     profile = (work / "assets" / catalog).with_suffix(".player.ron")
     if lighting:
@@ -576,10 +586,10 @@ def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=Fal
         chosen = re.search(r'AdapterInfo \{ name: "([^"]+)"', text)
         if not chosen or adapter.casefold() not in chosen.group(1).casefold():
             raise RuntimeError("requested GPU was unavailable, see " + str(log_path))
-    if mode in ("bench", "bench16", "benchplay"):
+    if mode in ("bench", "bench16", "benchplay", "benchcue"):
         summarize(output, text, mode, vsync=vsync, cycles=cycles, fullscreen=fullscreen)
     elif mode not in ("opening", "repeat", "resize"):
-        export_frames(output, mode, keep_native)
+        export_frames(output, mode, keep_native, quick_views)
     if mode in ("break", "opening", "repeat", "power", "follow", "power-slow", "follow-slow"):
         data, stride = read_trajectory(output / (mode + ".bin"))
         print(mode, len(data) // stride, "steps, SHA-256", hashlib.sha256(data).hexdigest(), flush=True)
