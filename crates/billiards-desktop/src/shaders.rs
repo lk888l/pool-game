@@ -1,5 +1,6 @@
 mod rect_light;
 
+use crate::table_light::TableLight;
 use bevy::{
     material::OpaqueRendererMethod,
     pbr::{ExtendedMaterial, MaterialExtension},
@@ -85,32 +86,25 @@ pub struct BaizeExtension {
     pub orm: Handle<Image>,
     #[storage(106, read_only)]
     pub scene: Handle<ShaderBuffer>,
+    #[texture(108)]
+    pub bounce: Handle<Image>,
 }
 
 impl BaizeExtension {
-    pub fn bed(
-        scene: Handle<ShaderBuffer>,
-        room_diffuse: Handle<Image>,
-        orm: Handle<Image>,
-    ) -> Self {
+    pub fn bed(scene: &TableLight, orm: Handle<Image>) -> Self {
         Self {
-            scene,
-            room_diffuse,
+            scene: scene.snapshot.clone(),
+            room_diffuse: scene.room.clone(),
+            bounce: scene.maps.bounce.clone(),
             orm,
             params: BaizeParams::new(Vec4::new(0.28, 0.14, 0.12, 0.68), 1.0),
         }
     }
 
-    pub fn cushion(
-        scene: Handle<ShaderBuffer>,
-        room_diffuse: Handle<Image>,
-        orm: Handle<Image>,
-    ) -> Self {
+    pub fn cushion(scene: &TableLight, orm: Handle<Image>) -> Self {
         Self {
-            scene,
-            room_diffuse,
-            orm,
             params: BaizeParams::new(Vec4::new(0.22, 0.10, 0.10, 0.72), 0.7),
+            ..Self::bed(scene, orm)
         }
     }
 }
@@ -169,9 +163,23 @@ pub struct ResinBallExtension {
     pub numbers: Handle<Image>,
     #[storage(106, read_only)]
     pub scene: Handle<ShaderBuffer>,
+    #[texture(107)]
+    pub incident: Handle<Image>,
+    #[texture(108)]
+    pub bounce: Handle<Image>,
+    #[texture(109)]
+    pub irradiance: Handle<Image>,
+    #[storage(110, read_only)]
+    pub rails: Handle<ShaderBuffer>,
 }
 
 impl ResinBallExtension {
+    pub fn set_light_maps(&mut self, maps: &crate::transport::LightMaps) {
+        self.incident = maps.incident.clone();
+        self.bounce = maps.bounce.clone();
+        self.irradiance = maps.irradiance.clone();
+    }
+
     pub fn new(room_specular: Handle<Image>, room_diffuse: Handle<Image>) -> Self {
         Self {
             params: ResinBallParams {
@@ -181,6 +189,10 @@ impl ResinBallExtension {
             room_diffuse,
             numbers: default(),
             scene: default(),
+            incident: default(),
+            bounce: default(),
+            irradiance: default(),
+            rails: default(),
         }
     }
 }

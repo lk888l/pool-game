@@ -19,6 +19,7 @@ mod strike_audio;
 mod studio;
 mod surface;
 mod table_light;
+mod transport;
 
 use std::path::PathBuf;
 
@@ -128,6 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             controls::ControlsPlugin,
             strike_audio::StrikeAudioPlugin,
             shaders::BilliardsMaterialsPlugin,
+            transport::TransportPlugin,
             gt7::Gt7Plugin,
             hud::warmup::WarmupPlugin,
             configure_schedules,

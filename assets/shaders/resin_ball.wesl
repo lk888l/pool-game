@@ -5,7 +5,9 @@ import bevy_pbr::render::{
     pbr_functions::{calculate_F0_dielectric, main_pass_post_lighting_processing},
     pbr_lighting as lighting,
 };
-import package::shaders::table_light::{scene, Ball, CLOTH, CUE_BOUND, cue_bend, cue_down, canopy, chalk_mark, room_sampler, room_light, paper_mask, PAPER_DYE};
+import package::shaders::table_light::{scene, Ball, CLOTH, CUE_BOUND, cue_bend, cue_down, canopy, room_sampler, room_light, opening_gap, distance_to_cushion};
+import package::shaders::radiance::{bed_radiance, sphere_light, lamp_color, incident_at, resin_flux};
+import package::shaders::rail_trace::rail_hit;
 
 struct ResinBallParams {
     markings: vec4<f32>,
@@ -108,28 +110,6 @@ fn reflected_pigment(ball: Ball, normal: vec3<f32>, aa: f32) -> vec3<f32> {
     return mix(ink(local,ball.pigment.rgb,num,aa),coarse,smoothstep(.065,.27,aa));
 }
 
-fn distance_to_cushion(xz: vec2<f32>) -> f32 {
-    let gap = scene.bed.xy - abs(xz);
-    return min(gap.x, gap.y);
-}
-
-// Negative inside the opening. In front of the leather semicircle, clip
-// the facing channel against the circular cut in the slate.
-fn opening_gap(xz: vec2<f32>) -> f32 {
-    let corner = abs(xz.x) > scene.bed.x*.5;
-    let shape = select(scene.middle, scene.corner, corner);
-    let shelf = select(scene.shelf.zw, scene.shelf.xy, corner);
-    let arc = select(scene.frame.w, scene.frame.z, corner);
-    let axis = select(vec2<f32>(0.,1.), vec2<f32>(.70710678), corner);
-    let d = abs(xz) - shape.xy;
-    let along = dot(d, axis);
-    if along >= 0. { return length(d) - shape.z; }
-    let across = abs(dot(d,vec2<f32>(axis.y,-axis.x)));
-    let half_width = mix(shape.z,shelf.x,saturate(-along/max(shape.w,1e-6)));
-    let inset = shelf.y + sqrt(max(arc*arc - across*across,0.)) - arc;
-    return max(across - half_width, -along - shape.w - max(inset,0.));
-}
-
 // The shared Cycles probe has no baked table or ceiling lamps. Project onto the
 // room walls so window frames move with a ball instead of sticking to its skin.
 // These bounds/origin match art/bake_gallery.py, independently of table size.
@@ -165,44 +145,49 @@ fn below_table(p: vec3<f32>, ray: ReflectionRay, lod: f32) -> vec4<f32> {
     return vec4<f32>(mix(backing,sky,visibility), select(t,12.,visibility>.5));
 }
 
-// Intersect the finite bed and the nearest rail before the distant room.
-// Approximate the openings in reflections with a transition from green
-// noses to rolled leather, falling into shadow below the binding.
-fn surroundings(p: vec3<f32>, centre: vec3<f32>, ray: ReflectionRay, lod: f32,
-                bed_light: vec3<f32>) -> vec4<f32> {
+// Intersect the finite bed and cushion before the room probe. Long flat
+// sections have a closed-form intersection. Only rays near a jaw or starting
+// outside the rectangle need to walk the table's static BVH.
+fn surroundings(p: vec3<f32>, ray: ReflectionRay, lod: f32, fallback: vec3<f32>) -> vec4<f32> {
     let r = ray.dir;
     if p.y < scene.bed.z { return below_table(p,ray,lod); }
     let side = select(-scene.bed.xy, scene.bed.xy, r.xz>=vec2<f32>(0.));
-    let travel = abs(side-p.xz)/max(abs(r.xz),vec2<f32>(1e-5));
-    let rail = min(travel.x,travel.y);
+    let travel = abs(side-p.xz)/max(abs(r.xz),vec2<f32>(1e-6));
+    var rail = min(travel.x,travel.y);
     let bed = (p.y-scene.bed.z)/max(-r.y,1e-6);
-    let radius = scene.bed.w;
-    if bed>=0. && bed<rail && r.y<0. {
-        let xz = p.xz + r.xz*bed;
-        let gap = distance_to_cushion(xz);
-        let cover = smoothstep(.18,2.16,length(xz-centre.xz)/radius);
-        let shade = mix(.13,1.,cover)*mix(.52,1.,smoothstep(.0,.04,gap));
-        let spread = bed*max(0.5*(length(ray.dx)+length(ray.dy)),ray.alpha);
-        let chalk = chalk_mark(xz,vec2<f32>(spread));
-        let marked = mix(bed_light,vec3<f32>(0.76,0.80,0.70)*(bed_light.g/CLOTH.g),chalk);
-        let colour = mix(marked,PAPER_DYE*(bed_light.g/CLOTH.g),paper_mask(xz,spread).x);
-        if gap < .08 {
-            let blur = max(spread,.0005);
-            let cloth = smoothstep(-blur,blur,opening_gap(xz));
-            return vec4<f32>(mix(room_light(-UP)*.34,colour*shade,cloth),bed);
-        }
-        return vec4<f32>(colour*shade,bed);
-    }
     let edge = p + r*rail;
-    let h = edge.y-scene.bed.z;
     let crown = scene.counts.z;
-    if h<crown && rail<4. {
-        let dxz = scene.bed.xy-abs(edge.xz);
-        let pocket = min(length(dxz),length(vec2<f32>(edge.x,dxz.y)));
-        let opening = 1. - smoothstep(.046,.085,pocket);
-        let leather = vec3<f32>(283.,205.,144.)*smoothstep(-.028,crown+.009,h);
-        let cloth = bed_light * mix(.17,.80,smoothstep(.012,crown+.003,h));
-        return vec4<f32>(mix(cloth,leather,opening),rail);
+    let dxz = scene.bed.xy-abs(edge.xz);
+    let pocket = min(length(dxz),length(vec2<f32>(edge.x,dxz.y)));
+    let outside = distance_to_cushion(p.xz)<0.;
+    var leather = 0.;
+    var face = select(vec3<f32>(0.,0.,-sign(side.y)),vec3<f32>(-sign(side.x),0.,0.),travel.x<travel.y);
+    if outside || (rail<=bed && pocket<scene.transport.w && edge.y-scene.bed.z<crown) {
+        let hit = rail_hit(p,r,min(bed,4.));
+        rail = select(12.,hit.x,hit.y>0.);
+        leather = select(0.,1.,hit.y>1.);
+        face = vec3<f32>(hit.z,0.,hit.w);
+    }
+    if bed<rail && r.y<0. {
+        let xz = p.xz + r.xz*bed;
+        // The slate extends 1.25 radii under each cushion in TableSpec.
+        // A ray escaping through a jaw can also miss the entire cabinet.
+        // Do not smear a clamped green texel across the room in that case.
+        if distance_to_cushion(xz)>=-1.25*scene.bed.w {
+            let spread = bed*max(0.5*(length(ray.dx)+length(ray.dy)),ray.alpha);
+            let well = room_light(-UP)*.34;
+            return vec4<f32>(bed_radiance(xz,spread,fallback,well),bed);
+        }
+        if all(abs(xz)<scene.frame.xy) { return vec4<f32>(room_light(-UP)*.34,bed); }
+    }
+    let point = p + r*rail;
+    let h = point.y-scene.bed.z;
+    if h>=-.006 && h<crown && rail<4. {
+        let shade = smoothstep(-.028,crown+.009,h);
+        let hide = vec3<f32>(283.,205.,144.)*shade;
+        let reflected = room_light(face)*.4 + .54*fallback;
+        let cloth = CLOTH*reflected*mix(.22,1.,smoothstep(.012,crown+.003,h));
+        return vec4<f32>(mix(cloth,hide,leather),rail);
     }
     let room = scene.counts.y*textureSampleLevel(room_specular,room_sampler,room_direction(p,r),lod).rgb;
     let offset = p-vec3<f32>(0.,scene.lamp.w,0.);
@@ -213,8 +198,7 @@ fn surroundings(p: vec3<f32>, centre: vec3<f32>, ray: ReflectionRay, lod: f32,
 // Reject the entire cue against one capsule. For the few surviving rays solve
 // |radial + t*dr|² = (radius + t*slope*dz)², clipping each hit to its own
 // axial interval. This includes the chalk crown, ferrule, shaft and joint.
-fn cue_hit(p: vec3<f32>, r: vec3<f32>, limit: f32, footprint: f32,
-           background: vec3<f32>) -> vec3<f32> {
+fn cue_hit(p: vec3<f32>, r: vec3<f32>, limit: f32, footprint: f32) -> vec4<f32> {
     let a = scene.axis.xyz;
     let z = dot(r,a);
     let rel = p-scene.tip.xyz;
@@ -224,7 +208,7 @@ fn cue_hit(p: vec3<f32>, r: vec3<f32>, limit: f32, footprint: f32,
     let depth = dot(offset,r);
     let miss = offset-r*depth;
     let bound = CUE_BOUND + abs(scene.bend.x);
-    if depth < -bound || dot(miss,miss) > bound*bound { return background; }
+    if depth < -bound || dot(miss,miss) > bound*bound { return vec4<f32>(0.,0.,0.,1.); }
     let straight = rel-h*a;
     let ray = r-z*a;
     var nearest = limit;
@@ -266,67 +250,132 @@ fn cue_hit(p: vec3<f32>, r: vec3<f32>, limit: f32, footprint: f32,
             n = normalize(local-a*gradient);
         }
     }
-    if hit<0 { return background; }
+    if hit<0 { return vec4<f32>(0.,0.,0.,1.); }
     let material = scene.pieces[u32(hit)].tint;
     let at = p+r*nearest;
     let reflected = textureSampleLevel(room_specular,room_sampler,room_direction(at,reflect(r,n)),2.).rgb;
     let diffuse = canopy(at,n) + room_light(n);
     let tint = material.rgb * mix(diffuse,reflected,material.a);
     let cover = min(1.,radius/max(nearest*footprint,0.0001));
-    return mix(background,tint,cover);
+    return vec4<f32>(tint*cover,1.-cover);
 }
 
-// One reflected ray, nearest surface wins. Sphere silhouettes are filtered
-// in world units at the hit distance, so a distant ball cannot grow a halo.
-fn reflections(p: vec3<f32>, centre: vec3<f32>, normal: vec3<f32>,
-               ray: ReflectionRay, lod: f32, cloth: vec3<f32>, sky: vec3<f32>) -> vec4<f32> {
-    let r = ray.dir;
-    let background = surroundings(p,centre,ray,lod,cloth);
-    var closest = background.w;
-    var reflected = background.rgb;
-    var visibility = 1.;
-    let footprint = max(.28*(length(ray.dx)+length(ray.dy)),ray.alpha);
-    var hit = -1;
-    var fraction = 0.;
+// All hits use the same undyed lighting cache, including reflected balls.
+// The analytic fallback also handles user-created layouts exceeding the atlas.
+fn ball_light(index: u32, at: vec3<f32>, n: vec3<f32>, overhead: vec3<f32>) -> vec4<f32> {
+    if index < 32u {
+        let cached = sphere_light(index,n);
+        if any(cached>vec4<f32>(0.)) { return cached; }
+    }
+    let direct = canopy(at,n);
+    let sky = room_light(n);
+    return vec4<f32>(sky + CLOTH*overhead*(.35-.35*n.y), direct.g);
+}
+
+struct SphereHit {
+    index: u32,
+    self_index: u32,
+    depth: f32,
+    cover: f32,
+}
+
+// Exact dynamic geometry, including off-screen balls. Once a projected disk
+// is well below a pixel its integrated energy falls with its area.
+fn closest_ball(p: vec3<f32>, centre: vec3<f32>, r: vec3<f32>, limit: f32, footprint: f32) -> SphereHit {
     let radius = scene.bed.w;
     let radius2 = radius*radius;
-    let self_limit = .45*radius;
+    let max_range = radius*6./footprint;
+    var best = SphereHit(0xffffffffu,0xffffffffu,limit,0.);
     for (var i=0u; i<u32(scene.counts.w); i++) {
         let ball = scene.balls[i].sphere;
         let separation = centre-ball.xyz;
-        if dot(separation,separation)<self_limit*self_limit { continue; }
+        if dot(separation,separation)<.2*radius2 {
+            best.self_index = i;
+            continue;
+        }
         let delta = ball.xyz-p;
-        let d2 = max(dot(delta,delta),radius2);
-        let cosine = saturate(dot(normal,delta)*inverseSqrt(d2));
-        visibility *= 1.-.86*cosine*radius*radius/d2;
         let t = dot(delta,r);
-        if t<=0. || t-radius>=closest { continue; }
+        if t<=0. || t-radius>=best.depth || t>=max_range { continue; }
         let offset = delta-r*t;
         let miss2 = dot(offset,offset);
         let blur = clamp(t*footprint,.003*radius,.58*radius);
         if miss2 >= (radius+blur)*(radius+blur) { continue; }
-        let miss = sqrt(miss2);
-        let depth = t - sqrt(max(radius2-miss*miss,0.));
-        if depth>0. && depth<closest {
-            closest=depth;
-            hit=i32(i);
-            fraction=(1.-smoothstep(radius-blur,radius+blur,miss))*min(1.,radius*radius/max(footprint*footprint*t*t,1e-8));
+        let depth = t-sqrt(max(radius2-miss2,0.));
+        if depth>.00001 && depth<best.depth {
+            let area = min(1.,radius2/max(footprint*footprint*t*t,1e-8));
+            best.depth=depth;
+            best.index=i;
+            best.cover=(1.-smoothstep(radius-blur,radius+blur,sqrt(miss2))) * area
+                * (1.-smoothstep(.5,1.,t/max_range));
         }
     }
-    if hit>=0 {
-        let other = scene.balls[u32(hit)];
-        let at = p+r*closest;
-        let n = normalize(at-other.sphere.xyz);
-        let aa = clamp(footprint*closest/radius,.008,.33);
-        let pigment = reflected_pigment(other,n,aa);
-        let bounced = pigment*(canopy(at,n)+sky+cloth*(.35-.35*n.y))*.88;
-        reflected = mix(reflected,bounced,fraction);
-    }
+    return best;
+}
 
-    if scene.tip.w>0. {
-        reflected=cue_hit(p,r,closest,footprint,reflected);
+// Propagate a ray differential through a sphere's tangent plane, then
+// differentiate reflect(r,n) using the curvature 1/R. Bound the grazing
+// singularity to avoid enormous footprints at filtered silhouettes.
+fn reflected_delta(r: vec3<f32>, n: vec3<f32>, dist: f32, dp: vec3<f32>, dr: vec3<f32>) -> mat2x3<f32> {
+    let delta = dp+dr*dist;
+    let shift = delta - r*(dot(n,delta)/min(dot(n,r),-.12));
+    let dn = (shift-n*dot(n,shift))/scene.bed.w;
+    let bend = reflect(dr,n)-2.*(n*dot(dn,r)+dn*dot(n,r));
+    return mat2x3<f32>(shift,bend);
+}
+
+struct Reflection {
+    light: vec3<f32>,
+    primary: u32,
+}
+
+// Energy splitting at each dielectric hit. A narrow path can reach the
+// canopy, another ball, the cue or the shaded table after the first bounce.
+// Distant and rough hits terminate on the filtered diffuse solution.
+fn reflections(start: vec3<f32>, origin: vec3<f32>, primary_ray: ReflectionRay,
+               primary_lod: f32, overhead: vec3<f32>, detail: f32) -> Reflection {
+    var ray = primary_ray;
+    var p = start;
+    var centre = origin;
+    var lod = primary_lod;
+    var throughput = 1.;
+    var result = vec3<f32>(0.);
+    var primary = 0xffffffffu;
+    let max_depth = u32(scene.transport.x);
+    for (var depth=0u; depth<max_depth; depth++) {
+        let bg = surroundings(p,ray,lod,overhead);
+        let footprint = max(.28*(length(ray.dx)+length(ray.dy)),max(.001,ray.alpha));
+        let hit = closest_ball(p,centre,ray.dir,bg.w,footprint);
+        if depth==0u { primary = hit.self_index; }
+        if scene.tip.w>0. {
+            let cue = cue_hit(p,ray.dir,hit.depth,footprint);
+            result += throughput*cue.rgb;
+            throughput *= cue.a;
+        }
+        result += throughput*(1.-hit.cover)*bg.rgb;
+        if hit.cover<=0. || throughput<.0005 { break; }
+        let other = scene.balls[hit.index];
+        let at = p+ray.dir*hit.depth;
+        let n = normalize(at-other.sphere.xyz);
+        let aa = clamp(footprint*hit.depth/scene.bed.w,.008,.33);
+        let pigment = reflected_pigment(other,n,aa);
+        let irradiance = ball_light(hit.index,at,n,overhead);
+        let incoming = irradiance.rgb + resin_flux(irradiance,overhead);
+        let cosine = saturate(-dot(ray.dir,n));
+        let fresnel = .053824 + .946176*pow(1.-cosine,5.);
+        let share = select(0.,detail*(1.-smoothstep(.055,.24,aa)),depth+1u<max_depth);
+        let weight = throughput*hit.cover;
+        result += weight * pigment * incoming * (.946176*(1.-mix(.054,fresnel,share)));
+        throughput = weight*share*fresnel;
+        if throughput<.0005 { break; }
+        let x = reflected_delta(ray.dir,n,hit.depth,ray.origin_dx,ray.dx);
+        let y = reflected_delta(ray.dir,n,hit.depth,ray.origin_dy,ray.dy);
+        let cone = min(.25, max(ray.alpha,.0042)+.35*aa);
+        ray = ReflectionRay(reflect(ray.dir,n),x[1],y[1],x[0],y[0],cone);
+        lod = sqrt(cone)*f32(textureNumLevels(room_specular)-1u);
+        centre = other.sphere.xyz;
+        p = centre + n*(other.sphere.w+.00002);
     }
-    return vec4<f32>(reflected,visibility);
+    return Reflection(result,primary);
 }
 
 @fragment
@@ -354,25 +403,23 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let pigment = select(dye,ink(local,dye,resin.markings.x,aa),resin.markings.x>.5);
 
     let lod = roughness*f32(textureNumLevels(room_specular)-1u);
-    let room = room_light(normal);
+    let cached = incident_at(centre.xz);
     let level = vec3<f32>(centre.x,scene.bed.z,centre.z);
-    let overhead = canopy(level,UP);
-    let cloth = CLOTH*(overhead+room_light(UP));
-    let hit = reflections(p,centre,normal,ray,lod,cloth,room);
-    let bed_factor = (.5-.5*normal.y)*smoothstep(-.5,2.7,distance_to_cushion(centre.xz)/radius);
-    // Only a ball sitting on the cloth has the tight green contact shadow.
-    // Below the edge the mesh admits side light, and the wire tray is open.
+    var overhead = cached.a*lamp_color();
+    if cached.a<=0. { overhead=canopy(level,UP); }
+    let pixels = radius*.5*bindings::view.viewport.w*abs(bindings::view.clip_from_view[1][1])*in.position.w;
+    let detail = smoothstep(12.,46.,pixels);
+    let hit = reflections(p,centre,ray,lod,overhead,detail);
+    let field = ball_light(hit.primary,p,normal,overhead);
+    // Keep the sharp specular interface out of the temporal diffuse filter.
     let centre_height = (centre.y-scene.bed.z)/radius;
-    let on_cloth = smoothstep(.15,.98,centre_height);
+    let on_cloth = smoothstep(.15,.98,centre_height) *
+        smoothstep(-.20,.65,opening_gap(centre.xz)/radius);
     let contact = mix(1.,mix(.23,1.,smoothstep(.0,.23,height)),on_cloth);
-    // A broad lobe in the pigmented body softens the terminator on the
-    // inlays. The polished outer interface keeps its original sharpness.
-    let body = canopy(p,normal);
-    let scattered = mix(body,overhead*.32,.135);
-    let indirect = room*(1.-.34*bed_factor) + cloth*(.68*bed_factor);
-    let incoming = scattered + indirect*pbr.diffuse_occlusion;
-    let diffuse = pigment*(1.-f0)*(1.-fresnel)*incoming*hit.a;
-    let specular = fresnel*hit.rgb*pbr.specular_occlusion;
+    let scattered = resin_flux(field,overhead);
+    let incoming = scattered + field.rgb*pbr.diffuse_occlusion;
+    let diffuse = pigment*(1.-f0)*(1.-fresnel)*incoming;
+    let specular = fresnel*hit.light*pbr.specular_occlusion;
     let through_net = mix(.67,.40,smoothstep(-6.2,-2.5,centre_height));
     let pocket = mix(through_net,1.,smoothstep(-1.4,.95,centre_height));
     var out: FragmentOutput;

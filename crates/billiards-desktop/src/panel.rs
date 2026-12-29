@@ -6,7 +6,7 @@ use billiards_game::{Session, SessionPhase};
 use crate::{
     controls::preview_speeds,
     hud::Language,
-    settings::{CueKind, CueProfile, Draft, Settings, SideSpinMode, TipHardness},
+    settings::{CueKind, CueProfile, Draft, LightingQuality, Settings, SideSpinMode, TipHardness},
 };
 
 enum Field {
@@ -261,6 +261,7 @@ const MOUSE_PAGE: usize = 2;
 const SIDE_SPIN_ROW: usize = PAGES[MOUSE_PAGE].len();
 const CUE_PAGE: usize = PAGES.len();
 const FEEL_PAGE: usize = CUE_PAGE + 1;
+const LIGHTING_PAGE: usize = FEEL_PAGE + 1;
 const FEEL_SLIDERS: &[Slider] = &[
     Slider {
         label: ["杆身硬弹", "Stiff / flex"],
@@ -290,6 +291,7 @@ fn sliders(page: usize, cue: CueKind, cues: &[Slider]) -> &[Slider] {
     match page {
         CUE_PAGE => cues,
         FEEL_PAGE => feel_sliders(cue),
+        LIGHTING_PAGE => &[],
         _ => PAGES[page],
     }
 }
@@ -318,6 +320,7 @@ pub enum Action {
     Page(usize),
     Cue(CueKind),
     SideSpin(SideSpinMode),
+    Lighting(LightingQuality),
     Tip(TipHardness),
     ResetCue,
     Slide(usize),
@@ -332,6 +335,7 @@ pub enum Part {
     Root,
     Row(usize),
     SideSpin,
+    Lighting,
     Feel,
     Calibration,
     Fill(usize),
@@ -412,7 +416,7 @@ pub fn spawn(commands: &mut Commands, lang: &Language, font: impl Fn(f32, FontWe
         ))
         .with_children(|p| {
             p.spawn((
-                Text::new(lang.text("球杆与打感", "Cue & calibration")),
+                Text::new(lang.text("球杆、打感与画面", "Cue, calibration & graphics")),
                 font(21., FontWeight::SEMIBOLD),
                 TextColor(PAPER),
             ));
@@ -431,6 +435,7 @@ pub fn spawn(commands: &mut Commands, lang: &Language, font: impl Fn(f32, FontWe
                     lang.text("鼠标与出杆", "Mouse"),
                     lang.text("球杆参数", "Cues"),
                     lang.text("球杆打感", "Cue feel"),
+                    lang.text("画面", "Graphics"),
                 ]
                 .into_iter()
                 .enumerate()
@@ -515,6 +520,18 @@ pub fn spawn(commands: &mut Commands, lang: &Language, font: impl Fn(f32, FontWe
                     ));
                 });
             }
+            p.spawn((Part::Lighting, line(38.))).with_children(|p| {
+                for (mode, label) in [
+                    (
+                        LightingQuality::Performance,
+                        lang.text("流畅", "Performance"),
+                    ),
+                    (LightingQuality::Balanced, lang.text("均衡", "Balanced")),
+                    (LightingQuality::Cinematic, lang.text("高画质", "Cinematic")),
+                ] {
+                    p.spawn(button(Action::Lighting(mode), label.to_owned()));
+                }
+            });
             p.spawn((Part::SideSpin, line(34.))).with_children(|p| {
                 p.spawn((
                     Caption::SideSpin,
@@ -730,6 +747,7 @@ pub fn input(
         d.cue = default();
         d.cue_speeds_mps = default();
         d.cue_profiles = default();
+        d.lighting = default();
         d.dragging = None;
     }
     if let Some(Action::Cue(kind)) = clicked {
@@ -739,7 +757,7 @@ pub fn input(
     }
     let next_page = match clicked {
         Some(Action::Page(page)) => Some(page),
-        _ if keys.just_pressed(KeyCode::Tab) => Some((d.page + 1) % (FEEL_PAGE + 1)),
+        _ if keys.just_pressed(KeyCode::Tab) => Some((d.page + 1) % (LIGHTING_PAGE + 1)),
         _ => None,
     };
     if let Some(page) = next_page {
@@ -791,6 +809,17 @@ pub fn input(
             d.dragging = None;
             d.cue_profiles.edit(d.cue).bend_mm = None;
         }
+    }
+    if d.page == LIGHTING_PAGE {
+        let change = keys.just_pressed(KeyCode::ArrowRight) as i32
+            - keys.just_pressed(KeyCode::ArrowLeft) as i32;
+        if let Some(Action::Lighting(quality)) = clicked {
+            d.lighting = quality;
+        } else if change != 0 {
+            let last = LightingQuality::ALL.len() as i32 - 1;
+            d.lighting = LightingQuality::ALL[(d.lighting as i32 + change).clamp(0, last) as usize];
+        }
+        return;
     }
     let rows = page.len() + usize::from(matches!(d.page, MOUSE_PAGE | FEEL_PAGE));
     if keys.just_pressed(KeyCode::ArrowDown) {
@@ -870,6 +899,7 @@ pub fn refresh(
             Part::Calibration => d.page == CUE_PAGE,
             Part::SideSpin => d.page == MOUSE_PAGE,
             Part::Feel => d.page == FEEL_PAGE,
+            Part::Lighting => d.page == LIGHTING_PAGE,
             Part::Row(i) => i < page.len(),
             Part::Fill(i) => {
                 if let Some(slider) = page.get(i) {
@@ -894,6 +924,7 @@ pub fn refresh(
             Action::Page(i) => d.page == i,
             Action::Cue(kind) => d.cue == kind,
             Action::SideSpin(mode) => d.aim.side_spin_mode == mode,
+            Action::Lighting(quality) => d.lighting == quality,
             Action::Tip(tip) => profile.tip == tip,
             Action::Apply => true,
             _ => false,
@@ -941,6 +972,21 @@ pub fn refresh(
                 d.aim.natural_cps,
                 speeds[1]
             ),
+            Caption::Summary if d.page == LIGHTING_PAGE => match d.lighting {
+                LightingQuality::Performance => lang.text(
+                    "原生分辨率 · 一次倒影，保留球底与台呢的反光。",
+                    "Native resolution. One reflection with cloth bounce.",
+                ),
+                LightingQuality::Balanced => lang.text(
+                    "原生分辨率 · 近景两次反射，远景自动简化。",
+                    "Native resolution. Two reflections in close-ups.",
+                ),
+                LightingQuality::Cinematic => lang.text(
+                    "原生分辨率 · 近景三次反射，增加间接光采样。",
+                    "Native resolution. Three reflections and finer lighting.",
+                ),
+            }
+            .to_owned(),
             Caption::Summary if d.page == FEEL_PAGE => profile.description(d.cue, lang.chinese),
             Caption::SideSpin if d.page == MOUSE_PAGE => {
                 color.set_if_neq(TextColor(if d.row == SIDE_SPIN_ROW { MINT } else { PAPER }));
@@ -1075,6 +1121,7 @@ mod tests {
     #[test]
     fn slider_limits_remain_valid_for_saved_settings_and_old_frictionless_tables() {
         let mut draft = Draft {
+            lighting: default(),
             calibrated: false,
             cue: CueKind::Chinese,
             cue_speeds_mps: default(),
@@ -1118,6 +1165,7 @@ mod tests {
     #[test]
     fn cue_sliders_edit_independent_limits_without_overwriting_them_on_a_slower_table() {
         let mut d = Draft {
+            lighting: default(),
             calibrated: false,
             cue: CueKind::American,
             cue_speeds_mps: default(),
@@ -1254,6 +1302,13 @@ mod tests {
         assert_eq!(profile(&app), CueKind::Break.default_profile());
         click(&mut app, Action::Cue(CueKind::Snooker), 0.);
         assert_eq!(profile(&app), custom);
+        key(&mut app, KeyCode::Tab); // Lighting
+        let lighting = |app: &App| app.world().resource::<Settings>().lighting();
+        assert_eq!(lighting(&app), LightingQuality::Balanced);
+        key(&mut app, KeyCode::ArrowLeft);
+        assert_eq!(lighting(&app), LightingQuality::Performance);
+        click(&mut app, Action::Lighting(LightingQuality::Cinematic), 0.);
+        assert_eq!(lighting(&app), LightingQuality::Cinematic);
         key(&mut app, KeyCode::Tab);
         assert_eq!(
             app.world()
@@ -1269,6 +1324,7 @@ mod tests {
         let mut saved = Settings::load(&path);
         assert_eq!(saved.cue(), CueKind::Snooker);
         assert_eq!(saved.side_spin_mode(), SideSpinMode::Parallel);
+        assert_eq!(saved.lighting(), LightingQuality::Cinematic);
         assert_eq!(saved.profile(), custom);
         assert!((saved.aim().strike_volume - 0.60).abs() < 1e-6);
         assert!((saved.speed_limit(12.) - 6.4).abs() < 1e-6);
@@ -1303,7 +1359,9 @@ mod tests {
         assert_eq!(profile(&app), CueProfile::new(7, TipHardness::Medium));
         key(&mut app, KeyCode::Home);
         assert_eq!(mode(&app), SideSpinMode::BridgePivot);
+        assert_eq!(lighting(&app), LightingQuality::Balanced);
         key(&mut app, KeyCode::Escape);
+        assert_eq!(lighting(&app), LightingQuality::Cinematic);
         assert_eq!(mode(&app), SideSpinMode::Parallel);
         assert!((app.world().resource::<Settings>().speed_limit(12.) - 6.4).abs() < 1e-6);
         assert_eq!(profile(&app), custom);
@@ -1317,6 +1375,7 @@ mod tests {
         assert_eq!(reset.cue(), CueKind::Chinese);
         assert_eq!(reset.aim().squirt_scale, 1.);
         assert_eq!(reset.side_spin_mode(), SideSpinMode::BridgePivot);
+        assert_eq!(reset.lighting(), LightingQuality::Balanced);
         reset.toggle_break();
         assert_eq!(reset.speed_limit(12.), 12.);
         reset.cycle_cue();

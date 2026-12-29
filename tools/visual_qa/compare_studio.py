@@ -252,6 +252,11 @@ def main():
                                 for key in ("average_fps", "p50_ms", "p95_ms", "p99_ms")
                             } for period in frame[section]
                         }
+                    if "active_replay" in frame:
+                        group["median"]["active_replay"] = {
+                            key: round(median(r["active_replay"][key] for r in group["runs"]), 3)
+                            for key in ("average_fps", "p50_ms", "p95_ms", "p99_ms")
+                        }
                     if all(r["game_mib"] is not None for r in group["runs"]):
                         group["median"]["game_mib"] = median(r["game_mib"] for r in group["runs"])
                     (folder / "summary.json").write_text(json.dumps(results, indent=2))

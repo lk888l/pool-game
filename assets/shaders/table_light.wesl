@@ -25,6 +25,7 @@ struct TableLight {
     frame: vec4<f32>,      // outer half-extents and radii of the two slate arcs
     paper: vec4<f32>,      // apex x, pitch (zero when absent), last row, widest half-row
     bend: vec4<f32>,       // signed downward deflection, support, peak, splice in metres
+    transport: vec4<f32>, // reflection limit, hemisphere samples, history epoch, jaw reach
     tiles: array<u32, 512>,
     pieces: array<CueSection, 32>,
     balls: array<Ball>,
@@ -40,6 +41,33 @@ const DYE = vec3<f32>(0.62, 1.21, 0.53);
 // Mean of the 96 mm reference swatch in linear light, before DYE.
 const CLOTH = vec3<f32>(0.0070, 0.162, 0.0232) * DYE;
 const PAPER_DYE = vec3<f32>(0.012, 0.0135, 0.015);
+
+fn tile_mask(xz: vec2<f32>) -> u32 {
+    let grid = vec2<u32>(saturate(.5+.5*xz/scene.bed.xy) * vec2<f32>(31.99999,15.99999));
+    return scene.tiles[grid.x+grid.y*32u];
+}
+
+fn distance_to_cushion(xz: vec2<f32>) -> f32 {
+    let gap = scene.bed.xy - abs(xz);
+    return min(gap.x, gap.y);
+}
+
+// Negative inside the opening. In front of the leather semicircle, clip
+// the facing channel against the circular cut in the slate.
+fn opening_gap(xz: vec2<f32>) -> f32 {
+    let corner = abs(xz.x) > scene.bed.x*.5;
+    let shape = select(scene.middle, scene.corner, corner);
+    let shelf = select(scene.shelf.zw, scene.shelf.xy, corner);
+    let arc = select(scene.frame.w, scene.frame.z, corner);
+    let axis = select(vec2<f32>(0.,1.), vec2<f32>(.70710678), corner);
+    let d = abs(xz) - shape.xy;
+    let along = dot(d, axis);
+    if along >= 0. { return length(d) - shape.z; }
+    let across = abs(dot(d,vec2<f32>(axis.y,-axis.x)));
+    let half_width = mix(shape.z,shelf.x,saturate(-along/max(shape.w,1e-6)));
+    let inset = shelf.y + sqrt(max(arc*arc - across*across,0.)) - arc;
+    return max(across - half_width, -along - shape.w - max(inset,0.));
+}
 
 fn room_light(n: vec3<f32>) -> vec3<f32> {
     // Match the environment multiplier on the camera. Z is reversed in

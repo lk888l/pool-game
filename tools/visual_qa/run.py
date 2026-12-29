@@ -223,6 +223,12 @@ def export_frames(output, mode, keep_native=False):
         from compare_flex import export
         export(output, keep_native)
         return
+    if mode in ("transport", "lighting"):
+        for i in range(64 if mode == "transport" else 43):
+            raw = output / f"{mode}-{i:02}.rgba"
+            open_frame(raw).save(raw.with_suffix(".png"), compress_level=2)
+            raw.unlink()
+        return
     if mode == "switch":
         for i in range(24):
             raw = output / f"switch-{i:02}.rgba"
@@ -320,7 +326,7 @@ def clear_outputs(output, mode):
         names = ["flex-*.rgba", "flex-*.png", "flex-*.f32le", "flex*.csv", "flex.mp4", "flex-?-?.mp4"]
     elif mode == "calibrate":
         names = ["bank-*.rgba", "bank-*.png"]
-    elif mode in ("free", "spin", "switch", "racks", "orbit", "resize", "dry-run", "profiles", "clearance"):
+    elif mode in ("free", "spin", "switch", "racks", "orbit", "resize", "dry-run", "profiles", "clearance", "transport", "lighting"):
         names = [f"{mode}-*.rgba", f"{mode}-*.png"]
     else:
         raise ValueError(mode)
@@ -383,6 +389,8 @@ def summarize(output, log, mode, *, vsync=False, cycles=1, fullscreen=False):
         summary["backend"] = backend[1]
     if mapping := re.search(r"BILLIARDS_TONEMAP active=(\w+)", log):
         summary["tonemap"] = mapping[1]
+    if preset := re.search(r"BILLIARDS_LIGHTING (\w+), bed", log):
+        summary["lighting"] = preset[1]
     # One count after warmup and one after every 30-second cycle.
     if pages := re.findall(r"\bfont_pages=(\d+)", log):
         if len(pages) != cycles + 1:
@@ -431,18 +439,22 @@ def main():
     parser.add_argument("label", choices=["before", "after", "review", "control", "feel", "physics", "free", "spin", "racks", "template", "stroke", "studio-before", "studio-after", "studio-test", "pockets", "pockets-test", "stroke-before", "stroke-after", "profiles", "flight", "clearance", "flex"])
     parser.add_argument(
         "--modes", nargs="+", default=MODES,
-        choices=(*MODES, "bench16", "benchplay", "break", "power", "follow", "power-slow", "follow-slow", "opening", "repeat", "calibrate", "free", "racks", "orbit", "spin", "spin-demo", "stroke", "switch", "replay", "resize", "delivery", "contact", "dry-run", "profiles", "flight", "clearance", "flex"),
+        choices=(*MODES, "bench16", "benchplay", "break", "power", "follow", "power-slow", "follow-slow", "opening", "repeat", "calibrate", "free", "racks", "orbit", "spin", "spin-demo", "stroke", "switch", "replay", "resize", "delivery", "contact", "dry-run", "profiles", "flight", "clearance", "flex", "transport", "lighting"),
     )
     parser.add_argument("--keep-native", action="store_true", help="save unscaled, lossless PNG motion sequences")
     parser.add_argument("--quick-views", action="store_true", help="shorten pauses between stills during material development")
     parser.add_argument("--reuse-exe", action="store_true", help="rerun a previously prepared copy")
     parser.add_argument("--vsync", action="store_true", help="test game presentation in a separate <label>-vsync copy")
     parser.add_argument("--adapter", help="require a specific GPU name or substring")
+    parser.add_argument("--lighting", choices=("performance", "balanced", "cinematic"),
+                        help="start with a lighting preset in the isolated player profile")
     mapping_modes = parser.add_mutually_exclusive_group()
     mapping_modes.add_argument("--gt7", action="store_true", help="compare Tony with GT7")
     mapping_modes.add_argument("--same-gt7", action="store_true", help="require active GT7 in both versions")
     parser.add_argument("--mask", action="store_true", help="capture coverage from the existing GT7 review build")
     args = parser.parse_args()
+    if "lighting" in args.modes and args.lighting not in (None, "balanced"):
+        parser.error("the lighting switch test starts on balanced")
     if args.same_gt7:
         os.environ["WGPU_BACKEND"] = "vulkan"
     if args.gt7 and args.label not in ("studio-before", "studio-after"):
@@ -480,7 +492,7 @@ def main():
         if args.gt7:
             mapping = "before" if args.label == "studio-before" else ("mask" if args.mask else "gt7")
         run_pass(exe, output, mode, args.adapter, args.keep_native, args.quick_views,
-                 vsync=args.vsync, mapping=mapping)
+                 vsync=args.vsync, mapping=mapping, lighting=args.lighting)
     for mode in ("power", "follow"):
         slow = mode + "-slow"
         if {mode, slow}.issubset(args.modes):
@@ -494,7 +506,7 @@ def main():
 
 
 def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=False, monitor=None, *,
-             vsync=False, mapping=None, cycles=1, fullscreen=False):
+             vsync=False, mapping=None, cycles=1, fullscreen=False, lighting=None):
     work = exe.parent
     output.mkdir(parents=True, exist_ok=True)
     # C cycles save a profile. An earlier interrupted pass must not change initial settings.
@@ -522,8 +534,11 @@ def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=Fal
     if quick_views and mode == "views":
         env["BILLIARDS_QA_QUICK"] = "1"
     log_path = output / (mode + ".log")
-    native_layout = mode in ("free", "racks", "orbit", "spin", "spin-demo", "stroke", "switch", "opening", "repeat", "power", "follow", "power-slow", "follow-slow", "delivery", "contact", "dry-run", "profiles", "flight", "clearance")
+    native_layout = mode in ("free", "racks", "orbit", "spin", "spin-demo", "stroke", "switch", "opening", "repeat", "power", "follow", "power-slow", "follow-slow", "delivery", "contact", "dry-run", "profiles", "flight", "clearance", "transport", "lighting")
     catalog = "catalog.ron" if native_layout else "qa-catalog.ron"
+    profile = (work / "assets" / catalog).with_suffix(".player.ron")
+    if lighting:
+        profile.write_text(f"(lighting: {lighting.title()})", encoding="utf-8")
     with log_path.open("w", encoding="utf-8") as log, subprocess.Popen(
         [str(exe), str(work / "assets" / catalog)], cwd=work,
         env=env, stdout=log, stderr=log,
@@ -538,6 +553,18 @@ def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=Fal
     text = log_path.read_text(encoding="utf-8", errors="replace")
     if result.returncode or re.search(r"\bERROR\b", text):
         raise RuntimeError(text[-4500:])
+    presets = re.findall(r"BILLIARDS_LIGHTING (\w+), bed", text)
+    if (lighting or presets) and "BILLIARDS_LIGHTING active=surface-cache" not in text:
+        raise RuntimeError(f"Missing lighting dispatch, see {log_path}")
+    if lighting and presets[:1] != [lighting.title()]:
+        raise RuntimeError(f"Wrong lighting preset, see {log_path}")
+    if mode == "lighting":
+        if presets != ["Balanced", "Performance", "Balanced", "Cinematic", "Balanced", "Performance"]:
+            raise RuntimeError(f"Incorrect lighting preview or cancellation: {presets}")
+        if text.count("BILLIARDS_LIGHTING active=surface-cache") < len(presets):
+            raise RuntimeError("A preview did not reach the renderer")
+        if "lighting: Performance" not in profile.read_text(encoding="utf-8"):
+            raise RuntimeError("F2 did not save the selected lighting preset")
     if mapping:
         # A pre-GT7 baseline has no activation log. A new baseline must use
         # the native bypass even if the application now defaults to GT7.

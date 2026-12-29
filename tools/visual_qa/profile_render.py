@@ -47,18 +47,38 @@ def insert_metrics(src):
     '''
         path.write_text(text[:i] + timed + text[j:], encoding="utf-8")
 
+    transport = src / "transport.rs"
+    if transport.exists():
+        # Keep the normal executable free of GPU timestamp queries. Tag the
+        # individual dispatches so an idle cache does not count as a sample.
+        replace(transport, "    let mut pass = ctx", """    use bevy::render::diagnostic::RecordDiagnostics;
+    let rec = ctx.diagnostic_recorder();
+    let recorder = rec.as_deref();
+    let names = ["slate", "trace", "resolve", "gather"];
+    let mut pass = ctx""")
+        dispatch = "        pass.dispatch_workgroups(grid.x, grid.y, grid.z);"
+        replace(transport, dispatch, """        let span = recorder.time_span(&mut pass, names[i]);
+        pass.dispatch_workgroups(grid.x, grid.y, grid.z);
+        span.end(&mut pass);""")
+
 
 def summarize(out):
     buckets = defaultdict(lambda: [[], [], [], []])
+    kernels = ("slate", "trace", "resolve", "gather")
+    updates = []
     for line in (out / "bench16.log").read_text(encoding="utf-8").splitlines():
         if not line.startswith("PROFILE "):
             continue
         _, elapsed, *fields = line.split()
         if not 0 <= float(elapsed) < 30:
             continue
-        for field in fields:
-            key, value = field.split("=")
+        measurements = dict(field.split("=", 1) for field in fields)
+        for key, value in measurements.items():
             buckets[key][int(float(elapsed) // 7.5)].append(float(value))
+        # Only time full updates. Idle frames or a refinement without the slate
+        # pass must not contribute zeros or inherit an earlier GPU timestamp.
+        if all(f"render/{k}/elapsed_gpu" in measurements for k in kernels):
+            updates.append([float(measurements[f"render/{k}/elapsed_gpu"]) for k in kernels])
     metrics = {k: [round(median(series), 6) if series else None for series in v]
                for k, v in sorted(buckets.items())}
     for required in ("render/main_opaque_pass_3d/elapsed_gpu", "render/gt7_map/elapsed_gpu",
@@ -66,6 +86,14 @@ def summarize(out):
         if not all(metrics.get(required, [False])):
             raise RuntimeError(f"Missing {required} in {out}")
     (out / "medians.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    summary = out / "transport.json"
+    if updates:
+        times = {name: median(values) for name, values in zip(kernels, zip(*updates))}
+        times["total"] = median(sum(row) for row in updates)
+        summary.write_text(json.dumps({"updates": len(updates), "median_ms": times}, indent=2),
+                           encoding="utf-8")
+    else:
+        summary.unlink(missing_ok=True)
 
 
 def main():
@@ -74,6 +102,8 @@ def main():
     parser.add_argument("label", choices=("before", "after"))
     parser.add_argument("--adapter", default="RTX 3050")
     parser.add_argument("--queues", type=int, choices=(1, 2), nargs="+", default=[1, 2])
+    parser.add_argument("--lighting", nargs="+", choices=("performance", "balanced", "cinematic"),
+                        help="profile one or more lighting presets with the same binary")
     args = parser.parse_args()
     os.environ["WGPU_BACKEND"] = "vulkan"
     root = TEMP / "fps90" / "profiles"
@@ -88,9 +118,13 @@ def main():
         shutil.copy2(ROOT / "target/release" / (binary + exe.suffix), exe)
         for queue in args.queues:
             os.environ["BILLIARDS_QA_QUEUE"] = str(queue)
-            out = root / f"{args.label}-{queue}"
-            run_pass(exe, out, "bench16", args.adapter, mapping="gt7")
-            summarize(out)
+            for preset in args.lighting or [None]:
+                suffix = f"-{preset}" if preset else ""
+                out = root / f"{args.label}-{queue}{suffix}"
+                run_pass(exe, out, "bench16", args.adapter, mapping="gt7", lighting=preset)
+                summarize(out)
+                if preset and not (out / "transport.json").exists():
+                    raise RuntimeError(f"Missing lighting timestamps in {out}")
 
 
 if __name__ == "__main__":

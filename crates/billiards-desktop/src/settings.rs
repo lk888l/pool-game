@@ -10,6 +10,18 @@ use billiards_domain::{ClothSpec, ShotCommand};
 use billiards_game::Session;
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LightingQuality {
+    Performance,
+    #[default]
+    Balanced,
+    Cinematic,
+}
+
+impl LightingQuality {
+    pub const ALL: [Self; 3] = [Self::Performance, Self::Balanced, Self::Cinematic];
+}
+
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Component,
 )]
@@ -294,6 +306,7 @@ impl Default for Aim {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Preferences {
+    lighting: LightingQuality,
     cue: CueKind,
     cue_speeds_mps: CueSpeeds,
     cue_profiles: CueProfiles,
@@ -354,6 +367,7 @@ impl Preferences {
 }
 
 pub struct Draft {
+    pub lighting: LightingQuality,
     pub cue: CueKind,
     pub cue_speeds_mps: CueSpeeds,
     pub cue_profiles: CueProfiles,
@@ -440,6 +454,12 @@ impl Settings {
         }
     }
 
+    pub fn lighting(&self) -> LightingQuality {
+        self.draft
+            .as_ref()
+            .map_or(self.saved.lighting, |d| d.lighting)
+    }
+
     pub fn cue(&self) -> CueKind {
         if let Some(d) = &self.draft {
             d.cue
@@ -509,6 +529,7 @@ impl Settings {
 
     pub fn open(&mut self, session: &Session) {
         self.draft = Some(Draft {
+            lighting: self.saved.lighting,
             cue: self.saved.cue,
             cue_speeds_mps: self.saved.cue_speeds_mps.clone(),
             cue_profiles: self.saved.cue_profiles.clone(),
@@ -529,6 +550,7 @@ impl Settings {
             self.draft = Some(draft);
             return;
         }
+        self.saved.lighting = draft.lighting;
         self.saved.cue = draft.cue;
         self.saved.cue_speeds_mps = draft.cue_speeds_mps;
         self.saved.cue_profiles = draft.cue_profiles;
@@ -595,6 +617,8 @@ mod tests {
         let path = std::env::temp_dir().join(format!("pool-fov-{}.ron", std::process::id()));
         fs::write(&path, "(cue: Snooker, aim: (camera_fov_deg: 20.0, stroke_scale: 0.6), cue_profiles: {Snooker: (hardness: 5, tip: Medium)})").unwrap();
         let mut prefs = Preferences::read(&path).unwrap();
+        assert_eq!(prefs.lighting, LightingQuality::Balanced);
+        prefs.lighting = LightingQuality::Cinematic;
         assert_eq!(prefs.aim.camera_fov_deg, Some(20.));
         assert_eq!(prefs.aim.stroke_scale, 0.6);
         assert_eq!(prefs.cue_profiles.get(prefs.cue).snooker_bend_mm(), 5.5);

@@ -1,14 +1,21 @@
 //! One render-pose snapshot feeds both the cloth and every glossy ball.
 //! The CPU bins near-field shadow casters. Reflections may still hit objects
 //! anywhere on the table, including objects outside the player's field of view.
+mod rails;
+
 use crate::{
     ball_set,
     cue::{CueSections, ShaftBend},
     replay::Replay,
     scene::{BallVisual, Cue},
-    studio::{BelowFixture, CANOPY, ENVIRONMENT_SCALE},
+    settings::LightingQuality,
+    studio::{BelowFixture, CANOPY, ENVIRONMENT_SCALE, ROOM_DIFFUSE},
+    transport::LightMaps,
 };
-use bevy::{prelude::*, render::storage::ShaderBuffer};
+use bevy::{
+    prelude::*,
+    render::{RenderApp, extract_resource::ExtractResource, storage::ShaderBuffer},
+};
 use billiards_domain::{Pocket, TableGeometry, TableSpec};
 use billiards_game::{Rack, Session};
 
@@ -18,7 +25,8 @@ const GRID: UVec2 = UVec2::new(32, 16);
 const POCKET_START: usize = 5 + 7;
 const PAPER: usize = POCKET_START + 4;
 const BEND: usize = PAPER + 1;
-const TILE_START: usize = BEND + 1;
+const TRANSPORT: usize = BEND + 1;
+const TILE_START: usize = TRANSPORT + 1;
 const CUE_START: usize = TILE_START + 32 * 16 / 4;
 pub(crate) const MAX_SECTIONS: usize = 32;
 pub(crate) const BENT_SHAFT_SECTIONS: usize = 17;
@@ -26,16 +34,43 @@ const FIRST_BALL: usize = CUE_START + 2 * MAX_SECTIONS;
 const STRIDE: usize = 3;
 const MIN_ROWS: usize = FIRST_BALL + 16 * STRIDE;
 
-#[derive(Resource)]
-pub struct TableLight(pub Handle<ShaderBuffer>);
+#[derive(Resource, Clone, ExtractResource)]
+#[extract_app(RenderApp)]
+pub struct TableLight {
+    pub snapshot: Handle<ShaderBuffer>,
+    pub rails: Handle<ShaderBuffer>,
+    pub room: Handle<Image>,
+    pub maps: LightMaps,
+    pub revision: u64,
+    pub visible: u32,
+    epoch: u16,
+    layout: Option<(usize, Option<Rack>, bool, bool)>,
+}
 
 /// Symmetry reduces the six holes in the reflected slate to two profiles.
 /// Pack the actual slate cuts when building the table, including custom sizes.
 #[derive(Component)]
-pub struct Openings([[f32; 4]; 4]);
+pub struct Openings {
+    cuts: [[f32; 4]; 4],
+    tree: Vec<[f32; 4]>,
+    jaw_reach: f32,
+}
 
 impl Openings {
-    pub fn new(geometry: &TableGeometry, extent: Vec2) -> Self {
+    pub fn new(geometry: &TableGeometry, table: &TableSpec) -> Self {
+        let extent = crate::surface::outer_rail_size(table) * 0.5;
+        let half = Vec2::new(table.length_m, table.width_m) * 0.5;
+        // The straight part of each face joins its two jaw arcs directly.
+        // Bound those arcs about the nominal mouths for the ray fast path.
+        let jaw_reach = geometry
+            .rails
+            .iter()
+            .flat_map(|rail| &rail.face)
+            .map(|p| {
+                let gap = half - Vec2::new(p.x.abs(), p.z.abs());
+                gap.length().min(Vec2::new(p.x, gap.y).length())
+            })
+            .fold(0., f32::max);
         let profile = |p: &Pocket| {
             let [a, b] = p.capture;
             let center = (a + b) * 0.5;
@@ -49,18 +84,36 @@ impl Openings {
         };
         let [corner, side] = [&geometry.pockets[0], &geometry.pockets[1]];
         let [a, b] = [corner.shelf_edge, side.shelf_edge];
-        Self([
-            profile(corner),
-            profile(side),
-            [a.half_width, a.sag, b.half_width, b.sag],
-            [extent.x, extent.y, a.radius(), b.radius()],
-        ])
+        Self {
+            cuts: [
+                profile(corner),
+                profile(side),
+                [a.half_width, a.sag, b.half_width, b.sag],
+                [extent.x, extent.y, a.radius(), b.radius()],
+            ],
+            tree: rails::pack(geometry),
+            jaw_reach: jaw_reach + 0.0001,
+        }
     }
 }
 
 impl TableLight {
-    pub fn new(buffers: &mut Assets<ShaderBuffer>) -> Self {
-        Self(buffers.add(ShaderBuffer::from(vec![[0.0_f32; 4]; MIN_ROWS])))
+    pub fn new(
+        quality: LightingQuality,
+        server: &AssetServer,
+        images: &mut Assets<Image>,
+        buffers: &mut Assets<ShaderBuffer>,
+    ) -> Self {
+        Self {
+            snapshot: buffers.add(ShaderBuffer::from(vec![[0.0_f32; 4]; MIN_ROWS])),
+            rails: buffers.add(ShaderBuffer::from(vec![[0.0_f32; 4]; 2])),
+            room: server.load(ROOM_DIFFUSE),
+            maps: LightMaps::new(quality, images, buffers),
+            revision: 0,
+            visible: 0,
+            epoch: 0,
+            layout: None,
+        }
     }
 }
 
@@ -138,9 +191,9 @@ fn pack_cue(rows: &mut [[f32; 4]], pieces: &[[[f32; 4]; 2]], bend: ShaftBend) {
 }
 
 pub fn upload(
-    (session, replay, openings): (Res<Session>, Res<Replay>, Single<&Openings>),
+    (session, replay, openings): (Res<Session>, Res<Replay>, Single<Ref<Openings>>),
     profiles: Query<(&CueSections, &Visibility), BelowFixture>,
-    light: Res<TableLight>,
+    mut light: ResMut<TableLight>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
     balls: Query<(&BallVisual, &Transform, &Visibility), BelowFixture>,
     cue: Single<(&Transform, &Visibility, &ShaftBend), (With<Cue>, BelowFixture)>,
@@ -174,7 +227,12 @@ pub fn upload(
     for (i, (x, z, w, d)) in CANOPY.strips.into_iter().enumerate() {
         rows[5 + i] = [x, z, 0.5 * w, 0.5 * d];
     }
-    rows[POCKET_START..PAPER].copy_from_slice(&openings.0);
+    rows[POCKET_START..PAPER].copy_from_slice(&openings.cuts);
+    if openings.is_changed() {
+        let mut tree = buffers.get_mut(&light.rails).unwrap();
+        tree.clear();
+        tree.extend_from_slice(&openings.tree);
+    }
     let paper = match replay.active() {
         Some((clip, player)) => clip.rack_template(player.time),
         None => session.rack_template(),
@@ -205,18 +263,40 @@ pub fn upload(
         count += 1;
     }
     rows[4][3] = count as f32;
+    // A vacated chart must not retain history when the same ball is
+    // reintroduced at the same position, e.g. by a re-rack or replay cut.
+    let layout = (
+        session.practice_index(),
+        paper,
+        replay.active().is_some(),
+        session.reset_pending(),
+    );
+    if openings.is_changed() || light.visible != count as u32 || light.layout != Some(layout) {
+        light.epoch = light.epoch.wrapping_add(1);
+        light.layout = Some(layout);
+    }
+    rows[TRANSPORT] = [
+        light.maps.quality.reflections() as f32,
+        light.maps.quality.samples() as f32,
+        f32::from(light.epoch),
+        openings.jaw_reach,
+    ];
     // Compare raw words. Large custom layouts may have a tile bit pattern
     // that would otherwise compare as a NaN or as negative zero.
-    let buffer = buffers.get(&light.0).expect("table light buffer");
-    if !buffer.cast_slice::<[u32; 4]>().is_some_and(|cached| {
-        cached
-            .iter()
-            .copied()
-            .eq(rows.iter().map(|r| r.map(f32::to_bits)))
-    }) {
-        let mut buffer = buffers.get_mut(&light.0).unwrap();
+    let buffer = buffers.get(&light.snapshot).expect("table light buffer");
+    if openings.is_changed()
+        || !buffer.cast_slice::<[u32; 4]>().is_some_and(|cached| {
+            cached
+                .iter()
+                .copied()
+                .eq(rows.iter().map(|r| r.map(f32::to_bits)))
+        })
+    {
+        let mut buffer = buffers.get_mut(&light.snapshot).unwrap();
         buffer.clear();
         buffer.extend_from_slice(rows.as_slice());
+        light.revision = light.revision.wrapping_add(1);
+        light.visible = count as u32;
     }
 }
 
@@ -286,7 +366,9 @@ mod tests {
             ron::from_str(include_str!("../../../assets/tables/chinese-nine-foot.ron")).unwrap();
         let geometry = table.geometry();
         let extent = crate::surface::outer_rail_size(&table) * 0.5;
-        let Openings([corner, side, shelf, frame]) = Openings::new(&geometry, extent);
+        let openings = Openings::new(&geometry, &table);
+        let [corner, side, shelf, frame] = openings.cuts;
+        assert!((0.095..0.11).contains(&openings.jaw_reach));
         assert_eq!(Vec2::new(frame[0], frame[1]), extent);
         for p in &geometry.pockets {
             let middle = p.outward.x == 0.;

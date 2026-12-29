@@ -40,6 +40,7 @@ cargo run --release
 | 单次使用开球杆 | 轻点 `B` 换上开球杆，打完这一杆并停稳后自动换回常用杆。出杆前再轻点 `B` 可取消 |
 | 切换常用球杆 | 按 `C` 循环切换中式小头、斯诺克小头、美式大头、开球杆、跳杆，或按 `F2` 点选并保存。连续练开球时可直接选开球杆 |
 | 打感设置 | 球停稳时按 `F2`，拖动滑块，方向键选行及微调，`Tab` 切页，`Home` 恢复默认，`F2` 或回车保存，`Esc` 取消 |
+| 调整画质 | 球停稳时按 `F2` →「画面」，点击或用 `←` `→` 在流畅、均衡（默认）、高画质间切换。即时预览，`Esc` 撤销，`F2` 或回车保存 |
 | 调整杆身和皮头 | 在 `F2` 的「球杆打感」页点选球杆，拖动「杆身硬弹」，点击软 S、中 M 或硬 H。保存后用 `S` 比较同手速出球 |
 | 调整斯诺克杆压杆幅度 | 在 [`F2` 的「球杆打感」页](docs/visual-review/snooker-flex-f2.png)选择斯诺克小头，拖动「压杆幅度」设为 0–6 mm。0 关闭，右键点击滑块恢复自动 |
 | 校准力度 | 按 `F2` 再按 `K`，按住 `S` 后拉、自然前推到球，再松开。重复三次，按 `F2` 保存 |
@@ -279,7 +280,9 @@ cargo run --release
 
 杆后瞄准时，约 6 × 1.2 mm 的绒束让母球前后的台呢呈现细微的明暗变化。相邻绒束会一起弯曲，远处的细节随像素覆盖范围逐渐淡出。库布的新增绒束强度为台面的 70%。这些参数只影响画面，详见[台呢实机对照与性能测试](docs/visual-review/baize.md)。
 
-桌面程序默认最大化，以原生窗口像素前向渲染，采用单一写实档、深度预通道、4× MSAA 和轻量 HDR 辉光。球组参考 [Aramith Tournament Pro-Cup TV](https://aramith.com/regular-range-pool/) 和 [TV 配色说明](https://www.pooldawg.com/pool-table-accessories/pool-and-billiard-balls/billiards-snooker-and-pool-ball-sets/aramith-tournament-pro-cup-tv-set)。母球六红点，4/12 粉色，7/15 棕色，9–15 为条纹球。自制数字图集、双色嵌圈和条纹随物理姿态旋转。球面使用同一层抛光树脂，法线采用线性 RGBA16F，粗糙度包含稀疏微磨痕。顶灯由两条长灯和五条横灯组成。球面按反射方向比较台面、库边、袋口、球杆和全桌可见球的距离。邻球反射包含旋转后的号码、条纹和母球红点。台面按 32 × 16 个区域筛选附近的球，再计算灯面被球和球杆遮住的比例。
+桌面程序默认最大化，以原生窗口像素前向渲染，采用深度预通道、4× MSAA 和轻量 HDR 辉光。球组参考 [Aramith Tournament Pro-Cup TV](https://aramith.com/regular-range-pool/) 和 [TV 配色说明](https://www.pooldawg.com/pool-table-accessories/pool-and-billiard-balls/billiards-snooker-and-pool-ball-sets/aramith-tournament-pro-cup-tv-set)。母球六红点，4/12 粉色，7/15 棕色，9–15 为条纹球。自制数字图集、双色嵌圈和条纹随物理姿态旋转。球面使用同一层抛光树脂，法线采用线性 RGBA16F，粗糙度包含稀疏微磨痕。顶灯由两条长灯和五条横灯组成。球面按反射方向比较台面、库边、袋口、球杆和全桌可见球的距离。邻球反射包含旋转后的号码、条纹和母球红点。台面按 32 × 16 个区域筛选附近的球，再计算灯面被球和球杆遮住的比例。
+
+三档画质都保留原生分辨率。近景时，均衡档能在邻球倒映的母球里看到灯条，高画质档允许再追踪一次反射。缩远时会逐渐简化小倒影。流畅档只追踪一次镜面反射，仍计算台呢反射到球底的绿光和球体返回台呢的光。转动花球时，条纹和白色部分映到台呢上的颜色会随之变化。详见[动态光照、画质对照和 1080p 实测](docs/visual-review/transport.md)。
 
 按 `C` 可依次切换五款球杆，保留打点、瞄准方向和台呢调校。五款皮头按各自的球冠弧度对准选定接触点。球面倒影沿用杆身网格各段的长度与半径，并按该段纹饰的平均色着色。
 
@@ -554,6 +557,8 @@ python tools/visual_qa/compare_strokes.py
 性能采样使用 1920 × 1080 的隐藏渲染窗口，关闭垂直同步，预热 8 秒，再连续采样 30 秒。脚本在瞄准、运杆和滚动过程中记录相邻帧的实际时间间隔，采样阶段单独运行。用 `perf.json` 查看 P95、P99 和平均帧率，`frame-ms.csv` 保留原始样本。
 
 复测[原生画质下的帧率和慢帧](docs/visual-review/fps90.md)时，给两版 `run.py` 和 `compare_studio.py` 都传入 `--same-gt7`。此模式在两版都检查 GT7，将数据单独保存在 `target/visual-qa/fps90`。用 `benchplay` 分段测瞄准、快速移镜、俯视拖球和落袋回放。用 `--soak` 连续运行 15 分钟。显卡诊断、原图比对和全屏呈现采样的命令见报告。
+
+复测[球面倒影和球底反光](docs/visual-review/transport.md)时，另用 `transport` 采集两版的近景序列，给新版加 `lighting` 检查切档。运行 `python -B tools/visual_qa/transport.py` 会生成逐帧对照页 `target/visual-qa/fps90/transport.html`，并检查高光、接触区亮度变化和移球残影。
 
 本轮[写实画面对照与性能报告](docs/visual-review/studio.md)使用 23 个固定机位。分别用 `studio-before` 和 `studio-after` 标签运行 `tools/visual_qa/run.py` 的 `views` 模式后，打开 [本地对比页](tools/visual_qa/studio.html) 即可拖动分界线对照原始 PNG。`--keep-native` 额外保存未经缩放的动画帧。
 

@@ -23,7 +23,9 @@ figure{position:relative;margin:0;aspect-ratio:16/9;background:#080c0a;overflow:
 #frame:fullscreen{display:grid;place-items:center;background:#080c0a}
 #frame:fullscreen figure{width:min(100vw,calc(100vh * 16 / 9));border-radius:0;outline:none}
 figure img{display:block;width:100%;height:100%;position:absolute;inset:0;pointer-events:none}
-#old{clip-path:inset(0 calc(100% - var(--cut)) 0 0)}
+#original{position:absolute;inset:0;clip-path:inset(0 calc(100% - var(--cut)) 0 0)}
+#stage.detail img{transform-origin:top left;transform:scale(3) translate(var(--x),var(--y))}
+button[aria-pressed="true"]{background:var(--sage);color:#0e2319}
 #slider{width:100%;height:100%;position:absolute;inset:0;opacity:0;margin:0;cursor:ew-resize;touch-action:pan-y}
 #sequence:not([hidden]){display:flex;align-items:center;gap:10px;margin-top:12px;font-size:13px;color:var(--sage)}
 #tick{flex:1;accent-color:var(--sage)}#progress{min-width:8ch;text-align:right;font-variant-numeric:tabular-nums}
@@ -40,6 +42,7 @@ footer p{margin:0;max-width:66%}.controls,.row{gap:6px}.controls button{min-widt
   <div class="controls"><button id="prev" aria-label="上一机位">‹</button>
     <select id="views" aria-label="选择机位"></select>
     <button id="next" aria-label="下一机位">›</button>
+    <button id="detail" hidden aria-pressed="false">放大细节</button>
     <button id="reset">左右各半</button><button id="expand" title="切换全屏后，按 Esc 退出">全屏对比</button>
     <a hidden id="movie" target="_blank" rel="noopener" href="ChinesePool-Studio-Tour-1080p40.mp4">20 秒演示 ↗</a>
     <a hidden id="report" href="report.html">实测报告 ↗</a></div>
@@ -48,7 +51,7 @@ footer p{margin:0;max-width:66%}.controls,.row{gap:6px}.controls button{min-widt
 <main>
   <div class="legend"><strong>左　原版</strong><span>拖动分界线，也可聚焦画面后用左右方向键</span><b>写实版　右</b></div>
   <div id="frame"><figure id="stage">
-    <img alt="写实版画面" id="fresh"><img alt="原版画面" id="old">
+    <img alt="写实版画面" id="fresh"><div id="original"><img alt="原版画面" id="old"></div>
     <div id="divider"></div>
     <input aria-label="原版占画面的百分比" type="range" min="0" value="45" max="100" step="0.1" id="slider">
   </figure></div>
@@ -95,9 +98,10 @@ const shots = [
 const get=id=>document.getElementById(id);
 const items=get('views'),slider=get('slider');
 const gt7=location.pathname.endsWith('/gt7.html');
-const fps=location.pathname.endsWith('/fps90.html');
+const transport=location.pathname.endsWith('/transport.html');
+const fps=location.pathname.endsWith('/fps90.html')||transport;
 const base=location.pathname.includes('/tools/visual_qa/')?'../../target/visual-qa/':'';
-const newLabel=fps?'优化后':gt7?'全场 GT7':'写实版';
+const newLabel=transport?'均衡画质':fps?'优化后':gt7?'全场 GT7':'写实版';
 // The portable review includes a movie and report. A source checkout only needs PNGs.
 get('movie').hidden=get('report').hidden=!!base||gt7||fps;
 if(gt7||fps){
@@ -136,12 +140,38 @@ if(fps){
   ['free-return','取回母球','观察复位后的台面和球栏。']
  );
 }
+if(transport){
+ document.title=document.querySelector('h1').textContent='中式台球 · 球面倒影与台呢反光';
+ document.querySelector('.legend strong').textContent='左　原版';
+ slider.value=29;
+ shots.unshift(shots.splice(shots.findIndex(([name])=>name==='reflections'),1)[0]);
+ shots[0][2]='选择「放大倒影」，左右拖动分界线。观察红球和蓝球倒映的母球上，有没有第二层灯条高光。';
+ shots.splice(1,0,['transport-40','接触与回光','第 9–33 帧跟随母球平移。第 41–59 帧花球在原地转过 90°，观察台呢反光。第 63 帧移走球，检查残影。',64]);
+}
 if(gt7){
  const mask=document.createElement('a');
  mask.id='mask';mask.target='_blank';mask.textContent='校色遮罩 ↗';
  get('right').after(mask);
 }
 let index=0;
+function detailView(){
+ const target=transport&&{'reflections':[272,188,'放大倒影'],'transport-40':[640,365,'放大球底']}[shots[index][0]];
+ const button=get('detail'),stage=get('stage');
+ button.hidden=!target;
+ const active=!!target&&button.getAttribute('aria-pressed')==='true';
+ stage.classList.toggle('detail',active);
+ if(!target)return;
+ button.textContent=active?'返回全图':target[2];
+ stage.style.setProperty('--x',(-target[0]/19.2)+'%');
+ stage.style.setProperty('--y',(-target[1]/10.8)+'%');
+}
+get('detail').onclick=()=>{
+ const b=get('detail');
+ b.setAttribute('aria-pressed',String(b.getAttribute('aria-pressed')!=='true'));
+ detailView();
+ slider.value=get('stage').classList.contains('detail')?45:29;
+ cut();
+};
 function cut(){
  get('stage').style.setProperty('--cut',slider.value+'%');
  get('divider').hidden=+slider.value===0||+slider.value===100;
@@ -159,6 +189,7 @@ function change(i){
  const [file,title,caption,count]=shots[index];
  if (location.hash!=='#'+file) history.replaceState(null,'','#'+file);
  items.value=index;
+ detailView();
  get('caption').textContent=caption;
  get('err').textContent='';
  [...get('nav').children].forEach(el=>{
@@ -209,7 +240,7 @@ document.addEventListener('keydown',event=>{
 slider.oninput=cut;
 function openCamera(){
  const id=shots.findIndex(([file])=>'#'+file===location.hash);
- change(id<0?(gt7?8:1):id);
+ change(id<0?(transport?0:gt7?8:1):id);
 }
 addEventListener('hashchange',openCamera);
 cut();openCamera();

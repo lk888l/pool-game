@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from present import main as measure_display, summarize as summarize_display
+from profile_render import summarize as summarize_profile
 from run import frame_stats, read_trajectory, summarize
 
 
@@ -44,11 +45,13 @@ class ReviewTests(unittest.TestCase):
             cycle = [5.] * 1500 + [10.] * 750 + [15.] * 500 + [20.] * 375
             (folder / "frame-ms-16.csv").write_text("\n".join(map(str, cycle * 2)))
             log = ('AdapterInfo { name: "Test GPU" }\n'
+                   'BILLIARDS_LIGHTING Balanced, bed [1024, 512], sphere charts [256, 128]\n'
                    'QA measurement start font_pages=12\n'
                    'QA cycle 1 font_pages=14\n'
                    'QA measurement end font_pages=14\n')
             summarize(folder, log, "bench16", cycles=2)
             result = json.loads((folder / "perf-16.json").read_text())
+            self.assertEqual(result["lighting"], "Balanced")
             self.assertEqual(result["font_pages"], [12, 14, 14])
             self.assertEqual([r["p95_ms"] for r in result["periods"].values()], [5., 10., 15., 20.])
             self.assertEqual([r["samples"] for r in result["cycles"]], [len(cycle)] * 2)
@@ -56,6 +59,27 @@ class ReviewTests(unittest.TestCase):
                 summarize(folder, log.split("QA measurement end")[0], "bench16", cycles=2)
             with self.assertRaises(ValueError):
                 summarize(folder, log.split("QA measurement start")[0], "bench16", cycles=3)
+
+    def test_gpu_cost_uses_complete_dispatches_in_the_same_sample(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            markers = ("render/main_opaque_pass_3d/elapsed_gpu=3 render/gt7_map/elapsed_gpu=1 "
+                       "render/gt7_mask/elapsed_gpu=1 render/main_opaque_pass_3d/fragment_shader_invocations=100")
+            lines = [f"PROFILE {t} {markers}" for t in (1, 8, 16, 23)]
+            for t, a, b in [(2, 4, 1), (3, 1, 4), (4, 1, 1), (31, 99, 99)]:
+                lines.append(f"PROFILE {t} render/slate/elapsed_gpu={a} render/trace/elapsed_gpu={b} "
+                             "render/resolve/elapsed_gpu=1 render/gather/elapsed_gpu=1")
+            lines.append("PROFILE 5 render/trace/elapsed_gpu=99")
+            log = root / "bench16.log"
+            log.write_text("\n".join(lines))
+            summarize_profile(root)
+            data = json.loads((root / "transport.json").read_text())
+            self.assertEqual(data["updates"], 3)
+            self.assertEqual(data["median_ms"]["total"], 7)
+            self.assertEqual(data["median_ms"]["trace"], 1)
+            log.write_text("\n".join(lines[:4]))
+            summarize_profile(root)
+            self.assertFalse((root / "transport.json").exists())
 
     def test_recording_marker_disambiguates_old_and_spatial_traces(self):
         # Both strides divide this length. Inferring the format from size

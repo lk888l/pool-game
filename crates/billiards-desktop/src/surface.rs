@@ -25,7 +25,8 @@ use crate::{
     shaders::{
         BaizeExtension, BaizeMaterial, NetExtension, NetMaterial, ResinBallMaterial, polished_resin,
     },
-    studio::{ROOM_DIFFUSE as BALL_ROOM_DIFFUSE, ROOM_SPECULAR as BALL_ROOM_SPECULAR},
+    studio::ROOM_SPECULAR as BALL_ROOM_SPECULAR,
+    table_light::TableLight,
 };
 
 const HIDE_RECESS: f32 = 0.0007;
@@ -102,7 +103,7 @@ impl Palette {
         baize_materials: &mut Assets<BaizeMaterial>,
         ball_materials: &mut Assets<ResinBallMaterial>,
         numbers: Handle<Image>,
-        scene: Handle<ShaderBuffer>,
+        scene: &TableLight,
     ) -> Self {
         let baize_orm = texture(server, "materials/baize-orm.ktx2", false);
         // UV distances are metres. The yarn runs along U on both bed and cushion strips.
@@ -126,7 +127,7 @@ impl Palette {
         let satin = texture(server, "materials/satin-orm.ktx2", false);
         let brushed = texture(server, "materials/satin-normal.ktx2", false);
         let ball_room = server.load(BALL_ROOM_SPECULAR);
-        let ball_irradiance = server.load(BALL_ROOM_DIFFUSE);
+        let ball_irradiance = &scene.room;
         let resin = |color, inlay| {
             polished_resin(
                 color,
@@ -146,15 +147,11 @@ impl Palette {
                     base_color: Color::srgb(0.98, 1.0, 0.97),
                     ..cloth_base.clone()
                 },
-                extension: BaizeExtension::cushion(
-                    scene.clone(),
-                    ball_irradiance.clone(),
-                    baize_orm.clone(),
-                ),
+                extension: BaizeExtension::cushion(scene, baize_orm.clone()),
             }),
             cloth: baize_materials.add(ExtendedMaterial {
                 base: cloth_base,
-                extension: BaizeExtension::bed(scene.clone(), ball_irradiance.clone(), baize_orm),
+                extension: BaizeExtension::bed(scene, baize_orm),
             }),
             cushion_ao: materials.add(StandardMaterial {
                 base_color: Color::WHITE,
@@ -293,7 +290,9 @@ impl Palette {
                 let mut ball = resin(crate::ball_set::color(n), cue);
                 ball.extension.params.markings.x = n as f32;
                 ball.extension.numbers = numbers.clone();
-                ball.extension.scene = scene.clone();
+                ball.extension.scene = scene.snapshot.clone();
+                ball.extension.set_light_maps(&scene.maps);
+                ball.extension.rails = scene.rails.clone();
                 ball_materials.add(ball)
             }),
         }
@@ -873,10 +872,7 @@ pub fn build_surface(
     let geo = table.geometry();
     commands
         .entity(parent)
-        .insert(crate::table_light::Openings::new(
-            &geo,
-            outer_rail_size(table) * 0.5,
-        ));
+        .insert(crate::table_light::Openings::new(&geo, table));
     let mut s = Surface::deck(table, &geo, true);
     for rail in &geo.rails {
         s.cushion_ao(rail, &geo.bed_outline, table.height_m);
@@ -1036,7 +1032,7 @@ mod tests {
         for (path, width, height, layers, mips) in [
             (BALL_POLISH_NORMAL, 2048, 1024, 1, 12),
             (BALL_ROOM_SPECULAR, 512, 512, 6, 10),
-            (BALL_ROOM_DIFFUSE, 32, 32, 6, 1),
+            (crate::studio::ROOM_DIFFUSE, 32, 32, 6, 1),
         ] {
             let image = ktx2_buffer_to_image(
                 &std::fs::read(assets.join(path)).unwrap(),

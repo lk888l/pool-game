@@ -125,7 +125,7 @@ impl TableSkins {
 
 pub fn equipment(
     mut commands: Commands,
-    server: Res<AssetServer>,
+    (server, settings): (Res<AssetServer>, Res<Settings>),
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     (mut baize_materials, mut ball_materials): (
@@ -135,14 +135,14 @@ pub fn equipment(
     mut images: ResMut<Assets<Image>>,
     mut buffers: ResMut<Assets<bevy::render::storage::ShaderBuffer>>,
 ) {
-    let scene = TableLight::new(&mut buffers);
+    let scene = TableLight::new(settings.lighting(), &server, &mut images, &mut buffers);
     let palette = Palette::new(
         &server,
         &mut materials,
         &mut baize_materials,
         &mut ball_materials,
         images.add(crate::ball_set::numbers()),
-        scene.0.clone(),
+        &scene,
     );
     commands.insert_resource(scene);
     commands.insert_resource(ContactPatches::new(&mut meshes, &mut materials));

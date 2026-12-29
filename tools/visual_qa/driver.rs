@@ -114,6 +114,16 @@ impl Plugin for VisualReview {
         #[cfg(feature = "review-clearance")]
         let view = view.before(crate::cue::clip_near_eye);
         app.add_systems(Update, view);
+        #[cfg(feature = "review-orbit")]
+        if app.world().resource::<Review>().mode == "transport" {
+            app.add_systems(
+                Update,
+                transport_view
+                    .after(scene::update_balls)
+                    .after(review_view)
+                    .before(crate::cue::clip_near_eye),
+            );
+        }
         let review = app.world().resource::<Review>();
         if review.is_break()
             || matches!(
@@ -1414,6 +1424,42 @@ fn input(
     }
     keys.clear();
     motion.delta = Vec2::ZERO;
+    if matches!(review.mode.as_str(), "transport" | "lighting") {
+        review.elapsed += dt;
+        if review.elapsed < 7. {
+            return;
+        }
+        let count = if review.mode == "lighting" { 43 } else { 64 };
+        if review.mode == "lighting" {
+            let key = match review.snapshots {
+                1 | 26 | 40 => Some(KeyCode::F2),
+                3 | 5 | 7 | 9 | 11 | 28 | 30 | 32 | 34 | 36 => Some(KeyCode::Tab),
+                14 | 38 => Some(KeyCode::ArrowLeft),
+                17 | 20 => Some(KeyCode::ArrowRight),
+                24 => Some(KeyCode::Escape),
+                _ => None,
+            };
+            if let Some(key) = key {
+                keys.reset(key);
+                keys.press(key);
+            }
+        }
+        if review.snapshots < count {
+            frame(
+                &mut commands,
+                &review,
+                format!("{}-{:02}", review.mode, review.snapshots),
+            );
+            review.snapshots += 1;
+        } else if review
+            .output
+            .join(format!("{}-{:02}.rgba", review.mode, count - 1))
+            .exists()
+        {
+            exit.write(AppExit::Success);
+        }
+        return;
+    }
     if review.mode == "views" {
         let elapsed = review.elapsed;
         controls.overview = (7.0..8.5).contains(&elapsed);
@@ -1978,11 +2024,66 @@ fn input(
     }
 }
 
+// Isolate the renderer from the simulator. Track a translating sphere with
+// a fixed lens, spin a stripe in place, then hide all casters in one frame.
+// The normal game, motion and replay tests never install these overrides.
+#[cfg(feature = "review-orbit")]
+fn transport_view(
+    review: Res<Review>,
+    session: Res<Session>,
+    mut camera: Single<(&mut Transform, &mut Projection), With<Camera3d>>,
+    mut cue: Single<&mut Visibility, With<scene::Cue>>,
+    mut balls: Query<
+        (&scene::BallVisual, &mut Transform, &mut Visibility),
+        (Without<scene::Cue>, Without<Camera3d>),
+    >,
+) {
+    // Render the actual opening during warmup. Hiding all the meshes here
+    // would defer compilation of the resin pipelines until the first cut.
+    let Some(frame) = review.snapshots.checked_sub(1) else {
+        return;
+    };
+    let table = &session.setup().table;
+    let offset = if (9..33).contains(&frame) {
+        (frame - 8) as f32 * 0.00065
+    } else {
+        0.
+    };
+    let at = Vec3::new(-0.24 + offset, table.height_m + table.ball_radius_m, 0.12);
+    **cue = Visibility::Hidden;
+    for (ball, mut pose, mut visibility) in &mut balls {
+        let show = match frame {
+            1..=32 | 34..=37 => ball.number == 0,
+            38..=61 => ball.number == 10,
+            _ => false,
+        };
+        *visibility = if show {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if show {
+            let turn = (frame.saturating_sub(40).min(18) as f32) / 18.;
+            *pose = Transform::from_translation(at)
+                .with_rotation(Quat::from_rotation_x(turn * std::f32::consts::FRAC_PI_2));
+        }
+    }
+    *camera.0 = Transform::from_translation(at + Vec3::new(0., 0.066, 0.188))
+        .looking_at(at - Vec3::Y * 0.012, Vec3::Y);
+    // Match scene::view_projection's shared mesh/depth specialization. A
+    // Projection::Perspective here would start a new compile at frame 0.
+    *camera.1 = Projection::custom(PerspectiveProjection {
+        fov: 46_f32.to_radians(),
+        near: 0.035,
+        ..default()
+    });
+}
+
 fn review_view(
     review: Res<Review>,
     session: Res<Session>,
     mut camera: Single<(&mut Transform, &mut Projection), With<Camera3d>>,
-    mut saved_fov: Local<Option<f32>>,
+    mut saved_lens: Local<Option<(f32, f32)>>,
 ) {
     let position = if review.mode == "views" {
         match review.elapsed {
@@ -2083,7 +2184,7 @@ fn review_view(
     } else {
         None
     };
-    if position.is_some() || saved_fov.is_some() {
+    if position.is_some() || saved_lens.is_some() {
         // Also support older builds using the specialized perspective path.
         let perspective = match &mut *camera.1 {
             Projection::Perspective(lens) => Some(lens),
@@ -2094,10 +2195,14 @@ fn review_view(
             return;
         };
         if position.is_some() {
-            saved_fov.get_or_insert(perspective.fov);
+            let &mut (_, near) = saved_lens.get_or_insert((perspective.fov, perspective.near));
             perspective.fov = 46.0_f32.to_radians();
-        } else if let Some(fov) = saved_fov.take() {
+            // The reflections macro puts the front of the 10-ball only
+            // 67 mm from the lens. Keep the entire ball in the review.
+            perspective.near = near.min(0.035);
+        } else if let Some((fov, near)) = saved_lens.take() {
             perspective.fov = fov;
+            perspective.near = near;
         }
     }
     if let Some((eye, at)) = position {
