@@ -88,7 +88,12 @@ pub(super) fn restore(
     settings.apply_to(&mut session);
     settings.restore_cue(saved.cue, saved.borrowed);
     replay.on_rerack(session.generation());
+    let mut observer = controls.observer.take();
+    if let Some(view) = &mut observer {
+        view.stop_motion();
+    }
     *controls = Controls {
+        observer,
         generation: Some(session.generation()),
         yaw: saved.yaw,
         elevation: saved.elevation,

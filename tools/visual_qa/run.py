@@ -43,6 +43,10 @@ RACK_VIEWS = ("nine", "six", "four", "eight", "cue", "draw", "observe", "setting
               "detail", "scatter", "template", "settled",
               "template-nine", "template-six", "no-template-four")
 SPIN_VIEWS = ("center", "high-right", "locked", "low-left", "limit", "backswing", "strike", "settings", "help")
+ORBIT_VIEWS = (
+    "address", "enter", "pan", "rotate", "help", "exit", "exit-held", "rolling",
+    "replay", "replay-help", "manual", "restored", "rerack",
+)
 VIEW_NAMES = (
     "aim", "overview", "pocket", "corner", "side",
     "nap-with", "nap-against", "resin-ball", "resin-cue",
@@ -154,8 +158,10 @@ def prepare(source, work, binary="billiards-visual-review", *, vsync=False):
         manifest.write(f'\n[[bin]]\nname="{binary}"\npath="src/review.rs"\n')
         # The comparative view and timing passes also build pre-spin versions.
         manifest.write('\n[features]\nreview-spin=[]\nreview-replay=[]\nreview-racks=[]\nreview-snakes=[]\nreview-stroke=[]\nreview-delivery=[]\nreview-profiles=[]\nreview-flight=[]\nreview-clearance=[]\n')
-        manifest.write('review-sampled=[]\nreview-flex=[]\n')
+        manifest.write('review-sampled=[]\nreview-flex=[]\nreview-orbit=[]\n')
         features = []
+        if (desktop / "src/controls/observer.rs").is_file():
+            features.append("review-orbit")
         if (desktop / "src/strike_audio/mixer.rs").is_file():
             features.append("review-sampled")
         controls = (desktop / "src/controls.rs").read_text(encoding="utf-8")
@@ -181,6 +187,28 @@ def prepare(source, work, binary="billiards-visual-review", *, vsync=False):
                 features.append("review-snakes")
         manifest.write(f'default={json.dumps(features)}\n')
     add_review_layouts(work / "assets")
+
+
+def check_orbit_views(output):
+    """Check the rendered play area as well as the driver's camera transforms."""
+    from PIL import ImageChops, ImageStat
+
+    def play_area(name):
+        with Image.open(output / f"orbit-{name}.png") as image:
+            return image.crop((0, 200, SIZE[0], 950))
+
+    # The HUD changes between modes. Below it the same table, balls, cue
+    # and lights should be visible even on the first frame of a camera cut.
+    for reference, views in [
+        ("address", ("enter", "exit", "exit-held", "replay")),
+        ("manual", ("restored", "rerack")),
+    ]:
+        expected = play_area(reference)
+        for view in views:
+            error = ImageChops.difference(expected, play_area(view))
+            # Allow sub-level differences from GPU rounding and dithering.
+            if max(ImageStat.Stat(error).mean) > 0.25:
+                raise RuntimeError(f"Orbit view differs from {reference} on {view}")
 
 
 def export_frames(output, mode, keep_native=False):
@@ -237,7 +265,7 @@ def export_frames(output, mode, keep_native=False):
             open_frame(raw).save(raw.with_suffix(".png"), compress_level=2)
             raw.unlink()
         return
-    if mode in ("calibrate", "free", "spin", "racks", "dry-run", "clearance"):
+    if mode in ("calibrate", "free", "spin", "racks", "orbit", "dry-run", "clearance"):
         names = {
             "calibrate": ("bank-default", "bank-softer"),
             "clearance": [f"clearance-{s}" for s in (
@@ -245,6 +273,7 @@ def export_frames(output, mode, keep_native=False):
             )],
             "free": [f"free-{s}" for s in FREE_VIEWS],
             "racks": [f"racks-{s}" for s in RACK_VIEWS],
+            "orbit": [f"orbit-{s}" for s in ORBIT_VIEWS],
             "spin": [f"spin-{s}" for s in SPIN_VIEWS],
             "dry-run": ["dry-run-panel", "dry-run-pull", "dry-run-hit", "dry-run-result"],
         }[mode]
@@ -254,6 +283,8 @@ def export_frames(output, mode, keep_native=False):
             raw = output / (key + ".rgba")
             open_frame(raw).save(raw.with_suffix(".png"), compress_level=2)
             raw.unlink()
+        if mode == "orbit":
+            check_orbit_views(output)
         return
     captures = (
         [output / (name + ".rgba") for name in VIEW_NAMES]
@@ -289,7 +320,7 @@ def clear_outputs(output, mode):
         names = ["flex-*.rgba", "flex-*.png", "flex-*.f32le", "flex*.csv", "flex.mp4", "flex-?-?.mp4"]
     elif mode == "calibrate":
         names = ["bank-*.rgba", "bank-*.png"]
-    elif mode in ("free", "spin", "switch", "racks", "resize", "dry-run", "profiles", "clearance"):
+    elif mode in ("free", "spin", "switch", "racks", "orbit", "resize", "dry-run", "profiles", "clearance"):
         names = [f"{mode}-*.rgba", f"{mode}-*.png"]
     else:
         raise ValueError(mode)
@@ -400,7 +431,7 @@ def main():
     parser.add_argument("label", choices=["before", "after", "review", "control", "feel", "physics", "free", "spin", "racks", "template", "stroke", "studio-before", "studio-after", "studio-test", "pockets", "pockets-test", "stroke-before", "stroke-after", "profiles", "flight", "clearance", "flex"])
     parser.add_argument(
         "--modes", nargs="+", default=MODES,
-        choices=(*MODES, "bench16", "benchplay", "break", "power", "follow", "power-slow", "follow-slow", "opening", "repeat", "calibrate", "free", "racks", "spin", "spin-demo", "stroke", "switch", "replay", "resize", "delivery", "contact", "dry-run", "profiles", "flight", "clearance", "flex"),
+        choices=(*MODES, "bench16", "benchplay", "break", "power", "follow", "power-slow", "follow-slow", "opening", "repeat", "calibrate", "free", "racks", "orbit", "spin", "spin-demo", "stroke", "switch", "replay", "resize", "delivery", "contact", "dry-run", "profiles", "flight", "clearance", "flex"),
     )
     parser.add_argument("--keep-native", action="store_true", help="save unscaled, lossless PNG motion sequences")
     parser.add_argument("--quick-views", action="store_true", help="shorten pauses between stills during material development")
@@ -491,7 +522,7 @@ def run_pass(exe, output, mode, adapter=None, keep_native=False, quick_views=Fal
     if quick_views and mode == "views":
         env["BILLIARDS_QA_QUICK"] = "1"
     log_path = output / (mode + ".log")
-    native_layout = mode in ("free", "racks", "spin", "spin-demo", "stroke", "switch", "opening", "repeat", "power", "follow", "power-slow", "follow-slow", "delivery", "contact", "dry-run", "profiles", "flight", "clearance")
+    native_layout = mode in ("free", "racks", "orbit", "spin", "spin-demo", "stroke", "switch", "opening", "repeat", "power", "follow", "power-slow", "follow-slow", "delivery", "contact", "dry-run", "profiles", "flight", "clearance")
     catalog = "catalog.ron" if native_layout else "qa-catalog.ron"
     with log_path.open("w", encoding="utf-8") as log, subprocess.Popen(
         [str(exe), str(work / "assets" / catalog)], cwd=work,

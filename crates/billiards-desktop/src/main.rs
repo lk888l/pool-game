@@ -1,4 +1,5 @@
 mod ball_set;
+mod camera;
 mod chalk;
 mod controls;
 mod cue;
