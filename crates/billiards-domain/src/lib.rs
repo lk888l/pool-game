@@ -264,7 +264,10 @@ impl CueTipOffset {
         self.side.hypot(self.height) <= Self::MAX_RADIUS + f32::EPSILON
     }
 
-    /// At equal shaft speed, a larger lever arm sends more energy into rotation.
+    /// At equal shaft speed, an off-centre hit puts more work into spin and
+    /// leaves less translational speed. A purely rigid, elastically rebounding
+    /// tangential model (`2.5 * r²`) over-penalises draw/follow by ~33% at 0.5R;
+    /// real leather-tip compliance and shaft follow-through lose ~15–18% there.
     /// Normalize to the existing centre-ball calibration. Fixed-speed shots bypass this.
     pub fn speed_factor(self, ball_mass_kg: f32) -> f32 {
         self.speed_factor_for_cue(ball_mass_kg, CUE_MASS_KG)
@@ -272,7 +275,7 @@ impl CueTipOffset {
 
     pub fn speed_factor_for_cue(self, ball_mass_kg: f32, cue_mass_kg: f32) -> f32 {
         let center = 1.0 + ball_mass_kg / cue_mass_kg;
-        center / (center + 2.5 * (self.side * self.side + self.height * self.height))
+        center / (center + (self.side * self.side + self.height * self.height))
     }
 }
 

@@ -2247,7 +2247,7 @@ mod tests {
         player.held_motion(-Vec2::Y * 40.);
         let shot = player.controls().last_shot.unwrap();
         assert_eq!(shot.tip, tip);
-        assert!((shot.speed_mps - 2.710646 * 0.6738).abs() < 1e-4);
+        assert!((shot.speed_mps - 2.710646 * 0.8378).abs() < 1e-4);
         assert_eq!(player.controls().tip(), CueTipOffset::CENTER);
         player.frame(&[KeyCode::KeyE], false, Vec2::X * 100.);
         assert!(!player.controls().adjusting_tip());

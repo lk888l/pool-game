@@ -1,7 +1,7 @@
 // 中式比赛新台（偏快顺毛呢 + 实心树脂球与深吃库标定）。游戏中按 F2 可试调，恢复默认时重新使用这里的数值。
 (
     id: "chinese-cloth",
-    slide_friction: 0.175,
+    slide_friction: 0.150,
     bed_restitution: 0.50,         // 球落到台呢时的竖直回弹速度比
     bed_friction: 0.20,            // 球与台面短暂碰撞时的摩擦系数
     roll_friction: 0.0115,         // 越大，纯滚动距离越短（低速临停段会自动增强绒毛沉底感）

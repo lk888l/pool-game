@@ -364,7 +364,7 @@ fn rejects_ambiguous_or_missing_content_with_context() {
         ("c", "10.9", "0.0", "spin deceleration"),
         ("c", "(0.8, 4.5)", "(4.5, 0.8)", "impact speed range"),
         ("c", "(0.8, 4.5)", "(0.8, 0.8)", "impact speed range"),
-        ("c", "0.175", "NaN", "finite"),
+        ("c", "0.150", "NaN", "finite"),
         ("catalog.ron", r#"["p"]"#, "[]", "include a practice"),
         (
             "catalog.ron",
