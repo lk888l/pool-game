@@ -154,27 +154,19 @@ impl Surface {
         }
     }
 
-    pub(super) fn pocket_hardware(
+    pub(super) fn close_skirt(
         &mut self,
-        path: PocketPath,
-        pocket: &Pocket,
+        path: &PocketPath,
         bed: f32,
         back: &[Vec3],
         fold: &[Vec3],
         bottom: &[Vec3],
     ) {
         let height = Vec3::Y * bed;
-        let r = path.ball_radius;
-        let wire = path.wire_radius();
-        self.nets.push((
-            path,
-            basket(&path, pocket, bed, back, true),
-            basket(&path, pocket, bed, back, false),
-        ));
-        self.pocket_lacing(&path, bed);
+        self.pocket_lacing(path, bed);
         // Fold the leather around the wooden backing so the free camera
         // cannot see through the rear face of the skirt inside the net.
-        let crown = bed + rail_height(r);
+        let crown = bed + rail_height(path.ball_radius);
         let inside: Vec<_> = fold
             .iter()
             .map(|&p| {
@@ -191,6 +183,23 @@ impl Surface {
         });
         let underside: Vec<_> = back.iter().chain(&inside).copied().collect();
         self.lining.cap_facing(&underside, |p| p.xz(), Vec3::NEG_Y);
+    }
+
+    pub(super) fn pocket_hardware(
+        &mut self,
+        path: PocketPath,
+        pocket: &Pocket,
+        bed: f32,
+        back: &[Vec3],
+    ) {
+        let height = Vec3::Y * bed;
+        let r = path.ball_radius;
+        let wire = path.wire_radius();
+        self.nets.push((
+            path,
+            basket(&path, pocket, bed, back, true),
+            basket(&path, pocket, bed, back, false),
+        ));
         let ring = height + path.neck;
         for (y, radius) in [(0., 0.0021), (-0.0043, 0.0027)] {
             let points: Vec<_> = (0..=64)
@@ -375,7 +384,7 @@ mod tests {
                 &g.rails[(i + 5) % 6],
                 &g.rails[i],
                 &table,
-                true,
+                Some(crate::tables::Finish::Q8),
             );
             let (path, near, far) = surface.nets.pop().unwrap();
             for mesh in [near.finish(), far.finish()] {
@@ -425,7 +434,7 @@ mod tests {
                 &geometry.rails[(i + 5) % 6],
                 &geometry.rails[i],
                 &table,
-                true,
+                Some(crate::tables::Finish::Q8),
             );
             let (path, near, far) = surface.nets.pop().unwrap();
             let mut meshes = Assets::<Mesh>::default();

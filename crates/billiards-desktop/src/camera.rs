@@ -78,6 +78,12 @@ impl OrbitCamera {
         )
     }
 
+    /// Pull back as with W, keeping the pivot, sight line and scroll distance.
+    pub fn wide(mut self) -> Self {
+        self.zoom = MIN_ZOOM;
+        self
+    }
+
     fn looking_at(eye: Vec3, focus: Vec3, fov: f32) -> Self {
         let d = focus - eye;
         Self {

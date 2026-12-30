@@ -53,12 +53,16 @@ fn flight_review(
             }
             let cue = match take {
                 2 => CueKind::Break,
-                3 => CueKind::Chinese,
+                3 => CueKind::default(),
                 _ => CueKind::Jump,
             };
-            while settings.cue() != cue {
+            for _ in CueKind::ALL {
+                if settings.cue() == cue {
+                    break;
+                }
                 settings.cycle_cue();
             }
+            assert_eq!(settings.cue(), cue);
             if take < 2 {
                 // Same clear / rising contact pair as the simulator's flight tests.
                 let separation = if take == 0 { 0.28 } else { 0.15 };

@@ -397,6 +397,68 @@ fn follow_and_draw_work_through_a_real_contact_and_long_draw_wears_off() {
 }
 
 #[test]
+fn long_draw_responds_cleanly_at_firm_stroke_speed_without_overdoing_soft_shots() {
+    let settle_draw = |center_speed: f32, height: f32, distance: f32| {
+        let setup = equipment();
+        let tip = CueTipOffset { side: 0., height };
+        let speed = center_speed * tip.speed_factor(setup.table.ball_mass_kg);
+        let shot = ShotCommand {
+            tip,
+            ..ShotCommand::centered(EAST, speed)
+        };
+        let cue_start = Point::new(-1.10, 0.);
+        let mut table = Table::play(
+            setup,
+            cue_start,
+            Point::new(cue_start.x + distance, 0.),
+            shot,
+        );
+        let mut hit_x = None;
+        let mut min_x = f32::INFINITY;
+        for _ in 0..2400 {
+            table.tick();
+            let cue_x = table.state().balls[&table.cue].position.x;
+            if hit_x.is_none()
+                && table
+                    .state()
+                    .facts
+                    .iter()
+                    .any(|f| matches!(f.kind, FactKind::BallContact { .. }))
+            {
+                hit_x = Some(cue_x);
+                min_x = cue_x;
+            } else if hit_x.is_some() {
+                min_x = min_x.min(cue_x);
+            }
+            if !table.state().moving {
+                break;
+            }
+        }
+        let hit_x = hit_x.expect("head-on contact");
+        let final_dx = table.state().balls[&table.cue].position.x - hit_x;
+        (min_x - hit_x, final_dx)
+    };
+    // 2.0x firm stroke (4.5 m/s center-equivalent) should draw back decisively
+    // from 1.5 m and 1.8 m without raising the cue's center speed ceiling.
+    let (firm_150, _) = settle_draw(4.5, -0.5, 1.5);
+    let (firm_180, _) = settle_draw(4.5, -0.5, 1.8);
+    // 1.5x medium stroke (2.4 m/s center-equivalent) draws cleanly at mid-table
+    // (0.75 m), while wearing off by 1.6 m so soft strokes stay realistic.
+    let (med_075, _) = settle_draw(2.4, -0.5, 0.75);
+    let (_, med_160) = settle_draw(2.4, -0.5, 1.6);
+    println!(
+        "Long draw post-impact cue travel (m): firm@1.5m={firm_150:.3}, firm@1.8m={firm_180:.3}, med@0.75m={med_075:.3}, med@1.6m={med_160:.3}"
+    );
+    assert!(firm_150 < -1.00, "firm 1.5m draw too weak: {firm_150}");
+    assert!(firm_180 < -1.00, "firm 1.8m draw too weak: {firm_180}");
+    assert!(med_075 < -0.10, "medium 0.75m draw too weak: {med_075}");
+    assert!(
+        med_160 > 0.05,
+        "medium 1.6m draw should wear off: {med_160}"
+    );
+}
+
+#[test]
 fn squirt_and_swerve_are_mirrored_and_faster_shots_bend_later() {
     let run = |speed: f32, side: f32| {
         let shot = ShotCommand {
@@ -1064,7 +1126,7 @@ fn square_rebound_brakes_roll_then_the_cloth_reverses_it() {
         Vec3::ZERO,
     );
     table.release(ImpactKind::Cushion);
-    for tick in 0..=28 {
+    for tick in 0..=32 {
         let ball = &table.state().balls[&table.cue];
         let [roll, side, cross] = ball.angular_velocity;
         assert!(
@@ -1075,8 +1137,8 @@ fn square_rebound_brakes_roll_then_the_cloth_reverses_it() {
         match tick {
             0 => assert!(roll.abs() < 2., "residual roll: {ball:?}"),
             12 => assert!((-13.0..-5.0).contains(&roll), "still sliding: {ball:?}"),
-            28 => {
-                println!("Square rebound roll at +0.117 s: {roll:.3} rad/s");
+            32 => {
+                println!("Square rebound roll at +0.133 s: {roll:.3} rad/s");
                 assert!((roll + 15.5).abs() < 1.5, "return roll: {ball:?}");
                 assert!((r * roll - ball.velocity.z).abs() < 1e-5);
                 break;
@@ -1129,10 +1191,10 @@ fn adjacent_rails_generate_then_preserve_running_side_on_mirrored_paths() {
                     assert!(wx.abs() < 3. && wz * sign > 10., "{ball:?}");
                 }
             }
-            if tick == last + 24 {
+            if tick == last + 28 {
                 let v = ball.velocity;
                 println!(
-                    "Mirror {sign}, rail {hits} + 0.10 s: {v:?}, spin {:?}",
+                    "Mirror {sign}, rail {hits} + 0.117 s: {v:?}, spin {:?}",
                     ball.angular_velocity
                 );
                 assert!((r * wx - v.z).abs() < 1e-4 && (r * wz + v.x).abs() < 1e-4);

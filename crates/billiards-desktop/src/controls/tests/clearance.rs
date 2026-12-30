@@ -68,7 +68,7 @@ fn changing_cues_and_repositioning_preserve_a_manual_angle_above_seven_and_engli
     let hand = p.controls().requested();
     assert!((hand.angle - (DEFAULT_ELEVATION_RAD + 8_f32.to_radians())).abs() < 1e-6);
     assert!(hand.tip.side < 0. && hand.tip.height < 0.);
-    for kind in CueKind::ALL {
+    for kind in CueKind::PLAYABLE {
         place(&mut p, "cue", rail);
         p.load_profile(&format!("(cue: {kind:?})"));
         p.frame(&[], false, Vec2::ZERO);
@@ -116,7 +116,11 @@ fn manual_test_and_overhead_shots_launch_the_contact_shown_at_address() {
         } else {
             1.
         };
-        assert!((shot.speed_mps - speed * factor).abs() < 1e-5);
+        // The rail may limit how far the snooker shaft can bend during S.
+        let impact = p.clip().impact;
+        let gain = impact.flex.gain(impact.profile) as f32;
+        assert_eq!(impact.cue, CueKind::Snooker);
+        assert!((shot.speed_mps - speed * factor * gain).abs() < 1e-5);
         assert_eq!(p.clip().impact.shot, shot);
         assert!(p.app.world().resource::<SimState>().balls["cue"].angular_velocity[2] < 0.);
         assert!(!p.controls().auto_adjusted());
@@ -140,11 +144,11 @@ fn manual_test_and_overhead_shots_launch_the_contact_shown_at_address() {
 #[test]
 fn instant_break_switch_resolves_the_new_tip_before_committing_a_shot() {
     let mut p = against_rail();
-    let chinese = p.controls().tip();
+    let snooker = p.controls().tip();
     p.frame(&[KeyB, ShiftLeft, KeyT], false, Vec2::ZERO);
     let impact = p.clip().impact;
     assert_eq!(impact.cue, CueKind::Break);
-    assert!(impact.shot.tip.height > chinese.height + 0.01);
+    assert!(impact.shot.tip.height > snooker.height + 0.01);
     assert_eq!(impact.shot.elevation_rad, 7_f32.to_radians());
     assert_eq!(impact.shot.speed_mps, 11.);
 }

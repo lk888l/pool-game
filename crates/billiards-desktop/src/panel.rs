@@ -1,4 +1,6 @@
 //! Mouse and keyboard editor for the active training table.
+pub mod table_picker;
+
 use bevy::{prelude::*, text::FontWeight, ui::RelativeCursorPosition, window::PrimaryWindow};
 use billiards_domain::{BallFriction, ShotCommand};
 use billiards_game::{Session, SessionPhase};
@@ -296,8 +298,8 @@ fn sliders(page: usize, cue: CueKind, cues: &[Slider]) -> &[Slider] {
     }
 }
 
-fn cue_sliders(cloth_limit: f32) -> [Slider; CueKind::ALL.len() + 1] {
-    std::array::from_fn(|i| match CueKind::ALL.get(i) {
+fn cue_sliders(cloth_limit: f32) -> [Slider; CueKind::PLAYABLE.len() + 1] {
+    std::array::from_fn(|i| match CueKind::PLAYABLE.get(i) {
         Some(&cue) => Slider {
             label: [cue.name(true), cue.name(false)],
             min: 0.1_f32.min(cloth_limit),
@@ -317,6 +319,8 @@ fn cue_sliders(cloth_limit: f32) -> [Slider; CueKind::ALL.len() + 1] {
 
 #[derive(Component, Clone, Copy, PartialEq)]
 pub enum Action {
+    OpenTables,
+    Table(table_picker::Choice),
     Page(usize),
     Cue(CueKind),
     SideSpin(SideSpinMode),
@@ -332,6 +336,7 @@ pub enum Action {
 
 #[derive(Component)]
 pub enum Part {
+    TableEntry,
     Root,
     Row(usize),
     SideSpin,
@@ -370,7 +375,7 @@ pub fn spawn(commands: &mut Commands, lang: &Language, font: impl Fn(f32, FontWe
     };
     let button = |action, name: String| {
         let color = match action {
-            Action::Apply => PAPER,
+            Action::OpenTables => MINT,
             Action::Reset => GOLD,
             _ => PAPER,
         };
@@ -415,13 +420,26 @@ pub fn spawn(commands: &mut Commands, lang: &Language, font: impl Fn(f32, FontWe
             BackgroundColor(Color::srgb(0.055, 0.074, 0.085)),
         ))
         .with_children(|p| {
-            p.spawn((
-                Text::new(lang.text("球杆、打感与画面", "Cue, calibration & graphics")),
-                font(21., FontWeight::SEMIBOLD),
-                TextColor(PAPER),
-            ));
+            p.spawn(line(34.)).with_children(|p| {
+                p.spawn((
+                    Node {
+                        width: px(290),
+                        ..default()
+                    },
+                    Text::new(lang.text("训练设置", "Training settings")),
+                    font(21., FontWeight::SEMIBOLD),
+                    TextColor(PAPER),
+                ));
+                p.spawn((
+                    Part::TableEntry,
+                    button(
+                        Action::OpenTables,
+                        lang.text("球桌配置   T", "Tables   T").to_owned(),
+                    ),
+                ));
+            });
             p.spawn(line(37.)).with_children(|p| {
-                for cue in CueKind::ALL {
+                for cue in CueKind::PLAYABLE {
                     p.spawn(button(
                         Action::Cue(cue),
                         format!("{}\n{:.1} mm", cue.name(lang.chinese), cue.tip_mm()),
@@ -684,10 +702,10 @@ pub fn input(
     mut settings: ResMut<Settings>,
     mut session: ResMut<Session>,
     replay: Res<crate::replay::Replay>,
-    keys: Res<ButtonInput<KeyCode>>,
-    buttons: Res<ButtonInput<MouseButton>>,
+    (keys, buttons): (Res<ButtonInput<KeyCode>>, Res<ButtonInput<MouseButton>>),
     window: Single<&Window, With<PrimaryWindow>>,
     actions: Query<(&Action, &RelativeCursorPosition)>,
+    mut tables: table_picker::PickerInput,
 ) {
     if settings.consumed {
         settings.consumed = false;
@@ -723,6 +741,9 @@ pub fn input(
                 .map(|(a, _)| *a)
         })
         .flatten();
+    if tables.handle(&mut settings, &mut session, &keys, clicked) {
+        return;
+    }
     if keys.just_pressed(KeyCode::Escape) || clicked == Some(Action::Cancel) {
         settings.draft = None;
         return;
@@ -735,12 +756,13 @@ pub fn input(
     if keys.just_pressed(KeyCode::KeyK) || clicked == Some(Action::Calibrate) {
         d.dragging = None;
         d.page = CUE_PAGE;
-        d.row = CueKind::ALL.iter().position(|&cue| cue == d.cue).unwrap();
+        d.row = d.cue.playable_index().unwrap();
         settings.calibration = Some(default());
         return;
     }
     let previous_cue = d.cue;
     if clicked == Some(Action::Reset) || keys.just_pressed(KeyCode::Home) {
+        d.table_style = None;
         d.cloth = session.original_cloth();
         d.aim = default();
         d.calibrated = false;
@@ -779,7 +801,7 @@ pub fn input(
         }
     }
     if d.page == CUE_PAGE && (next_page.is_some() || d.cue != previous_cue) {
-        d.row = CueKind::ALL.iter().position(|&cue| cue == d.cue).unwrap();
+        d.row = d.cue.playable_index().unwrap();
     }
     if d.page == MOUSE_PAGE
         && let Some(Action::SideSpin(mode)) = clicked
@@ -870,17 +892,25 @@ pub fn refresh(
     mut parts: Query<(&Part, &mut Node)>,
     mut captions: Query<(&Caption, &mut Text, &mut TextColor)>,
     mut actions: Query<(&Action, &RelativeCursorPosition, &mut BackgroundColor)>,
-    window: Single<&Window, With<PrimaryWindow>>,
-    mut scale: ResMut<UiScale>,
+    (window, mut scale): (Single<&Window, With<PrimaryWindow>>, ResMut<UiScale>),
+    (picker, catalog, session): (
+        Res<table_picker::Picker>,
+        Res<crate::tables::TableCatalog>,
+        Res<Session>,
+    ),
 ) {
-    let fit = (window.height() / 670.)
-        .min(window.width() / 500.)
-        .clamp(0.5, 1.);
+    let fit = if picker.open() {
+        table_picker::scale(&window)
+    } else {
+        (window.height() / 670.)
+            .min(window.width() / 500.)
+            .clamp(0.5, 1.)
+    };
     if scale.0 != fit {
         scale.0 = fit;
     }
     let calibrating = settings.calibration.is_some();
-    let Some(d) = &settings.draft else {
+    let Some(d) = settings.draft.as_ref().filter(|_| !picker.open()) else {
         for (part, mut node) in &mut parts {
             if matches!(part, Part::Root) && node.display != Display::None {
                 node.display = Display::None;
@@ -896,6 +926,7 @@ pub fn refresh(
     for (part, mut node) in &mut parts {
         let show = match *part {
             Part::Root => !calibrating,
+            Part::TableEntry => catalog.selectable(&session.setup().table.id).is_some(),
             Part::Calibration => d.page == CUE_PAGE,
             Part::SideSpin => d.page == MOUSE_PAGE,
             Part::Feel => d.page == FEEL_PAGE,
@@ -1000,8 +1031,8 @@ pub fn refresh(
             Caption::PreviewNote if d.page == FEEL_PAGE => {
                 let note = if d.cue == CueKind::Break {
                     lang.text(
-                        "开球杆按后拉至少 40 cm 计算。",
-                        "Break preview assumes a draw of at least 40 cm.",
+                        "开球杆按后拉至少 40 cm 计算，打一次后自动换斯诺克小头杆。",
+                        "40 cm draw or more. One break, then the Snooker cue.",
                     )
                 } else if d.cue == CueKind::Snooker {
                     lang.text(
@@ -1122,8 +1153,9 @@ mod tests {
     fn slider_limits_remain_valid_for_saved_settings_and_old_frictionless_tables() {
         let mut draft = Draft {
             lighting: default(),
+            table_style: None,
             calibrated: false,
-            cue: CueKind::Chinese,
+            cue: CueKind::Snooker,
             cue_speeds_mps: default(),
             cue_profiles: default(),
             cloth: ron::from_str(include_str!("../../../assets/cloths/chinese-cloth.ron")).unwrap(),
@@ -1166,6 +1198,7 @@ mod tests {
     fn cue_sliders_edit_independent_limits_without_overwriting_them_on_a_slower_table() {
         let mut d = Draft {
             lighting: default(),
+            table_style: None,
             calibrated: false,
             cue: CueKind::American,
             cue_speeds_mps: default(),
@@ -1176,26 +1209,23 @@ mod tests {
             row: 0,
             dragging: None,
         };
-        let limits = [7.5, 5.0, 8.0, 10.0, 5.5];
+        let limits = [5.0, 8.0, 10.0, 5.5];
         for (slider, speed) in cue_sliders(d.cloth.max_speed_mps).iter().zip(limits) {
             slider.change(&mut d, speed);
         }
         assert_eq!(d.cue, CueKind::American);
         for cap in [4.25, 12.] {
             d.cloth.max_speed_mps = cap;
-            for (cue, speed) in CueKind::ALL.into_iter().zip(limits) {
+            for (cue, speed) in CueKind::PLAYABLE.into_iter().zip(limits) {
                 assert_eq!(d.cue_speeds_mps.limit(cue, cap), speed.min(cap));
             }
         }
     }
 
-    #[test]
-    fn preview_cancel_drag_save_and_reset() {
-        let catalog = Catalog::load(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/catalog.ron"),
-        )
-        .unwrap();
-        let path = std::env::temp_dir().join(format!("pool-panel-{}.ron", std::process::id()));
+    mod tables;
+
+    fn editor(path: &std::path::Path) -> App {
+        let catalog = Catalog::load(crate::bundled_file("catalog.ron")).unwrap();
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, GamePlugin::new(catalog)))
             .add_plugins(crate::replay::ReplayPlugin)
@@ -1204,7 +1234,7 @@ mod tests {
             .init_resource::<ButtonInput<MouseButton>>()
             .init_resource::<AccumulatedMouseMotion>()
             .init_resource::<AccumulatedMouseScroll>()
-            .insert_resource(Settings::load(&path));
+            .insert_resource(Settings::load(path));
         app.world_mut().spawn((
             Window {
                 focused: true,
@@ -1214,18 +1244,26 @@ mod tests {
         ));
         app.finish();
         app.cleanup();
-        let key = |app: &mut App, k| {
-            app.world_mut()
-                .resource_mut::<ButtonInput<KeyCode>>()
-                .reset_all();
-            app.world_mut()
-                .resource_mut::<ButtonInput<KeyCode>>()
-                .press(k);
-            app.update();
-            app.world_mut()
-                .resource_mut::<ButtonInput<KeyCode>>()
-                .reset_all();
-        };
+        app
+    }
+
+    fn key(app: &mut App, k: KeyCode) {
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(k);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+    }
+
+    #[test]
+    fn preview_cancel_drag_save_and_reset() {
+        let path = std::env::temp_dir().join(format!("pool-panel-{}.ron", std::process::id()));
+        let mut app = editor(&path);
         let read = |app: &App| {
             app.world()
                 .resource::<Session>()
@@ -1236,15 +1274,14 @@ mod tests {
         let original = read(&app);
         key(&mut app, KeyCode::F2);
         key(&mut app, KeyCode::KeyC);
-        assert_eq!(app.world().resource::<Settings>().cue(), CueKind::Snooker);
+        assert_eq!(app.world().resource::<Settings>().cue(), CueKind::American);
         key(&mut app, KeyCode::Escape);
-        assert_eq!(app.world().resource::<Settings>().cue(), CueKind::Chinese);
+        assert_eq!(app.world().resource::<Settings>().cue(), CueKind::Snooker);
         assert!(app.world().resource::<Controls>().engaged);
         key(&mut app, KeyCode::F2);
         click(&mut app, Action::Slide(0), -0.1);
         assert_eq!(read(&app), original);
         key(&mut app, KeyCode::ArrowRight);
-        key(&mut app, KeyCode::KeyC);
         {
             let mut settings = app.world_mut().resource_mut::<Settings>();
             PAGES[1][2].change(settings.draft.as_mut().unwrap(), 0.1);
@@ -1268,7 +1305,6 @@ mod tests {
         key(&mut app, KeyCode::ArrowRight); // Squirt remains independent
         key(&mut app, KeyCode::Tab);
         key(&mut app, KeyCode::ArrowLeft); // Selected snooker cue
-        key(&mut app, KeyCode::ArrowUp);
         key(&mut app, KeyCode::ArrowUp);
         key(&mut app, KeyCode::ArrowLeft); // Volume
         key(&mut app, KeyCode::ArrowUp);
@@ -1328,10 +1364,10 @@ mod tests {
         assert_eq!(saved.profile(), custom);
         assert!((saved.aim().strike_volume - 0.60).abs() < 1e-6);
         assert!((saved.speed_limit(12.) - 6.4).abs() < 1e-6);
-        saved.toggle_break();
+        saved.break_shortcut(false);
         assert_eq!(saved.profile(), CueKind::Break.default_profile());
         assert!((saved.speed_limit(12.) - 11.9).abs() < 1e-6);
-        saved.toggle_break();
+        saved.break_shortcut(false);
         assert_eq!(saved.profile(), custom);
         assert!((saved.aim().squirt_scale - 1.05).abs() < 1e-6);
         app.insert_resource(saved);
@@ -1372,14 +1408,14 @@ mod tests {
         let cloth = &app.world().resource::<Session>().setup().cloth;
         assert_eq!(cloth.rail_roll_loss_scale, 1.0);
         let mut reset = Settings::load(&path);
-        assert_eq!(reset.cue(), CueKind::Chinese);
+        assert_eq!(reset.cue(), CueKind::Snooker);
         assert_eq!(reset.aim().squirt_scale, 1.);
         assert_eq!(reset.side_spin_mode(), SideSpinMode::BridgePivot);
         assert_eq!(reset.lighting(), LightingQuality::Balanced);
-        reset.toggle_break();
+        reset.break_shortcut(false);
         assert_eq!(reset.speed_limit(12.), 12.);
         reset.cycle_cue();
-        assert_eq!(reset.profile(), CueKind::Snooker.default_profile());
+        assert_eq!(reset.cue(), CueKind::Jump);
         std::fs::remove_file(path.with_extension("player.ron")).unwrap();
     }
 }

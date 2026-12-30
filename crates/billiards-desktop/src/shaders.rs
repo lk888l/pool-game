@@ -12,9 +12,10 @@ use bevy::{
 
 pub type NetMaterial = ExtendedMaterial<StandardMaterial, NetExtension>;
 pub type BaizeMaterial = ExtendedMaterial<StandardMaterial, BaizeExtension>;
+pub type CueMaterial = ExtendedMaterial<StandardMaterial, CueFinish>;
 pub type ResinBallMaterial = ExtendedMaterial<StandardMaterial, ResinBallExtension>;
 
-/// Forward materials for the baize pile and polished resin.
+/// Forward materials for the playing equipment.
 pub struct BilliardsMaterialsPlugin;
 
 impl Plugin for BilliardsMaterialsPlugin {
@@ -22,12 +23,28 @@ impl Plugin for BilliardsMaterialsPlugin {
         app.add_plugins((
             MaterialPlugin::<NetMaterial>::default(),
             MaterialPlugin::<BaizeMaterial>::default(),
+            MaterialPlugin::<CueMaterial>::default(),
             MaterialPlugin::<ResinBallMaterial>::default(),
         ))
         .add_systems(
             PreUpdate,
             rect_light::prepare.run_if(resource_exists::<crate::hud::warmup::Warmup>),
         );
+    }
+}
+
+/// Satin finish applied after sampling the standard material's roughness map.
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
+pub struct CueFinish {
+    #[uniform(100)]
+    pub roughness_floor: f32,
+    #[uniform(100)]
+    pub grazing_reflection: f32,
+}
+
+impl MaterialExtension for CueFinish {
+    fn fragment_shader() -> ShaderRef {
+        "shaders/cue_finish.wesl".into()
     }
 }
 

@@ -1021,8 +1021,8 @@ fn opening_presets_replace_the_whole_set_and_only_shuffle_active_balls() {
     );
     for (rack, widths, center) in [
         (Rack::Nine, &[1, 2, 3, 2, 1][..], "9"),
-        (Rack::Six, &[1, 2, 3], "6"),
-        (Rack::Four, &[1, 2, 1], "4"),
+        (Rack::Six, &[1, 2, 3], "9"),
+        (Rack::Four, &[1, 2, 1], "9"),
         (Rack::ChineseEight, &[1, 2, 3, 4, 5], "8"),
     ] {
         let mut session = app.world_mut().resource_mut::<Session>();
@@ -1046,7 +1046,12 @@ fn opening_presets_replace_the_whole_set_and_only_shuffle_active_balls() {
         assert_eq!(sim.balls[apex].position, Point::new(foot, 0.));
         let mut rows = vec![0; widths.len()];
         let diameter = original.table.ball_radius_m * 2.;
-        for n in 1..=count {
+        let numbers = match rack {
+            Rack::Six => vec![1, 2, 3, 4, 5, 9],
+            Rack::Four => vec![1, 2, 3, 9],
+            _ => (1..=count).collect(),
+        };
+        for n in numbers {
             let id = n.to_string();
             let at = sim.balls[&id].position;
             assert!(sim.can_place(&id, at));

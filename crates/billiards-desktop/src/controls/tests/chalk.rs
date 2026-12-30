@@ -8,7 +8,7 @@ fn powder(p: &Player, cue: CueKind, tip: CueTipOffset) -> f32 {
 #[test]
 fn repeat_at_the_same_contact_reduces_real_spin_and_g_restores_the_original_shot() {
     let mut p = Player::position_play();
-    p.load_profile("(cue_speeds_mps: {Chinese: 0.6})");
+    p.load_profile("(cue_speeds_mps: {Snooker: 0.6})");
     // Compare angular velocities after the same number of fixed ticks.
     let step = p.app.world().resource::<Time<Fixed>>().timestep();
     p.app
@@ -16,7 +16,7 @@ fn repeat_at_the_same_contact_reduces_real_spin_and_g_restores_the_original_shot
     p.frame(&[KeyE], false, Vec2::new(96., -80.));
     p.frame(&[], false, Vec2::ZERO);
     let tip = p.controls().tip();
-    let cue = CueKind::Chinese;
+    let cue = CueKind::Snooker;
     let spin = |p: &Player| p.app.world().resource::<SimState>().balls["cue"].angular_velocity;
     p.key(KeyT);
     let full = p.clip().impact.shot;
@@ -66,7 +66,7 @@ fn chalking_during_a_tip_edit_keeps_the_aim_and_replenishes_the_whole_face() {
     }
     let worn = |p: &Player| {
         tips.iter()
-            .map(|&t| powder(p, CueKind::Chinese, t))
+            .map(|&t| powder(p, CueKind::Snooker, t))
             .collect::<Vec<_>>()
     };
     let before = worn(&p);
@@ -92,7 +92,7 @@ fn only_a_live_contact_consumes_chalk_even_when_replaying_or_cancelling() {
     use std::time::Duration;
 
     let mut p = Player::position_play();
-    let remaining = |p: &Player| powder(p, CueKind::Chinese, CueTipOffset::CENTER);
+    let remaining = |p: &Player| powder(p, CueKind::Snooker, CueTipOffset::CENTER);
     p.frame(&[KeyS], false, Vec2::Y * 40.);
     p.frame(&[], false, Vec2::ZERO);
     assert_eq!(remaining(&p), 1.);
@@ -135,7 +135,7 @@ fn a_borrowed_break_cue_uses_its_own_chalk_and_can_be_refilled_while_balls_roll(
     p.overview();
     p.frame(&[KeyB, ShiftLeft, KeyT], false, Vec2::ZERO);
     let tip = p.clip().impact.shot.tip;
-    let ordinary = CueKind::Chinese;
+    let ordinary = CueKind::Snooker;
     let borrowed = CueKind::Break;
     assert_eq!(powder(&p, ordinary, tip), 1.);
     assert!(powder(&p, borrowed, tip) < 1.);
@@ -158,6 +158,6 @@ fn a_rail_correction_wears_the_shown_contact_instead_of_the_requested_draw() {
     assert!(requested.height < 0. && actual.height > 0.);
     p.push(700.);
     assert_eq!(p.clip().impact.shot.tip, actual);
-    assert_eq!(powder(&p, CueKind::Chinese, requested), 1.);
-    assert!(powder(&p, CueKind::Chinese, actual) < 1.);
+    assert_eq!(powder(&p, CueKind::Snooker, requested), 1.);
+    assert!(powder(&p, CueKind::Snooker, actual) < 1.);
 }

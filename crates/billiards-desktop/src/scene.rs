@@ -1,10 +1,10 @@
-use std::{collections::BTreeMap, io, path::Path};
+mod table;
+use std::collections::BTreeMap;
 
-use bevy::{camera::ScalingMode, ecs::system::SystemParam, light::NotShadowCaster, prelude::*};
+use bevy::{camera::ScalingMode, prelude::*};
 use billiards_domain::{BallRole, CueTipOffset, ShotCommand, TableSpec};
 use billiards_game::{Session, SessionPhase};
 use billiards_sim::SimState;
-use serde::Deserialize;
 
 use crate::{
     camera::{FAR_M, Lens, NEAR_M},
@@ -15,10 +15,45 @@ use crate::{
     occlusion::ContactPatches,
     replay::Replay,
     settings::{CueKind, Settings},
-    shaders::{BaizeMaterial, ResinBallMaterial},
+    shaders::{BaizeMaterial, CueMaterial, ResinBallMaterial},
     surface::{self, Palette},
     table_light::TableLight,
 };
+
+/// Owns the world and its presentation order. The UI and input layers never
+/// need to know how equipment, lighting, or the table are assembled.
+pub struct ScenePlugin;
+
+impl Plugin for ScenePlugin {
+    fn build(&self, app: &mut App) {
+        app.add_plugins((
+            crate::shaders::BilliardsMaterialsPlugin,
+            crate::transport::TransportPlugin,
+            crate::gt7::Gt7Plugin,
+        ))
+        .add_systems(Startup, (crate::studio::spawn, equipment))
+        .add_systems(
+            Update,
+            (
+                crate::studio::finish_gallery,
+                surface::finish_duya,
+                // Flush spawns before interpolation and upload the same poses
+                // to the lights and fixture that the camera will see.
+                (
+                    table::update_table,
+                    spawn_balls,
+                    (update_balls, update_view, crate::cue::select),
+                    (surface::flex_nets, crate::cue::clip_near_eye),
+                    (
+                        crate::table_light::upload,
+                        crate::studio::fixture_visibility,
+                    ),
+                )
+                    .chain(),
+            ),
+        );
+    }
+}
 
 #[derive(Component)]
 pub struct BallVisual {
@@ -31,103 +66,14 @@ pub struct BallVisual {
 #[require(ShaftBend)]
 pub struct Cue;
 
-#[derive(Deserialize)]
-struct TableSkin {
-    cabinet: String,
-    reference_m: [f32; 3],
-    #[serde(default)]
-    feet_xz_m: Vec<[f32; 2]>,
-    #[serde(default)]
-    floor_shadow: Option<FloorShadow>,
-}
-
-#[derive(Deserialize)]
-struct FloorShadow {
-    image: String,
-    size_xz_m: [f32; 2],
-}
-
-#[derive(Resource)]
-pub struct TableSkins(BTreeMap<String, TableSkin>);
-
-#[derive(SystemParam)]
-pub struct TableArt<'w> {
-    skins: Res<'w, TableSkins>,
-    server: Res<'w, AssetServer>,
-    patches: Res<'w, ContactPatches>,
-    materials: ResMut<'w, Assets<StandardMaterial>>,
-    net_materials: ResMut<'w, Assets<crate::shaders::NetMaterial>>,
-    contacts: ResMut<'w, Assets<bevy::render::storage::ShaderBuffer>>,
-}
-
-impl TableSkins {
-    pub fn load(path: &Path) -> io::Result<Self> {
-        let bytes = std::fs::read(path)?;
-        let skins: BTreeMap<String, TableSkin> = ron::de::from_bytes(&bytes).map_err(|err| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{}: {err}", path.display()),
-            )
-        })?;
-        for (id, skin) in &skins {
-            if skin
-                .reference_m
-                .iter()
-                .any(|&size| !size.is_finite() || size <= 0.0)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{}: invalid model dimensions for {id}", path.display()),
-                ));
-            }
-            if let Some(shadow) = &skin.floor_shadow {
-                if shadow
-                    .size_xz_m
-                    .iter()
-                    .any(|&size| !size.is_finite() || size <= 0.0)
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("{}: invalid floor shadow size for {id}", path.display()),
-                    ));
-                }
-                if !path
-                    .parent()
-                    .unwrap_or(Path::new("."))
-                    .join(&shadow.image)
-                    .is_file()
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!(
-                            "{}: missing floor shadow for {id}: {}",
-                            path.display(),
-                            shadow.image
-                        ),
-                    ));
-                }
-            }
-            let cabinet = path.parent().unwrap_or(Path::new(".")).join(&skin.cabinet);
-            if !cabinet.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "{}: missing cabinet for {id}: {}",
-                        path.display(),
-                        cabinet.display()
-                    ),
-                ));
-            }
-        }
-        Ok(Self(skins))
-    }
-}
-
 pub fn equipment(
     mut commands: Commands,
     (server, settings): (Res<AssetServer>, Res<Settings>),
     mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    (mut materials, mut cue_materials): (
+        ResMut<Assets<StandardMaterial>>,
+        ResMut<Assets<CueMaterial>>,
+    ),
     (mut baize_materials, mut ball_materials): (
         ResMut<Assets<BaizeMaterial>>,
         ResMut<Assets<ResinBallMaterial>>,
@@ -155,120 +101,10 @@ pub fn equipment(
         &palette,
         &mut meshes,
         &mut materials,
+        &mut cue_materials,
         &mut images,
     );
     commands.insert_resource(palette);
-}
-
-pub fn update_table(
-    mut commands: Commands,
-    session: Res<Session>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    palette: Res<Palette>,
-    mut art: TableArt,
-    mut loaded: Local<Option<(String, Entity)>>,
-) {
-    let table = &session.setup().table;
-    if loaded.as_ref().is_some_and(|(id, _)| id == &table.id) {
-        return;
-    }
-    if let Some((_, entity)) = loaded.take() {
-        commands.entity(entity).despawn();
-    }
-    let parent = commands
-        .spawn((
-            Name::new("Billiard table"),
-            Transform::default(),
-            Visibility::Inherited,
-        ))
-        .id();
-    surface::build_surface(
-        &mut commands,
-        &mut meshes,
-        &palette,
-        parent,
-        table,
-        &mut art.net_materials,
-        &mut art.contacts,
-    );
-    if let Some(skin) = art.skins.0.get(&table.id) {
-        let scale = Vec3::new(table.length_m, table.height_m, table.width_m)
-            / Vec3::from_array(skin.reference_m);
-        commands.spawn((
-            ChildOf(parent),
-            WorldAssetRoot(
-                art.server
-                    .load(GltfAssetLabel::Scene(0).from_asset(skin.cabinet.clone())),
-            ),
-            Transform::from_scale(scale),
-        ));
-        if let Some(shadow) = &skin.floor_shadow {
-            let [w, d] = shadow.size_xz_m;
-            let material = StandardMaterial {
-                base_color_texture: Some(art.server.load(shadow.image.clone())),
-                unlit: true,
-                alpha_mode: AlphaMode::Blend,
-                ..default()
-            };
-            commands.spawn((
-                ChildOf(parent),
-                Name::new("Baked cabinet floor visibility"),
-                Mesh3d(meshes.add(Plane3d::default().mesh().size(w * scale.x, d * scale.z))),
-                MeshMaterial3d(art.materials.add(material)),
-                Transform::from_xyz(0.0, 0.0003, 0.0),
-                NotShadowCaster,
-            ));
-        }
-        for &[x, z] in &skin.feet_xz_m {
-            commands.spawn((
-                ChildOf(parent),
-                art.patches.patch(),
-                Transform::from_xyz(x * scale.x, 0.0005, z * scale.z).with_scale(Vec3::new(
-                    0.18 * scale.x,
-                    1.0,
-                    0.18 * scale.z,
-                )),
-            ));
-        }
-    } else {
-        generic_stand(&mut commands, &mut meshes, &palette, parent, table);
-    }
-    *loaded = Some((table.id.clone(), parent));
-}
-
-// A new table ID is playable before an artist supplies its cabinet.
-fn generic_stand(
-    commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    palette: &Palette,
-    parent: Entity,
-    table: &TableSpec,
-) {
-    let cube = meshes.add(
-        Cuboid::default()
-            .mesh()
-            .build()
-            .with_generated_tangents()
-            .expect("stand cuboid generates tangents"),
-    );
-    let mut timber = |pos, scale| {
-        commands.spawn((
-            ChildOf(parent),
-            Mesh3d(cube.clone()),
-            MeshMaterial3d(palette.walnut.clone()),
-            Transform::from_translation(pos).with_scale(scale),
-        ));
-    };
-    let (x, y, z) = (table.length_m, table.height_m, table.width_m);
-    timber(Vec3::Y * y * 0.86, Vec3::new(x * 0.94, y * 0.22, z * 0.86));
-    for sx in [-1.0, 1.0] {
-        for sz in [-1.0, 1.0] {
-            timber(
-                Vec3::new(sx * x * 0.38, y * 0.38, sz * z * 0.33),
-                Vec3::new(0.13, y * 0.76, 0.13),
-            );
-        }
-    }
 }
 
 pub fn spawn_balls(

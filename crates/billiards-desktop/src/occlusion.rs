@@ -5,7 +5,7 @@ use bevy::{
     render::render_resource::PrimitiveTopology,
 };
 
-/// A small occlusion penumbra at the six fixed cabinet feet. Dynamic shadows
+/// A small occlusion penumbra at each cabinet foot. Dynamic shadows
 /// on the playing surface are evaluated directly in the cloth shader.
 #[derive(Resource)]
 pub struct ContactPatches {

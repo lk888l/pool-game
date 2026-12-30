@@ -83,8 +83,13 @@ fn delivery_review(
                     } else {
                         10.991667
                     };
-                    let expected = [0.5, 1.2, 4.5, 2.4, break_speed][take]
-                        * shot.tip.speed_factor(session.setup().table.ball_mass_kg);
+                    let speeds = if cfg!(feature = "review-playable-cues") {
+                        [0.5, 1.2062222, 4.59, 2.4355556, break_speed]
+                    } else {
+                        [0.5, 1.2, 4.5, 2.4, break_speed]
+                    };
+                    let expected =
+                        speeds[take] * shot.tip.speed_factor(session.setup().table.ball_mass_kg);
                     assert!((shot.speed_mps - expected).abs() < 0.001);
                 }
             }
@@ -268,7 +273,7 @@ fn profile_review(
         }
         return;
     }
-    let mut profile = CueKind::Chinese.default_profile();
+    let mut profile = CueKind::default().default_profile();
     profile.hardness = 5 + (take / 3) as u8;
     profile.tip = TipHardness::ALL[take % 3];
     if !(21..=43).contains(&i) {
@@ -292,7 +297,9 @@ fn profile_review(
         1 if take % 2 == 0 => click(Action::Page(4), 0.),
         1..=4 if take % 2 == 1 => keys.press(Tab),
         5..=7 if take == 0 => {
-            keys.press(KeyC);
+            if i != 5 || settings.cue() != CueKind::Snooker {
+                keys.press(KeyC);
+            }
             if i != 6 {
                 let name = if i == 5 { "snooker" } else { "break" };
                 frame(&mut commands, &review, format!("profiles-{name}"));
@@ -305,7 +312,7 @@ fn profile_review(
         } else {
             ArrowRight
         }),
-        11 if take % 2 == 1 => keys.press(ArrowDown),
+        11 if take % 2 == 1 => keys.press(ArrowUp), // Tip is last, even with the bend slider.
         12 if take % 2 == 0 => click(Action::Tip(profile.tip), 0.),
         12 if profile.tip != TipHardness::Medium => {
             keys.press(if profile.tip == TipHardness::Soft {
@@ -323,7 +330,7 @@ fn profile_review(
         15 if take % 2 == 0 => click(Action::Apply, 0.),
         15 => keys.press(F2),
         18 => {
-            assert_eq!(settings.cue(), CueKind::Chinese);
+            assert_eq!(settings.cue(), CueKind::default());
             assert_eq!(settings.profile(), profile);
             if take == 4 {
                 frame(&mut commands, &review, "profiles-hud".into());

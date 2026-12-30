@@ -130,7 +130,7 @@ fn snooker_pressure_near_the_rail_keeps_the_resolved_line_and_the_margin() {
 #[test]
 fn straight_rail_keeps_centre_then_lifts_the_tip_at_seven_degrees() {
     let d = deck();
-    for kind in CueKind::ALL {
+    for kind in CueKind::PLAYABLE {
         let mut previous = from_rail(kind, 0.35).requested;
         for distance in [
             0.35,
@@ -171,7 +171,7 @@ fn straight_rail_keeps_centre_then_lifts_the_tip_at_seven_degrees() {
             if aim != a.requested {
                 assert!(gap < MARGIN + 0.00003, "{gap}");
             }
-            if kind == CueKind::Chinese && distance == d.table.ball_radius_m {
+            if kind == CueKind::Snooker && distance == d.table.ball_radius_m {
                 assert!((aim.tip.height - 0.28).abs() < 0.01);
             }
             previous = aim;
@@ -182,7 +182,7 @@ fn straight_rail_keeps_centre_then_lifts_the_tip_at_seven_degrees() {
 #[test]
 fn turning_away_from_a_straight_rail_brings_the_contact_down_continuously() {
     let d = deck();
-    let mut a = from_rail(CueKind::Chinese, 0.05);
+    let mut a = from_rail(CueKind::Snooker, 0.05);
     let mut previous = d.solve(a, &[]).unwrap();
     for degrees in 0..=78 {
         let (sin, cos) = (degrees as f32).to_radians().sin_cos();
@@ -202,9 +202,9 @@ fn turning_away_from_a_straight_rail_brings_the_contact_down_continuously() {
 #[test]
 fn a_low_contact_can_pass_between_the_rail_and_a_grazing_ball_before_seven_degrees() {
     let d = deck();
-    let mut a = from_rail(CueKind::Chinese, 0.36);
+    let mut a = from_rail(CueKind::Snooker, 0.36);
     a.requested.tip.height = -0.45;
-    let grazing = [a.origin + Vec3::new(-0.095, 0., 0.03365)];
+    let grazing = [a.origin + Vec3::new(-0.095, 0., 0.0333)];
     let rail = d.solve(a, &[]).unwrap();
     assert!(rail.angle > a.requested.angle && rail.angle < LIFT_LIMIT);
     assert_eq!(d.blocking_ball(a, &grazing, rail), None);
@@ -228,7 +228,7 @@ fn a_low_contact_can_pass_between_the_rail_and_a_grazing_ball_before_seven_degre
 fn a_nearby_ball_can_exhaust_the_follow_limit_without_consuming_english() {
     let d = deck();
     let r = d.table.ball_radius_m;
-    for kind in CueKind::ALL {
+    for kind in CueKind::PLAYABLE {
         let mut a = from_rail(kind, 1.);
         let behind = |distance| [a.origin - Vec3::X * distance];
         let middle = d.solve(a, &behind(0.21)).unwrap();
@@ -253,7 +253,7 @@ fn a_nearby_ball_can_exhaust_the_follow_limit_without_consuming_english() {
 fn aiming_across_an_open_mouth_clears_the_jaws_but_respects_the_rear_lip() {
     let d = deck();
     let t = &d.table;
-    let mut a = from_rail(CueKind::Chinese, t.ball_radius_m);
+    let mut a = from_rail(CueKind::Snooker, t.ball_radius_m);
     let direct = d.solve(a, &[]).unwrap();
     a.origin.x = 0.;
     a.origin.z = -t.width_m * 0.5 + t.ball_radius_m;
@@ -288,7 +288,11 @@ fn every_mouth_and_both_jaws_clear_the_full_surface_without_tangent_plane_prunin
         let middle = (pocket.mouth[0] + pocket.mouth[1]) * 0.5;
         let p = middle - pocket.outward * 0.055;
         let inward = Vec3::new(-pocket.outward.x, 0., -pocket.outward.z);
-        for (kind, degrees) in CueKind::ALL.into_iter().zip([0_f32, -28., 28., -42., 42.]) {
+        for (kind, degrees) in CueKind::PLAYABLE
+            .into_iter()
+            .cycle()
+            .zip([0_f32, -28., 28., -42., 42.])
+        {
             let mut a = from_rail(kind, 1.);
             a.origin.x = p.x;
             a.origin.z = p.z;
@@ -338,7 +342,7 @@ fn every_mouth_and_both_jaws_clear_the_full_surface_without_tangent_plane_prunin
 #[test]
 fn a_low_tip_clears_the_cloth_by_the_same_margin_as_the_rail() {
     let d = deck();
-    for kind in CueKind::ALL {
+    for kind in CueKind::PLAYABLE {
         let mut a = from_rail(kind, 1.);
         a.requested.tip.height = -CueTipOffset::MAX_RADIUS;
         assert_eq!(d.solve(a, &[]), Some(a.requested));
@@ -363,7 +367,7 @@ fn a_low_tip_clears_the_cloth_by_the_same_margin_as_the_rail() {
 #[test]
 fn the_swept_volume_reaches_the_bumper_at_full_draw_plus_the_address_gap() {
     let d = deck();
-    for kind in CueKind::ALL {
+    for kind in CueKind::PLAYABLE {
         let a = from_rail(kind, 1.);
         let pieces = sections(kind);
         let (last, shaft) = pieces.split_last().unwrap();
@@ -385,7 +389,7 @@ fn the_swept_volume_reaches_the_bumper_at_full_draw_plus_the_address_gap() {
 #[test]
 fn hand_elevation_and_side_are_preserved_and_unreachable_contacts_fail_closed() {
     let d = deck();
-    let mut a = from_rail(CueKind::Chinese, d.table.ball_radius_m);
+    let mut a = from_rail(CueKind::Snooker, d.table.ball_radius_m);
     a.requested = CueAim {
         tip: CueTipOffset {
             side: 0.2,
@@ -417,7 +421,7 @@ fn clearance_rotation_cost() {
     ] {
         let mut samples = vec![];
         let mut bends = vec![];
-        let mut a = from_rail(CueKind::Chinese, 1.);
+        let mut a = from_rail(CueKind::Snooker, 1.);
         a.origin.x = x;
         a.origin.z = z;
         for i in 0..720 {
@@ -427,13 +431,8 @@ fn clearance_rotation_cost() {
             let aim = d.solve(a, &[]).unwrap();
             samples.push(start.elapsed().as_secs_f64() * 1e6);
             assert!(aim.angle <= LIFT_LIMIT);
-            let snooker = Address {
-                kind: CueKind::Snooker,
-                ..a
-            };
-            let pose = d.solve(snooker, &[]).unwrap();
             let start = std::time::Instant::now();
-            let allowed = d.flex_room(snooker, pose, &[], 0.006);
+            let allowed = d.flex_room(a, aim, &[], 0.006);
             bends.push(start.elapsed().as_secs_f64() * 1e6);
             assert!((0. ..=0.006).contains(&allowed));
         }

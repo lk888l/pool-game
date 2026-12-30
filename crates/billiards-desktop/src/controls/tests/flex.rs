@@ -16,7 +16,7 @@ fn prepare(p: &mut Player, hardness: u8, tip: CueTipOffset) {
     let mut sim = p.app.world_mut().resource_mut::<SimState>();
     assert!(sim.place_ball("cue", Point::new(-0.25, 0.)));
     // Keep the long approach to the end rail unobstructed on side shots.
-    for (id, x) in [("1", 0.20), ("2", 0.35), ("3", 0.50), ("4", 0.65)] {
+    for (id, x) in [("1", 0.20), ("2", 0.35), ("3", 0.50), ("9", 0.65)] {
         assert!(sim.place_ball(id, Point::new(x, 0.4)));
     }
     if tip.height != 0. {
@@ -283,7 +283,7 @@ fn live_bend_matches_seeking_and_retry_picks_up_new_profile() {
     assert_eq!(remaining, once.coverage(impact.shot.tip));
     p.frame(&[], false, Vec2::ZERO);
     p.settle();
-    p.equip(CueKind::Chinese, 7, TipHardness::Soft);
+    p.equip(CueKind::American, 7, TipHardness::Soft);
     p.key(KeyR);
     for i in [10, 2, 15, 5, 9, 6, 7, 1, 4, 0] {
         let mut replay = p.app.world_mut().resource_mut::<Replay>();
@@ -455,7 +455,10 @@ fn losing_control_of_the_cue_drops_pressure_even_if_s_is_still_down() {
 #[test]
 fn other_cues_match_the_original_unloaded_stroke_including_ball_and_spin() {
     let mut p = Player::position_play();
-    for cue in CueKind::ALL.into_iter().filter(|c| *c != CueKind::Snooker) {
+    for cue in CueKind::PLAYABLE
+        .into_iter()
+        .filter(|c| *c != CueKind::Snooker)
+    {
         let [base, normal] = [false, true].map(|manual| {
             let profile = cue.default_profile();
             p.equip(cue, profile.hardness, profile.tip);

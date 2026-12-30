@@ -81,6 +81,37 @@ class GalleryTests(unittest.TestCase):
                             overlaps = np.all((hi > corner) & (lo < opposite), axis=1)
                             self.assertFalse(np.any(overlaps), (mesh["name"], end, side, region))
 
+    def test_duya_supplies_only_the_cabinet_and_fitted_trim(self):
+        models = ASSETS / "models"
+        glb = (models / "duya-trim.glb").read_bytes()
+        magic, version, length, json_length = struct.unpack_from("<4sIII", glb)
+        self.assertEqual((magic, version, length), (b"glTF", 2, len(glb)))
+        doc = json.loads(glb[20 : 20 + json_length])
+        root = doc["nodes"][doc["scenes"][0]["nodes"][0]]
+        self.assertEqual(root["extras"]["reference_m"], [2.54, 0.812, 1.27])
+        self.assertEqual(root["extras"]["corner_mouth_m"], 0.084)
+        self.assertEqual(root["extras"]["side_mouth_m"], 0.087)
+        self.assertCountEqual([mesh["name"] for mesh in doc["meshes"]], ["Cabinet", "Fixed trim"])
+        self.assertTrue(all("bufferView" in img for img in doc["images"]))
+
+        # The GT7 pass draws one non-indexed rail mesh alongside the bed and noses.
+        rails = []
+        for mesh in doc["meshes"]:
+            for part in mesh["primitives"]:
+                material = doc["materials"][part["material"]]
+                if material["name"].startswith("DY | 18 | "):
+                    rails.append(part)
+                if "occlusionTexture" in material:
+                    self.assertEqual(material["occlusionTexture"]["texCoord"], 1)
+                    self.assertIn("TEXCOORD_1", part["attributes"])
+        self.assertEqual(len(rails), 1)
+        self.assertNotIn("indices", rails[0])
+        self.assertIn("occlusionTexture", doc["materials"][rails[0]["material"]])
+        with Image.open(models / "duya-rug.png") as rug, Image.open(STUDIO / "gallery-light.png") as room:
+            self.assertEqual((rug.size, rug.mode), (room.size, room.mode))
+        with Image.open(models / "duya-preview.png") as card:
+            self.assertEqual(card.width * 9, card.height * 16)
+
     def test_canopy_configuration_is_shared_and_symmetric(self):
         height, radiance, strips = ast.literal_eval((STUDIO / "canopy.ron").read_text())
         self.assertGreater(height, 2.0)

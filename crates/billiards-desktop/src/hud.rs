@@ -11,7 +11,7 @@ use crate::{
     controls::Controls,
     panel,
     replay::{Clip, Player, Replay},
-    settings::{QuickBreak, Settings},
+    settings::{CueKind, Settings},
 };
 use bevy::{
     prelude::*,
@@ -22,12 +22,48 @@ use billiards_domain::{BallId, BallRole, CueTipOffset, FactKind};
 use billiards_game::{Session, SessionPhase, ShotReport};
 use billiards_sim::SimState;
 
+pub struct HudPlugin;
+
+impl Plugin for HudPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_plugins(warmup::WarmupPlugin)
+            .add_systems(Startup, spawn)
+            .add_systems(
+                Update,
+                (
+                    refresh,
+                    update_racks,
+                    timeline,
+                    update_chalk,
+                    update_tip,
+                    update_elevation,
+                    panel::refresh.after(crate::toggle_fullscreen),
+                    panel::table_picker::display.after(panel::refresh),
+                    panel::table_picker::highlight.after(panel::table_picker::display),
+                    drop_ring
+                        .after(panel::refresh)
+                        .after(crate::scene::update_view),
+                ),
+            );
+    }
+}
+
 #[derive(Resource)]
 pub struct Language {
     pub chinese: bool,
+    font: FontSource,
 }
 
 impl Language {
+    pub fn font(&self, size: f32, weight: FontWeight) -> TextFont {
+        TextFont {
+            font: self.font.clone(),
+            font_size: FontSize::Px(size),
+            weight,
+            ..default()
+        }
+    }
+
     pub fn text(&self, zh: &'static str, en: &'static str) -> &'static str {
         if self.chinese { zh } else { en }
     }
@@ -88,15 +124,11 @@ pub fn spawn(
         .find(|name| family_names.iter().any(|f| f == name));
     let lang = Language {
         chinese: family.is_some(),
-    };
-    let font = |size, weight| TextFont {
         font: family.map_or_else(FontSource::default, |name| {
             FontSource::Family(name.to_owned().into())
         }),
-        font_size: FontSize::Px(size),
-        weight,
-        ..default()
     };
+    let font = |size, weight| lang.font(size, weight);
     let ivory = images.add(tip::ivory());
     // Sleek dark translucent simulator broadcast panels inspired by ShootersPool.
     let panel = Color::srgba(0.055, 0.066, 0.082, 0.78);
@@ -577,7 +609,7 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
                 "按住 S 后拉前推，触球前松开取消，触球后可送杆  ·  走球时按 W 固定 0.45 倍，鼠标转动，按住 V 平移焦点\n",
                 "避障优先保留打点，抬到 7° 仍受阻时上移打点  ·  仅剩原地侧旋时，按空格跳过余转\n",
                 "按住 B 向上抬杆、向下降杆  ·  Shift 微调  ·  右键复位  ·  松开 B 确认  ·  Esc 取消\n",
-                "轻点 B 单次开球，打完自动换回  ·  C 换杆  ·  F2 调硬弹、皮头与音量  ·  F2 后按 K 三杆校准\n",
+                "轻点 B 选开球杆，打一次后自动换斯诺克小头杆  ·  C 换杆  ·  F2 设置  ·  F2 后按 K 三杆校准\n",
                 "T 试杆 2 m/s  ·  Shift + T 大力试杆 4.5 m/s，开球杆 11 m/s  ·  均为输入速度\n",
                 "全台停稳后按 F1 重打上一杆，恢复球位、瞄准、打点和球杆  ·  R 回放上一杆\n",
                 "F3 打乱全部号码球，母球不动  ·  F11 全屏  ·  Esc 释放鼠标"
@@ -593,7 +625,7 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
                 "Hold S to stroke. Release early to cancel. After impact, tap W to lock 0.45×. Move to orbit, hold V to pan.\n",
                 "Auto clearance raises the cue to 7° before raising the tip. Space skips spin in place.\n",
                 "Hold B and move up or down to elevate. Shift for precision, RMB resets. Release to confirm.\n",
-                "Tap B  Single break     C  Cycle cue     F2  Cue feel, tip & volume     F2 then K  Calibrate\n",
+                "Tap B to break once, then switch to Snooker automatically. C  Cycle cue    F2  Settings    F2 then K  Calibrate\n",
                 "T  Test 2 m/s     Shift+T  Hard 4.5 m/s or 11 m/s with break cue. Input speeds.\n",
                 "F1  Retry after all balls stop. Restores positions, aim, spin and cue.     R  Replay last shot\n",
                 "F3  Shuffle all object balls     F11  Fullscreen     Esc  Release mouse"
@@ -685,13 +717,13 @@ fn replay_text(
         Label::Hint if controls.help => lang.text(
             concat!(
                 "按住 V 移动鼠标平移焦点，松开后绕焦点旋转  ·  Shift 微调  ·  滚轮调视距  ·  左键拖动缩放\n",
-                "手动调整的机位会保留到游戏关闭  ·  F 逐个查看落袋  ·  X 切换袋口和滑道  ·  O 全台\n",
+                "每次回放从出杆时的白球位置拉远至 0.45 倍  ·  F 逐个查看落袋  ·  X 切换袋口和滑道  ·  O 全台\n",
                 "空格 暂停或继续  ·  ← → 快退快进，暂停时逐帧查看  ·  ↓ ↑ 调速  ·  Home 从头播放\n",
                 "金色刻度是落袋时刻  ·  R 或 Esc 退出回放"
             ),
             concat!(
                 "Hold V and move the mouse to pan. Release V to orbit. Shift  Fine     Scroll  Distance     Drag LMB  Zoom\n",
-                "Manual views last until you quit.     F  Next pot     X  Pocket / return     O  Wide\n",
+                "Replays start at the strike position at 0.45×.     F  Next pot     X  Pocket / return     O  Wide\n",
                 "Space  Pause / resume     Left / right  Seek or step while paused     Down / up  Speed     Home  Restart\n",
                 "Gold ticks mark pots     R / Esc  Exit replay"
             )
@@ -752,7 +784,11 @@ pub fn refresh(
     (session, sim, replay): (Res<Session>, Res<SimState>, Res<Replay>),
     controls: Res<Controls>,
     lang: Res<Language>,
-    settings: Res<Settings>,
+    (settings, picker, time): (
+        Res<Settings>,
+        Res<panel::table_picker::Picker>,
+        Res<Time<Real>>,
+    ),
     mut status: Single<&mut Visibility, With<StatusPanel>>,
     mut labels: Query<(&Label, &mut Text)>,
     mut slots: Query<(
@@ -801,9 +837,7 @@ pub fn refresh(
         }
     }
     let cue_label = || {
-        if (controls.finish.is_some() || session.phase() == SessionPhase::InMotion)
-            && let Some((impact, _)) = replay.latest()
-        {
+        if let Some(impact) = controls.live_impact(&session, &replay) {
             format!(
                 "{}   ·   {:.1}°",
                 impact.profile.description(impact.cue, lang.chinese),
@@ -821,6 +855,11 @@ pub fn refresh(
         let value = match label {
             _ if let Some((clip, player)) = replay.active() => {
                 replay_text(&lang, label, &controls, clip, player)
+            }
+            Label::Hint if settings.draft.is_none() && session.phase() == SessionPhase::Ready
+                && !controls.help && !controls.holding_cue()
+                && let Some(name) = picker.saved_table(time.elapsed_secs_f64(), lang.chinese) => {
+                format!("{}  {name}", lang.text("球桌已保存，下次启动使用", "Saved for next launch"))
             }
             Label::Hint if controls.retry_notice > 0. && controls.engaged
                 && settings.draft.is_none() && session.phase() == SessionPhase::Ready => {
@@ -962,9 +1001,9 @@ pub fn refresh(
             }
             Label::Hint if controls.engaged && !controls.help && !controls.overview
                 && controls.placement.is_none() && !controls.adjusting_tip() && !controls.adjusting_angle() && controls.withdrawal().is_none()
-                && settings.quick_break == QuickBreak::Armed => lang.text(
-                    "开球杆仅用于这一杆     按住 S 后拉再快速前推     Shift + T  大力试杆     B  换回常用杆",
-                    "Break cue for one shot     Hold S, pull back and push quickly     Shift + T  Hard shot     B  Cancel",
+                && session.phase() == SessionPhase::Ready && settings.cue() == CueKind::Break => lang.text(
+                    "开球后自动换斯诺克小头杆     按住 S 后拉再快速前推     Shift + T  大力试杆     B  取消",
+                    "One break, then Snooker     Hold S, pull back and push quickly     Shift + T  Hard shot     B  Cancel",
                 ).to_owned(),
             Label::Hint if controls.engaged && !controls.help && controls.holding_cue()
                 && session.phase() == SessionPhase::Ready => lang.text(

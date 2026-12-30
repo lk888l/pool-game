@@ -32,6 +32,9 @@ button[aria-pressed="true"]{background:var(--sage);color:#0e2319}
 figure:focus-within{outline:2px solid var(--sage)}
 #divider{position:absolute;top:0;height:100%;left:var(--cut);background:#f5f3e9;width:2px;transform:translateX(-1px);box-shadow:0 0 5px #0007;pointer-events:none}
 #divider::after{content:"‹  ›";color:#fff;font-size:22px;display:grid;place-content:center;width:42px;height:42px;position:absolute;left:1px;top:50%;transform:translate(-50%,-50%);background:#10251dd9;border:1px solid #fff;border-radius:50%}
+#stage.cue #divider{width:1px}
+#stage.cue #divider::after{top:0;transform:translateX(-50%);height:22px;font-size:16px;border-radius:0 0 6px 6px}
+#stage.cue.detail img{transform:scale(2.5) translate(var(--x),var(--y))}
 footer{margin:13px 0;line-height:1.65}
 footer p{margin:0;max-width:66%}.controls,.row{gap:6px}.controls button{min-width:36px}
 #err{margin:10px 0;color:#ffbd95}
@@ -99,11 +102,25 @@ const get=id=>document.getElementById(id);
 const items=get('views'),slider=get('slider');
 const gt7=location.pathname.endsWith('/gt7.html');
 const transport=location.pathname.endsWith('/transport.html');
+const cues=location.pathname.endsWith('/cue-finish.html');
 const fps=location.pathname.endsWith('/fps90.html')||transport;
 const base=location.pathname.includes('/tools/visual_qa/')?'../../target/visual-qa/':'';
-const newLabel=transport?'均衡画质':fps?'优化后':gt7?'全场 GT7':'写实版';
+const newLabel=transport?'均衡画质':fps||cues?'优化后':gt7?'全场 GT7':'写实版';
 // The portable review includes a movie and report. A source checkout only needs PNGs.
-get('movie').hidden=get('report').hidden=!!base||gt7||fps;
+get('movie').hidden=get('report').hidden=!!base||gt7||fps||cues;
+if(cues){
+ get('stage').classList.add('cue');
+ document.title=document.querySelector('h1').textContent='中式台球 · 正对窗户时的球杆反光';
+ document.querySelector('.legend strong').textContent='左　优化前';
+ document.querySelector('.legend b').textContent='优化后　右';
+ slider.value=50;
+ shots.splice(0,shots.length,
+  ['cue-Break-window','开球杆','观察碳纤维前节的明暗过渡和后把的铜色折线。'],
+  ['cue-Snooker-window','斯诺克小头','比较白蜡木剑纹、交错插花和尾端铭牌。'],
+  ['cue-American-window','美式大头','比较枫木前节、亚麻握把和尾套窗格。'],
+  ['cue-Jump-window','跳杆','观察短杆的木色和黄铜接环。']
+ );
+}
 if(gt7||fps){
  const timing=gt7?'两次实时采集的时间可能略有偏差。':'';
  document.title=document.querySelector('h1').textContent=fps?'中式台球 · 性能优化前后画质对照':'中式台球 · GT7 色调映射对照';
@@ -155,7 +172,7 @@ if(gt7){
 }
 let index=0;
 function detailView(){
- const target=transport&&{'reflections':[272,188,'放大倒影'],'transport-40':[640,365,'放大球底']}[shots[index][0]];
+ const target=cues?[576,480,'放大杆身']:transport&&{'reflections':[272,188,'放大倒影'],'transport-40':[640,365,'放大球底']}[shots[index][0]];
  const button=get('detail'),stage=get('stage');
  button.hidden=!target;
  const active=!!target&&button.getAttribute('aria-pressed')==='true';
@@ -169,7 +186,7 @@ get('detail').onclick=()=>{
  const b=get('detail');
  b.setAttribute('aria-pressed',String(b.getAttribute('aria-pressed')!=='true'));
  detailView();
- slider.value=get('stage').classList.contains('detail')?45:29;
+ slider.value=cues?50:get('stage').classList.contains('detail')?45:29;
  cut();
 };
 function cut(){
@@ -178,7 +195,7 @@ function cut(){
 }
 function showPair(file,title){
  for (const [img,link,label] of [['old','left','before'],['fresh','right','after']]){
-   const url=base+'studio-'+label+'/'+file+'.png';
+   const url=base+(cues?'':'studio-')+label+'/'+file+'.png';
    get(img).onerror=()=>get('err').textContent='缺少对照图片。请先使用验收工具抓取两套固定机位。';
    get(img).alt=title+(label==='after'?newLabel:'原版');
    get(link).href=get(img).src=url;
@@ -240,7 +257,7 @@ document.addEventListener('keydown',event=>{
 slider.oninput=cut;
 function openCamera(){
  const id=shots.findIndex(([file])=>'#'+file===location.hash);
- change(id<0?(transport?0:gt7?8:1):id);
+ change(id<0?(transport||cues?0:gt7?8:1):id);
 }
 addEventListener('hashchange',openCamera);
 cut();openCamera();

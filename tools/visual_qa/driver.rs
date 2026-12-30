@@ -27,6 +27,9 @@ include!("clearance_review.rs");
 #[cfg(feature = "review-flex")]
 include!("flex_review.rs");
 
+#[cfg(feature = "review-orbit")]
+include!("cue_review.rs");
+
 const PROFILE_FRAMES: usize = 84;
 
 // The same driver also builds historical workspaces for visual comparisons.
@@ -59,6 +62,8 @@ impl Plugin for VisualReview {
                     rack_review,
                     #[cfg(feature = "review-orbit")]
                     orbit_review,
+                    #[cfg(feature = "review-orbit")]
+                    cue_review,
                     #[cfg(feature = "review-stroke")]
                     stroke_review,
                     #[cfg(feature = "review-stroke")]
@@ -128,7 +133,7 @@ impl Plugin for VisualReview {
         if review.is_break()
             || matches!(
                 review.mode.as_str(),
-                "motion" | "shots" | "replay" | "flex" | "orbit"
+                "motion" | "shots" | "replay" | "flex" | "orbit" | "cue-finish"
             )
         {
             app.add_systems(
@@ -169,7 +174,7 @@ impl Plugin for VisualReview {
                 .add_systems(ExtractSchedule, advance_view_clock);
         } else if matches!(
             app.world().resource::<Review>().mode.as_str(),
-            "bench" | "bench16" | "benchplay"
+            "bench" | "bench16" | "benchplay" | "benchcue"
         ) {
             app.sub_app_mut(RenderApp)
                 .add_systems(ExtractSchedule, check_measured_frame);
@@ -661,6 +666,8 @@ fn rack_review(
                 motion.delta.x = -4.;
             }
             assert!(controls.observer.is_some() && session.phase() == SessionPhase::InMotion);
+            #[cfg(feature = "review-playable-cues")]
+            assert_eq!(settings.cue(), CueKind::Snooker);
             if i == 46 {
                 capture("observe");
             }
@@ -687,19 +694,30 @@ fn rack_review(
         }
         51 => {
             assert!(controls.observer.is_none() && controls.yaw == 0.);
-            assert_eq!(settings.cue(), CueKind::Chinese);
+            assert_eq!(settings.cue(), CueKind::default());
+            // Keep the template close-up, then check the normal aiming view.
+            #[cfg(feature = "review-playable-cues")]
+            {
+                let focus = controls.cue_origin(&session, &sim);
+                if controls.live_camera(focus) != controls.camera(focus) {
+                    return;
+                }
+            }
+            capture("next-cue");
+        }
+        52 => {
             commands.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
                 std::time::Duration::from_millis(80),
             ));
             keys.press(KeyO);
         }
-        52..=66 => {
+        53..=67 => {
             let (key, name) = [
                 (Digit9, "template-nine"),
                 (Digit6, "template-six"),
                 (Digit4, "no-template-four"),
-            ][(i - 52) / 5];
-            match (i - 52) % 5 {
+            ][(i - 53) / 5];
+            match (i - 53) % 5 {
                 0 => keys.press(key),
                 1 => keys.press(KeyO),
                 2 => {
@@ -729,16 +747,16 @@ fn rack_review(
             }
         }
         #[cfg(feature = "review-snakes")]
-        67 => keys.press(KeyP),
+        68 => keys.press(KeyP),
         #[cfg(feature = "review-snakes")]
-        68..=73 => {
-            let (rack, name) = if i < 71 {
+        69..=74 => {
+            let (rack, name) = if i < 72 {
                 (Rack::SnakeHorizontal, "snake-horizontal")
             } else {
                 (Rack::SnakeVertical, "snake-vertical")
             };
             assert!(controls.overhead() && controls.practice_racks);
-            match (i - 68) % 3 {
+            match (i - 69) % 3 {
                 0 => {
                     let (_, rect) = menu.iter().find(|(b, _)| b.0 == rack).unwrap();
                     window.set_cursor_position(Some(rect.translation));
@@ -1027,6 +1045,7 @@ fn orbit_review(
     session: Res<Session>,
     replay: Res<crate::replay::Replay>,
     mut address: Local<Transform>,
+    mut wide: Local<Transform>,
     mut manual: Local<Transform>,
     mut commands: Commands,
     mut exit: MessageWriter<AppExit>,
@@ -1111,7 +1130,8 @@ fn orbit_review(
             capture("replay");
         }
         15 => {
-            assert!(replay.active().is_some() && **camera == *address);
+            assert!(replay.active().is_some() && **camera != *address);
+            *wide = **camera;
             keys.press(Space);
             keys.press(KeyH);
             capture("replay-help");
@@ -1128,7 +1148,7 @@ fn orbit_review(
         }
         19 => {
             *manual = **camera;
-            assert!(*manual != *address && replay.active().unwrap().1.paused);
+            assert!(*manual != *wide && replay.active().unwrap().1.paused);
             keys.press(KeyO);
         }
         20 => {
@@ -1143,22 +1163,31 @@ fn orbit_review(
             capture("restored");
         }
         24 => {
-            assert!(**camera == *manual && !replay.active().unwrap().1.paused);
+            assert!(**camera == *wide && !replay.active().unwrap().1.paused);
             keys.press(Escape);
         }
         25 => {
             assert!(controls.observer.is_some());
             keys.press(KeyS);
         }
-        26 => keys.press(KeyO),
-        27 => keys.press(Digit9),
-        28 => {
+        26 => {
+            // F1 restored the original address. W here must match every replay start.
+            assert_eq!(**camera, *address);
+            keys.press(KeyW);
+            capture("wide");
+        }
+        27 => {
+            assert_eq!(**camera, *wide);
+            keys.press(KeyO);
+        }
+        28 => keys.press(Digit9),
+        29 => {
             assert_eq!(session.current_rack(), Some(billiards_game::Rack::Nine));
             keys.press(KeyR);
             capture("rerack");
         }
         _ => {
-            assert!(**camera == *manual);
+            assert_eq!(**camera, *wide);
             if review.output.join("orbit-rerack.rgba").is_file() {
                 exit.write(AppExit::Success);
             }
@@ -1412,7 +1441,10 @@ fn input(
     review.full_size = window.0.resolution.physical_size() == UVec2::new(1920, 1080);
     if !review.full_size {
         // Never include minimized/small-window samples in the 1080p measurements.
-        if matches!(review.mode.as_str(), "bench" | "bench16" | "benchplay") {
+        if matches!(
+            review.mode.as_str(),
+            "bench" | "bench16" | "benchplay" | "benchcue"
+        ) {
             review.samples.clear();
             review.elapsed = 0.;
             review.bench_seconds = 0.;
@@ -1509,6 +1541,7 @@ fn input(
             review.snapshots += 1;
         }
         for (time, key) in [
+            #[cfg(not(feature = "review-playable-cues"))]
             (21.65, KeyCode::KeyC),
             (22.75, KeyCode::KeyC),
             (23.75, KeyCode::KeyC),
@@ -1536,7 +1569,10 @@ fn input(
     review.elapsed += dt;
     review.timer += dt;
     // Count real, unfiltered wall-clock intervals; do not capture while benchmarking.
-    if matches!(review.mode.as_str(), "bench" | "bench16" | "benchplay") {
+    if matches!(
+        review.mode.as_str(),
+        "bench" | "bench16" | "benchplay" | "benchcue"
+    ) {
         // Keep the four phases aligned with the CSV even after a 15-minute run.
         review.bench_seconds += time.delta_secs_f64();
         // The same HUD strings recur every cycle. A fresh atlas page for each
@@ -1567,6 +1603,7 @@ fn input(
             let name = match review.mode.as_str() {
                 "bench16" => "frame-ms-16.csv",
                 "benchplay" => "frame-ms-play.csv",
+                "benchcue" => "frame-ms-cue.csv",
                 _ => "frame-ms.csv",
             };
             fs::write(review.output.join(name), csv).unwrap();
@@ -1574,7 +1611,10 @@ fn input(
             return;
         }
     }
-    if review.mode == "benchplay" {
+    if matches!(
+        review.mode.as_str(),
+        "benchplay" | "benchcue" | "cue-finish"
+    ) {
         return;
     }
     if review.mode == "bench16" {
@@ -2160,9 +2200,12 @@ fn review_view(
             }
             _ => None,
         }
+    } else if review.mode == "cue-finish" && matches!(review.stage, Stage::Backswing) {
+        // See the whole cue as the raised butt passes near the canopy.
+        Some((Vec3::new(-0.32, 1.62, 2.4), Vec3::new(-0.32, 1.62, 0.)))
     } else if review.mode == "racks" {
         let table = &session.setup().table;
-        let rows = if review.snapshots >= 58 { 1. } else { 2. };
+        let rows = if review.snapshots >= 59 { 1. } else { 2. };
         let center = Vec3::new(
             table.length_m * 0.25 + 3.0_f32.sqrt() * rows * table.ball_radius_m,
             table.height_m,
@@ -2174,7 +2217,7 @@ fn review_view(
                 center + Vec3::new(-0.34, 0.24, 0.09),
                 center + Vec3::Y * 0.025,
             )),
-            49..=67 => Some((center + Vec3::new(-0.001, 0.38, 0.), center)),
+            49..=51 | 53..=68 => Some((center + Vec3::new(-0.001, 0.38, 0.), center)),
             _ => None,
         }
     } else if review.mode == "contact"

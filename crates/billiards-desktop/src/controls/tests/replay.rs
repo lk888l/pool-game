@@ -9,8 +9,19 @@ fn after_soft_shot() -> Player {
     p
 }
 
+fn check_replay_start(p: &Player) {
+    let (clip, player) = p.app.world().resource::<Replay>().active().unwrap();
+    let mut expected = clip.camera;
+    expected.zoom = camera::MIN_ZOOM;
+    assert_eq!(p.replay_camera(), expected);
+    assert_eq!(p.replay_camera().focus, clip.anchor);
+    assert_eq!(p.view(), expected.pose());
+    assert_eq!(player.time, 0.);
+    assert!(!player.paused && player.speed == 1.);
+}
+
 #[test]
-fn unedited_replays_start_at_each_shots_original_sight_line_and_lens() {
+fn replay_matches_holding_w_at_each_shots_address_even_with_side_spin() {
     let mut p = Player::position_play();
     p.load_profile("(aim: (side_spin_mode: BridgePivot))");
     p.frame(&[], true, Vec2::Y * 360.);
@@ -19,6 +30,7 @@ fn unedited_replays_start_at_each_shots_original_sight_line_and_lens() {
     p.frame(&[], false, Vec2::new(220., 110.));
     p.frame(&[KeyE], false, Vec2::X * 65.);
     p.frame(&[], false, Vec2::ZERO);
+    p.key(KeyW);
     let first = p.view();
     let lens = |p: &Player| {
         p.app
@@ -29,6 +41,8 @@ fn unedited_replays_start_at_each_shots_original_sight_line_and_lens() {
     };
     let projection = lens(&p);
     let sight = p.controls().direction();
+    p.frame(&[], false, Vec2::ZERO);
+    assert_ne!(p.view(), first);
     p.push(240.);
     p.frame(&[], false, Vec2::ZERO);
     p.settle();
@@ -36,30 +50,25 @@ fn unedited_replays_start_at_each_shots_original_sight_line_and_lens() {
     p.frame(&[], false, Vec2::new(410., -100.));
     p.scroll(-3.);
     p.key(KeyR);
+    check_replay_start(&p);
     assert_eq!(p.view(), first);
     assert_eq!(lens(&p), projection);
-    assert_eq!(p.replay_camera().focus, p.clip().anchor);
+    assert!(p.clip().camera.zoom > 1.);
     p.key(KeyV);
     p.key(KeyO);
     p.key(KeyR);
-    assert!(
-        p.app
-            .world()
-            .resource::<Replay>()
-            .remembered_camera
-            .is_none()
-    );
+    p.key(KeyW);
     let second = p.view();
     assert_ne!(second, first);
     p.key(KeyT);
     p.settle();
     p.key(KeyR);
+    check_replay_start(&p);
     assert_eq!(p.view(), second);
-    assert_eq!(p.replay_camera().focus, p.clip().anchor);
 }
 
 #[test]
-fn manual_replay_view_survives_shots_retries_and_racks_without_playback_state() {
+fn reopening_replay_resets_manual_changes_across_shots_retries_and_racks() {
     let mut p = after_soft_shot();
     p.key(KeyR);
     p.key(Space);
@@ -74,38 +83,35 @@ fn manual_replay_view_survives_shots_retries_and_racks_without_playback_state() 
     p.frame(&[], true, Vec2::Y * 190.);
     p.frame(&[], false, Vec2::ZERO);
     p.scroll(-4.);
-    let saved = p.replay_camera();
-    assert_eq!(saved.focus, moved.focus);
-    assert_ne!(saved.yaw, start.yaw);
-    assert_ne!(saved.elevation, start.elevation);
-    assert_ne!(saved.distance, start.distance);
-    assert_ne!(saved.zoom, start.zoom);
-    let check = |p: &Player| {
-        let replay = p.app.world().resource::<Replay>();
-        let player = replay.player.as_ref().unwrap();
-        assert_eq!(player.time, 0.);
-        assert!(!player.paused && player.speed == 1.);
-        assert_eq!(p.view(), saved.pose());
-        assert_eq!(p.replay_camera(), saved);
-    };
+    let manual = p.replay_camera();
+    assert_eq!(manual.focus, moved.focus);
+    assert_ne!(manual.yaw, start.yaw);
+    assert_ne!(manual.elevation, start.elevation);
+    assert_ne!(manual.distance, start.distance);
+    assert_ne!(manual.zoom, start.zoom);
+    p.key(KeyR);
+    p.key(KeyR);
+    check_replay_start(&p);
+    assert_eq!(p.replay_camera(), start);
     p.key(KeyO);
-    assert_ne!(p.replay_camera(), saved);
+    assert_ne!(p.replay_camera(), start);
     p.key(Escape);
     p.frame(&[], false, Vec2::X * -77.);
     p.key(KeyT);
     p.settle();
-    assert_ne!(p.clip().anchor, saved.focus);
     p.key(KeyR);
-    check(&p);
+    check_replay_start(&p);
+    assert_ne!(p.replay_camera().focus, start.focus);
+    assert_ne!(p.replay_camera().yaw, start.yaw);
     p.key(KeyR);
     p.key(F1);
     p.key(KeyR);
-    check(&p);
+    check_replay_start(&p);
     p.key(KeyR);
     p.overview();
     p.key(Digit9);
     p.key(KeyR);
-    check(&p);
+    check_replay_start(&p);
     p.key(KeyR);
     p.reset_layout();
     p.key(KeyR);
@@ -113,7 +119,7 @@ fn manual_replay_view_survives_shots_retries_and_racks_without_playback_state() 
     p.key(KeyT);
     p.settle();
     p.key(KeyR);
-    check(&p);
+    check_replay_start(&p);
 }
 
 #[test]
@@ -129,8 +135,7 @@ fn replay_presets_are_temporary_and_v_and_s_do_not_seek_or_resume() {
     p.key(KeyT);
     p.settle();
     p.key(KeyR);
-    p.frame(&[], false, Vec2::splat(50.));
-    let saved = p.replay_camera();
+    check_replay_start(&p);
     p.key(KeyF);
     p.key(KeyX);
     p.key(Space);
@@ -150,11 +155,10 @@ fn replay_presets_are_temporary_and_v_and_s_do_not_seek_or_resume() {
         let player = replay.player.as_ref().unwrap();
         assert_eq!(player.time, at);
         assert!(player.paused && player.speed == 0.25);
-        assert_eq!(replay.remembered_camera, Some(saved));
     }
     p.key(KeyR);
     p.key(KeyR);
-    assert_eq!(p.replay_camera(), saved);
+    check_replay_start(&p);
     p.key(KeyX);
     p.key(Space);
     p.frame(&[KeyV], false, Vec2::X * 40.);
@@ -173,7 +177,7 @@ fn replay_presets_are_temporary_and_v_and_s_do_not_seek_or_resume() {
     p.key(KeyF);
     p.key(KeyR);
     p.key(KeyR);
-    assert_eq!(p.replay_camera(), custom);
+    check_replay_start(&p);
 }
 
 #[test]
@@ -183,7 +187,7 @@ fn live_observer_and_replay_have_independent_cameras_even_after_a_retry() {
     p.frame(&[], false, Vec2::new(-30., 240.));
     let live = p.observer();
     p.key(KeyR);
-    assert_eq!(p.replay_camera(), p.clip().camera);
+    check_replay_start(&p);
     p.frame(&[KeyV], false, Vec2::new(130., -190.));
     let replay = p.replay_camera();
     assert_ne!(live, replay);
@@ -197,7 +201,8 @@ fn live_observer_and_replay_have_independent_cameras_even_after_a_retry() {
     assert_eq!(p.observer(), live);
     assert!(p.controls().last_shot.is_none());
     p.key(KeyR);
-    assert_eq!(p.replay_camera(), replay);
+    check_replay_start(&p);
+    assert_ne!(p.replay_camera(), replay);
     p.key(Escape);
     p.key(KeyS);
     assert_eq!(p.view(), p.clip().camera.pose());
@@ -227,16 +232,9 @@ fn replay_camera_is_absent_from_settings_and_a_new_app() {
     drop(p);
     let mut p = after_soft_shot();
     p.app.insert_resource(Settings::load(&path));
-    assert!(
-        p.app
-            .world()
-            .resource::<Replay>()
-            .remembered_camera
-            .is_none()
-    );
     p.key(KeyR);
     assert_ne!(p.replay_camera(), custom);
-    assert_eq!(p.replay_camera(), p.clip().camera);
+    check_replay_start(&p);
     assert_eq!(std::fs::read(&file).unwrap(), before);
     std::fs::remove_file(file).unwrap();
 }
@@ -305,6 +303,7 @@ fn replay_stays_on_the_first_shot_while_a_live_scratch_settles() {
     assert_ne!(first, second);
     let live = p.ball("cue");
     p.key(KeyR);
+    check_replay_start(&p);
     let (clip, player) = p.app.world().resource::<Replay>().active().unwrap();
     assert_eq!(clip.impact, first);
     assert_eq!(player.time, 0.);
@@ -337,6 +336,7 @@ fn replay_stays_on_the_first_shot_while_a_live_scratch_settles() {
     assert!(p.app.world().resource::<Replay>().active().is_none());
     assert_eq!(p.ball("cue"), Point::default());
     p.key(KeyR);
+    check_replay_start(&p);
     p.key(KeyF);
     let (clip, player) = p.app.world().resource::<Replay>().active().unwrap();
     assert_eq!(clip.impact, second);

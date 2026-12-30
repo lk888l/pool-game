@@ -9,6 +9,7 @@ pub(crate) use bending::ShaftBend;
 use crate::{
     chalk::{Chalk, Face},
     settings::{CueKind, SideSpinMode},
+    shaders::{CueFinish, CueMaterial},
     surface::Palette,
 };
 use bevy::{
@@ -101,6 +102,48 @@ enum Finish {
     Leather,
     Maple,
     Wrap,
+}
+
+impl Finish {
+    fn satin(self, kind: CueKind) -> Option<CueFinish> {
+        // The floor acts on the sampled roughness. Graphite and maple have
+        // median ORM values of .39 and .31, giving finishes near .58 and .52.
+        let (roughness_floor, grazing_reflection) = match (kind, self) {
+            (_, Self::Chalk | Self::Leather) => return None,
+            (CueKind::Break, Self::Inlay) | (_, Self::Graphite) => (0.47, 0.20),
+            (CueKind::Snooker, Self::Inlay) | (_, Self::Maple) => (0.44, 0.30),
+            (_, Self::Ebony | Self::Inlay) => (0.40, 0.25),
+            (_, Self::Grip | Self::Wrap) => (0., 0.35),
+            (_, Self::Brass | Self::Copper) => (0.25, 0.65),
+            (_, Self::Chrome) => (0.31, 0.65),
+            (_, Self::Ivory) => (0.39, 0.35),
+        };
+        Some(CueFinish {
+            roughness_floor,
+            grazing_reflection,
+        })
+    }
+}
+
+impl CueFinish {
+    fn material(self, stock: &StandardMaterial) -> CueMaterial {
+        // Keep shared hardware untouched. The single satin interface replaces
+        // the separate lacquer lobe, which has its own grazing Fresnel term.
+        let mut base = stock.clone();
+        base.clearcoat = 0.;
+        if base.metallic == 0. {
+            base.reflectance = base.reflectance.min(0.34);
+        }
+        // A subtle directional sheen on maple lets every normal-mapped piece
+        // use the pipeline warmed by the brushed hardware on all cues.
+        if base.normal_map_texture.is_some() {
+            base.anisotropy_strength = base.anisotropy_strength.max(0.12);
+        }
+        CueMaterial {
+            base,
+            extension: self,
+        }
+    }
 }
 
 /// Axial distances from the chalk apex and the radius at each end, in metres.
@@ -426,8 +469,6 @@ impl Artwork {
             // Retain the ash satin finish and ORM across the whole shaft.
             // Maple relief would run through the ebony veneers and inlaid badge.
             coat.normal_map_texture = None;
-            coat.clearcoat = 0.10;
-            coat.clearcoat_perceptual_roughness = 0.34;
         }
         coat.base_color = Color::WHITE;
         coat.base_color_texture = Some(images.add(cue_texture(&pattern, span)));
@@ -460,13 +501,12 @@ pub fn spawn(
     palette: &Palette,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
+    cue_materials: &mut Assets<CueMaterial>,
     images: &mut Assets<Image>,
 ) {
     let ebony = materials.add(StandardMaterial {
         base_color: Color::srgb_u8(26, 19, 16),
         perceptual_roughness: 0.25,
-        clearcoat: 0.55,
-        clearcoat_perceptual_roughness: 0.13,
         ..default()
     });
     let copper = materials.add(StandardMaterial {
@@ -475,7 +515,8 @@ pub fn spawn(
         perceptual_roughness: 0.29,
         ..default()
     });
-    for kind in CueKind::ALL {
+    let mut finishes = HashMap::new();
+    for kind in CueKind::PLAYABLE {
         let cue = commands
             .spawn((
                 kind,
@@ -543,9 +584,18 @@ pub fn spawn(
                     length: end - position,
                 },
                 Mesh3d(mesh),
-                MeshMaterial3d(material.clone()),
                 Transform::from_xyz(0., -(position + end) * 0.5, 0.),
             ));
+            if let Some(extension) = finish.satin(kind) {
+                // Artwork has its own base handle. Plain sections, including
+                // brass shared with the rails, reuse one cue-only copy.
+                let satin = finishes
+                    .entry(material.id())
+                    .or_insert_with(|| cue_materials.add(extension.material(coat)));
+                entity.insert(MeshMaterial3d(satin.clone()));
+            } else {
+                entity.insert(MeshMaterial3d(material.clone()));
+            }
             if let Some(flexible) = flexible {
                 entity.insert(flexible);
             }
@@ -637,10 +687,7 @@ impl TipView<'_> {
                 clip.chalk_at(player.time),
                 clip.impact.shot.tip,
             )
-        } else if (self.controls.finish.is_some()
-            || self.session.phase() == billiards_game::SessionPhase::InMotion)
-            && let Some((impact, _)) = self.replay.latest()
-        {
+        } else if let Some(impact) = self.controls.live_impact(&self.session, &self.replay) {
             (impact.cue, self.chalk.face(impact.cue), impact.shot.tip)
         } else {
             let cue = self.settings.cue();
@@ -655,7 +702,7 @@ impl TipView<'_> {
     pub fn just_chalked(&self, now: f64) -> bool {
         self.controls
             .chalk_notice
-            .is_some_and(|(cue, until)| cue == self.settings.cue() && now < until)
+            .is_some_and(|(cue, until)| now < until && cue == self.current().0)
     }
 }
 
@@ -684,6 +731,71 @@ pub fn select(
 mod tests {
     use super::*;
     use billiards_domain::{DEFAULT_ELEVATION_RAD, MAX_ELEVATION_RAD};
+
+    #[test]
+    fn all_cues_keep_tip_materials_and_use_satin_on_the_full_body() {
+        for kind in CueKind::ALL {
+            for section in sections(kind) {
+                let finish = section.finish;
+                let satin = finish.satin(kind);
+                if matches!(finish, Finish::Chalk | Finish::Leather) {
+                    assert!(satin.is_none());
+                    continue;
+                }
+                let satin = satin.unwrap();
+                assert!((0.0..1.0).contains(&satin.roughness_floor));
+                if matches!(finish, Finish::Chrome | Finish::Brass | Finish::Copper) {
+                    assert!((0.5..1.0).contains(&satin.grazing_reflection));
+                } else {
+                    assert!((0.0..=0.4).contains(&satin.grazing_reflection));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn satin_preserves_pigment_maps_and_shares_the_brushed_hardware_pipeline() {
+        use bevy::pbr::StandardMaterialKey;
+
+        let maple = StandardMaterial {
+            base_color: Color::srgb_u8(213, 166, 110),
+            base_color_texture: Some(default()),
+            normal_map_texture: Some(default()),
+            metallic_roughness_texture: Some(default()),
+            occlusion_texture: Some(default()),
+            clearcoat: 0.24,
+            ..default()
+        };
+        let wood = Finish::Maple
+            .satin(CueKind::American)
+            .unwrap()
+            .material(&maple)
+            .base;
+        assert_eq!(wood.base_color, maple.base_color);
+        assert_eq!(wood.base_color_texture, maple.base_color_texture);
+        assert_eq!(wood.normal_map_texture, maple.normal_map_texture);
+        assert_eq!(
+            wood.metallic_roughness_texture,
+            maple.metallic_roughness_texture
+        );
+        assert_eq!(wood.occlusion_texture, maple.occlusion_texture);
+        assert_eq!(wood.clearcoat, 0.);
+        assert_eq!(maple.clearcoat, 0.24);
+        let brass = StandardMaterial {
+            metallic: 1.,
+            normal_map_texture: Some(default()),
+            anisotropy_strength: 0.38,
+            ..default()
+        };
+        let ring = Finish::Brass
+            .satin(CueKind::Chinese)
+            .unwrap()
+            .material(&brass)
+            .base;
+        assert_eq!(ring.metallic, brass.metallic);
+        assert_eq!(ring.anisotropy_strength, brass.anisotropy_strength);
+        assert!(StandardMaterialKey::from(&wood) == StandardMaterialKey::from(&ring));
+    }
 
     #[test]
     fn side_spin_pivots_the_projected_shaft_at_the_bridge_for_every_cue() {

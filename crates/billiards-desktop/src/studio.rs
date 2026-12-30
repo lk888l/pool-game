@@ -226,6 +226,8 @@ pub fn spawn(
 pub fn finish_gallery(
     mut commands: Commands,
     server: Res<AssetServer>,
+    session: Res<billiards_game::Session>,
+    catalog: Res<crate::tables::TableCatalog>,
     added: Query<
         (Entity, &GltfMaterialName, &MeshMaterial3d<StandardMaterial>),
         Added<GltfMaterialName>,
@@ -324,6 +326,14 @@ pub fn finish_gallery(
             }
             _ => {}
         }
+        // Only the rug's UV island contains baked shadows from the table.
+        let mut bake = "studio/gallery-light.png";
+        if key == "rug"
+            && let Some(set) = catalog.get(&session.setup().table.id)
+            && let Some(rug) = set.active().rug_lightmap.as_deref()
+        {
+            bake = rug;
+        }
         mat.lightmap_exposure = 960.;
         commands.entity(entity).insert((
             NotShadowCaster,
@@ -331,7 +341,7 @@ pub fn finish_gallery(
                 image: server
                     .load_builder()
                     .with_settings(|s: &mut ImageLoaderSettings| s.sampler = ImageSampler::linear())
-                    .load("studio/gallery-light.png"),
+                    .load(bevy::asset::AssetPath::parse(bake)),
                 uv_rect: Rect::from_corners(Vec2::ZERO, Vec2::ONE),
                 bicubic_sampling: true,
             },
