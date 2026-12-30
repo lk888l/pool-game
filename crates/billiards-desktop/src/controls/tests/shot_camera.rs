@@ -279,7 +279,7 @@ fn tapping_w_while_rolling_takes_over_the_current_view_and_restores_aim_at_rest(
     assert!(p.controls().shot_camera.is_none());
     assert_eq!(p.view(), next.pose());
     p.key(KeyR);
-    assert_eq!(p.view(), start.pose());
+    assert_eq!(p.view(), start.wide().pose());
 }
 
 #[test]
@@ -385,7 +385,15 @@ fn rolling_follows_the_ball_but_the_cue_and_replay_stay_at_the_strike() {
     assert_eq!(p.view(), address(&p).pose());
     assert_eq!(p.controls().zoom, start.zoom);
     p.key(KeyR);
-    assert_eq!(p.view(), start.pose());
+    let wide = start.wide();
+    for _ in 0..50 {
+        p.frame(&[], false, Vec2::ZERO);
+        assert_eq!(p.view(), wide.pose());
+    }
+    let (clip, player) = p.app.world().resource::<Replay>().active().unwrap();
+    let ball = clip.pose("cue", player.time).unwrap().position;
+    assert!(ball.x > start.focus.x + 0.15);
+    assert_eq!(clip.camera, start);
 }
 
 #[test]

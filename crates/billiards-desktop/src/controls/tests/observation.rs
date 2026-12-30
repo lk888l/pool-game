@@ -55,6 +55,10 @@ fn live_orbit_and_replay_match_aim_sensitivity_smoothing_and_fine_control() {
         p.frame(&[ShiftRight], false, Vec2::new(-70., 900.));
         [start, smoothed, p.view()]
     };
+    // Compare the three gestures at the same magnification as replay.
+    p.frame(&[], true, Vec2::NEG_Y * 320.);
+    p.frame(&[], false, Vec2::ZERO);
+    assert_eq!(p.controls().zoom, camera::MIN_ZOOM);
     let address = p.view();
     p.key(KeyV);
     let orbit = gesture(&mut p);

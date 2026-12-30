@@ -1045,6 +1045,7 @@ fn orbit_review(
     session: Res<Session>,
     replay: Res<crate::replay::Replay>,
     mut address: Local<Transform>,
+    mut wide: Local<Transform>,
     mut manual: Local<Transform>,
     mut commands: Commands,
     mut exit: MessageWriter<AppExit>,
@@ -1129,7 +1130,8 @@ fn orbit_review(
             capture("replay");
         }
         15 => {
-            assert!(replay.active().is_some() && **camera == *address);
+            assert!(replay.active().is_some() && **camera != *address);
+            *wide = **camera;
             keys.press(Space);
             keys.press(KeyH);
             capture("replay-help");
@@ -1146,7 +1148,7 @@ fn orbit_review(
         }
         19 => {
             *manual = **camera;
-            assert!(*manual != *address && replay.active().unwrap().1.paused);
+            assert!(*manual != *wide && replay.active().unwrap().1.paused);
             keys.press(KeyO);
         }
         20 => {
@@ -1161,22 +1163,31 @@ fn orbit_review(
             capture("restored");
         }
         24 => {
-            assert!(**camera == *manual && !replay.active().unwrap().1.paused);
+            assert!(**camera == *wide && !replay.active().unwrap().1.paused);
             keys.press(Escape);
         }
         25 => {
             assert!(controls.observer.is_some());
             keys.press(KeyS);
         }
-        26 => keys.press(KeyO),
-        27 => keys.press(Digit9),
-        28 => {
+        26 => {
+            // F1 restored the original address. W here must match every replay start.
+            assert_eq!(**camera, *address);
+            keys.press(KeyW);
+            capture("wide");
+        }
+        27 => {
+            assert_eq!(**camera, *wide);
+            keys.press(KeyO);
+        }
+        28 => keys.press(Digit9),
+        29 => {
             assert_eq!(session.current_rack(), Some(billiards_game::Rack::Nine));
             keys.press(KeyR);
             capture("rerack");
         }
         _ => {
-            assert!(**camera == *manual);
+            assert_eq!(**camera, *wide);
             if review.output.join("orbit-rerack.rgba").is_file() {
                 exit.write(AppExit::Success);
             }

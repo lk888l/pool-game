@@ -803,12 +803,9 @@ fn read_input(
                     impacts.write(clip.impact);
                 }
                 sounds.write_batch(player.contacts(clip).iter().cloned().map(TableImpact));
-                if player
+                player
                     .observer
-                    .adjust(&input, spec, settings.aim(), time.delta_secs())
-                {
-                    replay.remembered_camera = Some(player.observer.camera);
-                }
+                    .adjust(&input, spec, settings.aim(), time.delta_secs());
             }
         }
         return;

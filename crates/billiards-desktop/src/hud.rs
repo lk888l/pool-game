@@ -717,13 +717,13 @@ fn replay_text(
         Label::Hint if controls.help => lang.text(
             concat!(
                 "按住 V 移动鼠标平移焦点，松开后绕焦点旋转  ·  Shift 微调  ·  滚轮调视距  ·  左键拖动缩放\n",
-                "手动调整的机位会保留到游戏关闭  ·  F 逐个查看落袋  ·  X 切换袋口和滑道  ·  O 全台\n",
+                "每次回放从出杆时的白球位置拉远至 0.45 倍  ·  F 逐个查看落袋  ·  X 切换袋口和滑道  ·  O 全台\n",
                 "空格 暂停或继续  ·  ← → 快退快进，暂停时逐帧查看  ·  ↓ ↑ 调速  ·  Home 从头播放\n",
                 "金色刻度是落袋时刻  ·  R 或 Esc 退出回放"
             ),
             concat!(
                 "Hold V and move the mouse to pan. Release V to orbit. Shift  Fine     Scroll  Distance     Drag LMB  Zoom\n",
-                "Manual views last until you quit.     F  Next pot     X  Pocket / return     O  Wide\n",
+                "Replays start at the strike position at 0.45×.     F  Next pot     X  Pocket / return     O  Wide\n",
                 "Space  Pause / resume     Left / right  Seek or step while paused     Down / up  Speed     Home  Restart\n",
                 "Gold ticks mark pots     R / Esc  Exit replay"
             )

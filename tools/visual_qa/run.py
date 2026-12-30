@@ -45,7 +45,7 @@ RACK_VIEWS = ("nine", "six", "four", "eight", "cue", "draw", "observe", "setting
 SPIN_VIEWS = ("center", "high-right", "locked", "low-left", "limit", "backswing", "strike", "settings", "help")
 ORBIT_VIEWS = (
     "address", "enter", "pan", "rotate", "help", "exit", "exit-held", "rolling",
-    "replay", "replay-help", "manual", "restored", "rerack",
+    "replay", "replay-help", "manual", "restored", "wide", "rerack",
 )
 VIEW_NAMES = (
     "aim", "overview", "pocket", "corner", "side",
@@ -204,8 +204,8 @@ def check_orbit_views(output):
     # The HUD changes between modes. Below it the same table, balls, cue
     # and lights should be visible even on the first frame of a camera cut.
     for reference, views in [
-        ("address", ("enter", "exit", "exit-held", "replay")),
-        ("manual", ("restored", "rerack")),
+        ("address", ("enter", "exit", "exit-held")),
+        ("wide", ("replay", "restored", "rerack")),
     ]:
         expected = play_area(reference)
         for view in views:

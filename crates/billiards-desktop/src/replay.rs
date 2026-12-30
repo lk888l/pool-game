@@ -208,8 +208,6 @@ pub struct Replay {
     /// Last completed shot while recording, retained until its viewer exits.
     previous: Option<Clip>,
     pub player: Option<Player>,
-    /// A manually adjusted view belongs to this app, independent of any shot.
-    pub remembered_camera: Option<OrbitCamera>,
     pub notice: f32,
     pending: Option<PendingStroke>,
     generation: Option<u64>,
@@ -369,7 +367,6 @@ impl Replay {
     pub fn on_rerack(&mut self, generation: u64) {
         *self = Self {
             clip: self.clip.take(),
-            remembered_camera: self.remembered_camera,
             generation: Some(generation),
             ..default()
         };
@@ -378,7 +375,6 @@ impl Replay {
     pub fn sync(&mut self, generation: u64) {
         if self.generation != Some(generation) {
             *self = Self {
-                remembered_camera: self.remembered_camera,
                 generation: Some(generation),
                 ..default()
             };
@@ -410,7 +406,7 @@ impl Replay {
             &self.clip
         };
         if let Some(clip) = completed.as_ref().filter(|_| !session.reset_pending()) {
-            self.player = Some(Player::new(self.remembered_camera.unwrap_or(clip.camera)));
+            self.player = Some(Player::new(clip.camera.wide()));
             self.notice = 0.;
         } else {
             self.notice = 1.8;

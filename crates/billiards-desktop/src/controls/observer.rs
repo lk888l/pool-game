@@ -26,8 +26,7 @@ impl ShotView {
 
     pub(super) fn widen(&mut self) {
         if let Self::Follow(shot) = self {
-            let mut observer = Observer::new(shot.view);
-            observer.camera.zoom = camera::MIN_ZOOM;
+            let mut observer = Observer::new(shot.view.wide());
             observer.zoom_locked = true;
             *self = Self::Wide {
                 observer,
@@ -93,11 +92,8 @@ impl Observer {
         self.fine = false;
     }
 
-    /// Only a change to the visible camera can replace the remembered view.
-    /// Tapping V, clicking without dragging and pressing against a limit cannot.
-    pub(super) fn adjust(&mut self, input: &Pointer, table: &TableSpec, aim: Aim, dt: f32) -> bool {
+    pub(super) fn adjust(&mut self, input: &Pointer, table: &TableSpec, aim: Aim, dt: f32) {
         use KeyCode::*;
-        let before = self.camera;
         let delta = input.motion.delta;
         let shift = input.keys.any_pressed([ShiftLeft, ShiftRight]);
         if input.keys.pressed(KeyV) {
@@ -129,6 +125,5 @@ impl Observer {
         if lines != 0. {
             self.camera.dolly(lines);
         }
-        self.camera != before
     }
 }
