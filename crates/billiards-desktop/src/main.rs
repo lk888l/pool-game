@@ -12,6 +12,7 @@ mod mesh;
 mod occlusion;
 mod panel;
 mod replay;
+mod restart;
 mod scene;
 mod settings;
 mod shaders;
@@ -19,6 +20,7 @@ mod strike_audio;
 mod studio;
 mod surface;
 mod table_light;
+mod tables;
 mod transport;
 
 use std::path::PathBuf;
@@ -91,7 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Exercise catalogs can live anywhere. The renderer's models and textures
     // travel together with the installed desktop content.
     let visuals_file = bundled_file("table-visuals.ron");
-    let skins = scene::TableSkins::load(&visuals_file)?;
+    let tables = tables::TableCatalog::load(&visuals_file, player.table_styles())?;
     let art_root =
         std::fs::canonicalize(visuals_file.parent().expect("asset file has a directory"))?;
     let mut window = Window {
@@ -109,7 +111,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut pools = bevy::app::TaskPoolPlugin::default();
     pools.task_pool_options.compute.max_threads = 2;
     App::new()
-        .insert_resource(skins)
+        .insert_resource(tables)
         .insert_resource(player)
         .add_plugins(
             DefaultPlugins
@@ -128,40 +130,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             replay::ReplayPlugin,
             controls::ControlsPlugin,
             strike_audio::StrikeAudioPlugin,
-            shaders::BilliardsMaterialsPlugin,
-            transport::TransportPlugin,
-            gt7::Gt7Plugin,
-            hud::warmup::WarmupPlugin,
+            scene::ScenePlugin,
+            hud::HudPlugin,
             configure_schedules,
         ))
-        .add_systems(Startup, (studio::spawn, scene::equipment, hud::spawn))
-        .add_systems(
-            Update,
-            (
-                toggle_fullscreen,
-                studio::finish_gallery,
-                // Apply scene spawns before interpolating. Lighting and the
-                // fixture must see the same ball, camera and cue poses.
-                (
-                    scene::update_table,
-                    scene::spawn_balls,
-                    (scene::update_balls, scene::update_view, cue::select),
-                    (surface::flex_nets, cue::clip_near_eye),
-                    (table_light::upload, studio::fixture_visibility),
-                )
-                    .chain(),
-                hud::refresh,
-                hud::update_racks,
-                hud::timeline,
-                hud::update_chalk,
-                hud::update_tip,
-                hud::update_elevation,
-                panel::refresh.after(toggle_fullscreen),
-                hud::drop_ring
-                    .after(panel::refresh)
-                    .after(scene::update_view),
-            ),
-        )
+        .add_observer(restart::relaunch)
+        .add_observer(panel::table_picker::restart_failed)
+        .add_systems(Update, toggle_fullscreen)
         .run();
     Ok(())
 }

@@ -1,14 +1,12 @@
 //! Per-catalog player preferences. Bundled defaults are never rewritten.
-use std::{
-    collections::BTreeMap,
-    fs, io,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, path::Path};
 
+mod storage;
 use bevy::prelude::*;
 use billiards_domain::{ClothSpec, ShotCommand};
 use billiards_game::Session;
 use serde::{Deserialize, Serialize};
+use storage::ProfileStore;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LightingQuality {
@@ -312,6 +310,8 @@ struct Preferences {
     cue_profiles: CueProfiles,
     aim: Aim,
     cloths: BTreeMap<String, ClothSpec>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    table_styles: BTreeMap<String, String>,
 }
 
 impl Preferences {
@@ -334,39 +334,10 @@ impl Preferences {
                 .iter()
                 .all(|(id, c)| *id == c.id && c.validate().is_ok())
     }
-
-    fn read(path: &Path) -> io::Result<Self> {
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) => return Err(e),
-        };
-        let mut prefs: Self = ron::de::from_bytes(&bytes)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        // An old profile only has one gain. Derive its reference once, before
-        // any edits, so moving the travel slider never changes shot power.
-        if prefs.aim.natural_cps == 0. {
-            prefs.aim.natural_cps = 1000. / prefs.aim.stroke_scale;
-        }
-        if !prefs.valid() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid calibration",
-            ));
-        }
-        Ok(prefs)
-    }
-
-    fn write(&self, path: &Path) -> io::Result<()> {
-        let text = ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default())
-            .map_err(io::Error::other)?;
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        fs::write(&tmp, text)?;
-        fs::rename(tmp, path)
-    }
 }
 
 pub struct Draft {
+    pub table_style: Option<String>,
     pub lighting: LightingQuality,
     pub cue: CueKind,
     pub cue_speeds_mps: CueSpeeds,
@@ -421,37 +392,31 @@ pub enum QuickBreak {
 
 #[derive(Resource)]
 pub struct Settings {
-    path: PathBuf,
+    store: ProfileStore,
     saved: Preferences,
     pub draft: Option<Draft>,
     pub calibration: Option<Calibration>,
     pub quick_break: QuickBreak,
     pub consumed: bool,
     pub save_failed: bool,
-    invalid_file: bool,
 }
 
 impl Settings {
     pub fn load(catalog: &Path) -> Self {
-        let path = catalog.with_extension("player.ron");
-        let result = Preferences::read(&path);
-        let invalid_file = result.is_err();
-        if let Err(e) = &result {
-            eprintln!(
-                "{}: {e}. Using defaults and preserving this file.",
-                path.display()
-            );
-        }
+        let (store, saved) = ProfileStore::open(catalog);
         Self {
-            path,
-            saved: result.unwrap_or_default(),
+            save_failed: store.protected,
+            store,
+            saved,
             draft: None,
             calibration: None,
             quick_break: QuickBreak::Off,
             consumed: false,
-            save_failed: invalid_file,
-            invalid_file,
         }
+    }
+
+    pub fn table_styles(&self) -> &BTreeMap<String, String> {
+        &self.saved.table_styles
     }
 
     pub fn lighting(&self) -> LightingQuality {
@@ -514,7 +479,7 @@ impl Settings {
     pub fn cycle_cue(&mut self) {
         self.quick_break = QuickBreak::Off;
         self.saved.cue = self.saved.cue.next();
-        self.save();
+        self.save_failed = !self.store.save(&self.saved);
     }
 
     pub fn apply_to(&self, session: &mut Session) {
@@ -529,6 +494,11 @@ impl Settings {
 
     pub fn open(&mut self, session: &Session) {
         self.draft = Some(Draft {
+            table_style: self
+                .saved
+                .table_styles
+                .get(&session.setup().table.id)
+                .cloned(),
             lighting: self.saved.lighting,
             cue: self.saved.cue,
             cue_speeds_mps: self.saved.cue_speeds_mps.clone(),
@@ -543,46 +513,57 @@ impl Settings {
     }
 
     pub fn accept(&mut self, session: &mut Session) {
-        let Some(draft) = self.draft.take() else {
-            return;
-        };
-        if !session.set_cloth(draft.cloth.clone()) {
-            self.draft = Some(draft);
-            return;
-        }
-        self.saved.lighting = draft.lighting;
-        self.saved.cue = draft.cue;
-        self.saved.cue_speeds_mps = draft.cue_speeds_mps;
-        self.saved.cue_profiles = draft.cue_profiles;
-        self.quick_break = QuickBreak::Off;
-        self.saved.aim = draft.aim;
-        if draft.cloth == session.original_cloth() {
-            self.saved.cloths.remove(&draft.cloth.id);
-        } else {
-            self.saved
-                .cloths
-                .insert(draft.cloth.id.clone(), draft.cloth);
-        }
-        self.save();
+        self.commit(session, None);
     }
 
-    fn save(&mut self) {
-        if self.invalid_file {
-            return;
-        }
-        self.save_failed = match self.saved.write(&self.path) {
-            Ok(()) => false,
-            Err(e) => {
-                warn!("Cannot write {}: {e}", self.path.display());
-                true
-            }
+    /// A table change has no useful session-only fallback. Keep both the open
+    /// draft and the old settings if writing fails, and never request a restart.
+    pub fn accept_table(&mut self, session: &mut Session, style: &str) -> bool {
+        self.commit(session, Some(style))
+    }
+
+    fn commit(&mut self, session: &mut Session, selection: Option<&str>) -> bool {
+        let Some(draft) = &self.draft else {
+            return false;
         };
+        let previous_cloth = session.setup().cloth.clone();
+        if !session.set_cloth(draft.cloth.clone()) {
+            return false;
+        }
+        let mut next = self.saved.clone();
+        next.lighting = draft.lighting;
+        next.cue = draft.cue;
+        next.cue_speeds_mps = draft.cue_speeds_mps.clone();
+        next.cue_profiles = draft.cue_profiles.clone();
+        next.aim = draft.aim;
+        if draft.cloth == session.original_cloth() {
+            next.cloths.remove(&draft.cloth.id);
+        } else {
+            next.cloths
+                .insert(draft.cloth.id.clone(), draft.cloth.clone());
+        }
+        let table = &session.setup().table.id;
+        if let Some(id) = selection.or(draft.table_style.as_deref()) {
+            next.table_styles.insert(table.clone(), id.to_owned());
+        } else {
+            next.table_styles.remove(table);
+        }
+        self.save_failed = !self.store.save(&next);
+        if selection.is_some() && self.save_failed {
+            session.set_cloth(previous_cloth);
+            return false;
+        }
+        self.saved = next;
+        self.quick_break = QuickBreak::Off;
+        self.draft = None;
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn legacy_player_calibration_keeps_the_catalog_speed_limit_and_new_cue_round_trips() {

@@ -375,7 +375,7 @@ mod tests {
                 &g.rails[(i + 5) % 6],
                 &g.rails[i],
                 &table,
-                true,
+                Some(crate::tables::Finish::Q8),
             );
             let (path, near, far) = surface.nets.pop().unwrap();
             for mesh in [near.finish(), far.finish()] {
@@ -425,7 +425,7 @@ mod tests {
                 &geometry.rails[(i + 5) % 6],
                 &geometry.rails[i],
                 &table,
-                true,
+                Some(crate::tables::Finish::Q8),
             );
             let (path, near, far) = surface.nets.pop().unwrap();
             let mut meshes = Assets::<Mesh>::default();

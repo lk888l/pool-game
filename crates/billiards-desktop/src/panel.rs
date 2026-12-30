@@ -1,4 +1,6 @@
 //! Mouse and keyboard editor for the active training table.
+pub mod table_picker;
+
 use bevy::{prelude::*, text::FontWeight, ui::RelativeCursorPosition, window::PrimaryWindow};
 use billiards_domain::{BallFriction, ShotCommand};
 use billiards_game::{Session, SessionPhase};
@@ -317,6 +319,8 @@ fn cue_sliders(cloth_limit: f32) -> [Slider; CueKind::ALL.len() + 1] {
 
 #[derive(Component, Clone, Copy, PartialEq)]
 pub enum Action {
+    OpenTables,
+    Table(table_picker::Choice),
     Page(usize),
     Cue(CueKind),
     SideSpin(SideSpinMode),
@@ -332,6 +336,7 @@ pub enum Action {
 
 #[derive(Component)]
 pub enum Part {
+    TableEntry,
     Root,
     Row(usize),
     SideSpin,
@@ -370,7 +375,7 @@ pub fn spawn(commands: &mut Commands, lang: &Language, font: impl Fn(f32, FontWe
     };
     let button = |action, name: String| {
         let color = match action {
-            Action::Apply => PAPER,
+            Action::OpenTables => MINT,
             Action::Reset => GOLD,
             _ => PAPER,
         };
@@ -415,11 +420,24 @@ pub fn spawn(commands: &mut Commands, lang: &Language, font: impl Fn(f32, FontWe
             BackgroundColor(Color::srgb(0.055, 0.074, 0.085)),
         ))
         .with_children(|p| {
-            p.spawn((
-                Text::new(lang.text("球杆、打感与画面", "Cue, calibration & graphics")),
-                font(21., FontWeight::SEMIBOLD),
-                TextColor(PAPER),
-            ));
+            p.spawn(line(34.)).with_children(|p| {
+                p.spawn((
+                    Node {
+                        width: px(290),
+                        ..default()
+                    },
+                    Text::new(lang.text("训练设置", "Training settings")),
+                    font(21., FontWeight::SEMIBOLD),
+                    TextColor(PAPER),
+                ));
+                p.spawn((
+                    Part::TableEntry,
+                    button(
+                        Action::OpenTables,
+                        lang.text("球桌配置   T", "Tables   T").to_owned(),
+                    ),
+                ));
+            });
             p.spawn(line(37.)).with_children(|p| {
                 for cue in CueKind::ALL {
                     p.spawn(button(
@@ -684,10 +702,10 @@ pub fn input(
     mut settings: ResMut<Settings>,
     mut session: ResMut<Session>,
     replay: Res<crate::replay::Replay>,
-    keys: Res<ButtonInput<KeyCode>>,
-    buttons: Res<ButtonInput<MouseButton>>,
+    (keys, buttons): (Res<ButtonInput<KeyCode>>, Res<ButtonInput<MouseButton>>),
     window: Single<&Window, With<PrimaryWindow>>,
     actions: Query<(&Action, &RelativeCursorPosition)>,
+    mut tables: table_picker::PickerInput,
 ) {
     if settings.consumed {
         settings.consumed = false;
@@ -723,6 +741,9 @@ pub fn input(
                 .map(|(a, _)| *a)
         })
         .flatten();
+    if tables.handle(&mut settings, &mut session, &keys, clicked) {
+        return;
+    }
     if keys.just_pressed(KeyCode::Escape) || clicked == Some(Action::Cancel) {
         settings.draft = None;
         return;
@@ -741,6 +762,7 @@ pub fn input(
     }
     let previous_cue = d.cue;
     if clicked == Some(Action::Reset) || keys.just_pressed(KeyCode::Home) {
+        d.table_style = None;
         d.cloth = session.original_cloth();
         d.aim = default();
         d.calibrated = false;
@@ -870,17 +892,25 @@ pub fn refresh(
     mut parts: Query<(&Part, &mut Node)>,
     mut captions: Query<(&Caption, &mut Text, &mut TextColor)>,
     mut actions: Query<(&Action, &RelativeCursorPosition, &mut BackgroundColor)>,
-    window: Single<&Window, With<PrimaryWindow>>,
-    mut scale: ResMut<UiScale>,
+    (window, mut scale): (Single<&Window, With<PrimaryWindow>>, ResMut<UiScale>),
+    (picker, catalog, session): (
+        Res<table_picker::Picker>,
+        Res<crate::tables::TableCatalog>,
+        Res<Session>,
+    ),
 ) {
-    let fit = (window.height() / 670.)
-        .min(window.width() / 500.)
-        .clamp(0.5, 1.);
+    let fit = if picker.open() {
+        table_picker::scale(&window)
+    } else {
+        (window.height() / 670.)
+            .min(window.width() / 500.)
+            .clamp(0.5, 1.)
+    };
     if scale.0 != fit {
         scale.0 = fit;
     }
     let calibrating = settings.calibration.is_some();
-    let Some(d) = &settings.draft else {
+    let Some(d) = settings.draft.as_ref().filter(|_| !picker.open()) else {
         for (part, mut node) in &mut parts {
             if matches!(part, Part::Root) && node.display != Display::None {
                 node.display = Display::None;
@@ -896,6 +926,7 @@ pub fn refresh(
     for (part, mut node) in &mut parts {
         let show = match *part {
             Part::Root => !calibrating,
+            Part::TableEntry => catalog.selectable(&session.setup().table.id).is_some(),
             Part::Calibration => d.page == CUE_PAGE,
             Part::SideSpin => d.page == MOUSE_PAGE,
             Part::Feel => d.page == FEEL_PAGE,
@@ -1122,6 +1153,7 @@ mod tests {
     fn slider_limits_remain_valid_for_saved_settings_and_old_frictionless_tables() {
         let mut draft = Draft {
             lighting: default(),
+            table_style: None,
             calibrated: false,
             cue: CueKind::Chinese,
             cue_speeds_mps: default(),
@@ -1166,6 +1198,7 @@ mod tests {
     fn cue_sliders_edit_independent_limits_without_overwriting_them_on_a_slower_table() {
         let mut d = Draft {
             lighting: default(),
+            table_style: None,
             calibrated: false,
             cue: CueKind::American,
             cue_speeds_mps: default(),
@@ -1189,13 +1222,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn preview_cancel_drag_save_and_reset() {
-        let catalog = Catalog::load(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/catalog.ron"),
-        )
-        .unwrap();
-        let path = std::env::temp_dir().join(format!("pool-panel-{}.ron", std::process::id()));
+    mod tables;
+
+    fn editor(path: &std::path::Path) -> App {
+        let catalog = Catalog::load(crate::bundled_file("catalog.ron")).unwrap();
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, GamePlugin::new(catalog)))
             .add_plugins(crate::replay::ReplayPlugin)
@@ -1204,7 +1234,7 @@ mod tests {
             .init_resource::<ButtonInput<MouseButton>>()
             .init_resource::<AccumulatedMouseMotion>()
             .init_resource::<AccumulatedMouseScroll>()
-            .insert_resource(Settings::load(&path));
+            .insert_resource(Settings::load(path));
         app.world_mut().spawn((
             Window {
                 focused: true,
@@ -1214,18 +1244,26 @@ mod tests {
         ));
         app.finish();
         app.cleanup();
-        let key = |app: &mut App, k| {
-            app.world_mut()
-                .resource_mut::<ButtonInput<KeyCode>>()
-                .reset_all();
-            app.world_mut()
-                .resource_mut::<ButtonInput<KeyCode>>()
-                .press(k);
-            app.update();
-            app.world_mut()
-                .resource_mut::<ButtonInput<KeyCode>>()
-                .reset_all();
-        };
+        app
+    }
+
+    fn key(app: &mut App, k: KeyCode) {
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(k);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+    }
+
+    #[test]
+    fn preview_cancel_drag_save_and_reset() {
+        let path = std::env::temp_dir().join(format!("pool-panel-{}.ron", std::process::id()));
+        let mut app = editor(&path);
         let read = |app: &App| {
             app.world()
                 .resource::<Session>()

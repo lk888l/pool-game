@@ -37,6 +37,8 @@ impl Plugin for ControlsPlugin {
         // Consume the frame's input once, after UI focus and before the first
         // available physics tick. This also works on frames with no fixed step.
         app.init_resource::<Controls>()
+            .init_resource::<crate::tables::TableCatalog>()
+            .init_resource::<crate::panel::table_picker::Picker>()
             .init_resource::<Chalk>()
             .init_resource::<Clearance>()
             .init_resource::<retry::Retry>()

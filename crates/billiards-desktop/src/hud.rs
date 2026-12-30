@@ -22,12 +22,48 @@ use billiards_domain::{BallId, BallRole, CueTipOffset, FactKind};
 use billiards_game::{Session, SessionPhase, ShotReport};
 use billiards_sim::SimState;
 
+pub struct HudPlugin;
+
+impl Plugin for HudPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_plugins(warmup::WarmupPlugin)
+            .add_systems(Startup, spawn)
+            .add_systems(
+                Update,
+                (
+                    refresh,
+                    update_racks,
+                    timeline,
+                    update_chalk,
+                    update_tip,
+                    update_elevation,
+                    panel::refresh.after(crate::toggle_fullscreen),
+                    panel::table_picker::display.after(panel::refresh),
+                    panel::table_picker::highlight.after(panel::table_picker::display),
+                    drop_ring
+                        .after(panel::refresh)
+                        .after(crate::scene::update_view),
+                ),
+            );
+    }
+}
+
 #[derive(Resource)]
 pub struct Language {
     pub chinese: bool,
+    font: FontSource,
 }
 
 impl Language {
+    pub fn font(&self, size: f32, weight: FontWeight) -> TextFont {
+        TextFont {
+            font: self.font.clone(),
+            font_size: FontSize::Px(size),
+            weight,
+            ..default()
+        }
+    }
+
     pub fn text(&self, zh: &'static str, en: &'static str) -> &'static str {
         if self.chinese { zh } else { en }
     }
@@ -88,15 +124,11 @@ pub fn spawn(
         .find(|name| family_names.iter().any(|f| f == name));
     let lang = Language {
         chinese: family.is_some(),
-    };
-    let font = |size, weight| TextFont {
         font: family.map_or_else(FontSource::default, |name| {
             FontSource::Family(name.to_owned().into())
         }),
-        font_size: FontSize::Px(size),
-        weight,
-        ..default()
     };
+    let font = |size, weight| lang.font(size, weight);
     let ivory = images.add(tip::ivory());
     // Sleek dark translucent simulator broadcast panels inspired by ShootersPool.
     let panel = Color::srgba(0.055, 0.066, 0.082, 0.78);
@@ -752,7 +784,11 @@ pub fn refresh(
     (session, sim, replay): (Res<Session>, Res<SimState>, Res<Replay>),
     controls: Res<Controls>,
     lang: Res<Language>,
-    settings: Res<Settings>,
+    (settings, picker, time): (
+        Res<Settings>,
+        Res<panel::table_picker::Picker>,
+        Res<Time<Real>>,
+    ),
     mut status: Single<&mut Visibility, With<StatusPanel>>,
     mut labels: Query<(&Label, &mut Text)>,
     mut slots: Query<(
@@ -821,6 +857,11 @@ pub fn refresh(
         let value = match label {
             _ if let Some((clip, player)) = replay.active() => {
                 replay_text(&lang, label, &controls, clip, player)
+            }
+            Label::Hint if settings.draft.is_none() && session.phase() == SessionPhase::Ready
+                && !controls.help && !controls.holding_cue()
+                && let Some(name) = picker.saved_table(time.elapsed_secs_f64(), lang.chinese) => {
+                format!("{}  {name}", lang.text("球桌已保存，下次启动使用", "Saved for next launch"))
             }
             Label::Hint if controls.retry_notice > 0. && controls.engaged
                 && settings.draft.is_none() && session.phase() == SessionPhase::Ready => {

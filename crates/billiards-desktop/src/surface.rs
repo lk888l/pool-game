@@ -1,3 +1,5 @@
+mod finish;
+pub use finish::Trim;
 mod pockets;
 mod skirt;
 pub use pockets::flex_nets;
@@ -27,6 +29,7 @@ use crate::{
     },
     studio::ROOM_SPECULAR as BALL_ROOM_SPECULAR,
     table_light::TableLight,
+    tables::Finish,
 };
 
 const HIDE_RECESS: f32 = 0.0007;
@@ -78,8 +81,6 @@ pub struct Palette {
     pub cloth: Handle<BaizeMaterial>,
     pub cushion: Handle<BaizeMaterial>,
     cushion_ao: Handle<StandardMaterial>,
-    hide: Handle<StandardMaterial>,
-    lining: Handle<StandardMaterial>,
     steel: Handle<StandardMaterial>,
     collar: Handle<StandardMaterial>,
     thread: Handle<StandardMaterial>,
@@ -88,7 +89,6 @@ pub struct Palette {
     pub leather: Handle<StandardMaterial>,
     pub graphite: Handle<StandardMaterial>,
     pub maple: Handle<StandardMaterial>,
-    pub walnut: Handle<StandardMaterial>,
     pub wrap: Handle<StandardMaterial>,
     pub brass: Handle<StandardMaterial>,
     pub chrome: Handle<StandardMaterial>,
@@ -117,11 +117,7 @@ impl Palette {
             uv_transform: Affine2::from_scale(Vec2::splat(1.0 / 0.096)),
             ..default()
         };
-        let timber_orm = texture(server, "materials/timber-orm.ktx2", false);
         let maple_orm = texture(server, "materials/maple-orm.ktx2", false);
-        let hide_color = texture(server, "materials/pocket-hide-color.ktx2", true);
-        let hide_normal = texture(server, "materials/pocket-hide-normal.ktx2", false);
-        let hide_orm = texture(server, "materials/pocket-hide-orm.ktx2", false);
         let ball_normal = texture(server, BALL_POLISH_NORMAL, false);
         let ball_orm = texture(server, BALL_POLISH_ORM, false);
         let satin = texture(server, "materials/satin-orm.ktx2", false);
@@ -138,9 +134,6 @@ impl Palette {
                 ball_irradiance.clone(),
             )
         };
-        // The pressed hide is pale ivory in direct light. Use the same
-        // multiplier on its roll and skirt to avoid a seam at the crown.
-        let ivory_hide = Color::linear_rgb(2.10, 2.12, 2.16);
         Self {
             cushion: baize_materials.add(ExtendedMaterial {
                 base: StandardMaterial {
@@ -157,21 +150,6 @@ impl Palette {
                 base_color: Color::WHITE,
                 unlit: true,
                 alpha_mode: AlphaMode::Blend,
-                ..default()
-            }),
-            // JOY Q8 deep dark mahogany with crisp clearcoat lacquer over flat milled rails.
-            walnut: materials.add(StandardMaterial {
-                base_color: Color::WHITE,
-                base_color_texture: Some(texture(server, "materials/timber-color.ktx2", true)),
-                normal_map_texture: Some(texture(server, "materials/timber-normal.ktx2", false)),
-                metallic_roughness_texture: Some(timber_orm.clone()),
-                occlusion_texture: Some(timber_orm),
-                perceptual_roughness: 1.0,
-                metallic: 0.0,
-                reflectance: 0.42,
-                clearcoat: 0.44,
-                clearcoat_perceptual_roughness: 0.19,
-                uv_transform: Affine2::from_scale(Vec2::new(1.0 / 0.78, 1.0 / 0.18)),
                 ..default()
             }),
             maple: materials.add(StandardMaterial {
@@ -191,36 +169,6 @@ impl Palette {
                 perceptual_roughness: 0.78,
                 metallic: 0.0,
                 reflectance: 0.24,
-                ..default()
-            }),
-            hide: materials.add(StandardMaterial {
-                base_color: ivory_hide,
-                base_color_texture: Some(hide_color.clone()),
-                normal_map_texture: Some(hide_normal.clone()),
-                metallic_roughness_texture: Some(hide_orm.clone()),
-                occlusion_texture: Some(hide_orm.clone()),
-                perceptual_roughness: 1.0,
-                metallic: 0.0,
-                reflectance: 0.32,
-                clearcoat: 0.08,
-                clearcoat_perceptual_roughness: 0.36,
-                uv_transform: Affine2::from_scale(Vec2::splat(1.0 / 0.078)),
-                ..default()
-            }),
-            // Use the same finish up to the turned lip. The occlusion gradient
-            // is baked into vertices only inside the well.
-            lining: materials.add(StandardMaterial {
-                base_color: ivory_hide,
-                base_color_texture: Some(hide_color),
-                normal_map_texture: Some(hide_normal),
-                metallic_roughness_texture: Some(hide_orm.clone()),
-                occlusion_texture: Some(hide_orm),
-                perceptual_roughness: 1.0,
-                metallic: 0.0,
-                reflectance: 0.32,
-                clearcoat: 0.08,
-                clearcoat_perceptual_roughness: 0.36,
-                uv_transform: Affine2::from_scale(Vec2::splat(1.0 / 0.078)),
                 ..default()
             }),
             steel: materials.add(finish([59, 48, 41], 0.27, 0.72)),
@@ -438,7 +386,7 @@ struct Surface {
 }
 
 impl Surface {
-    fn deck(table: &TableSpec, geo: &TableGeometry, hardware: bool) -> Self {
+    fn deck(table: &TableSpec, geo: &TableGeometry, finish: Option<Finish>) -> Self {
         let mut s = Self::default();
         s.bed(&geo.bed_outline, table.height_m);
         for rail in &geo.rails {
@@ -446,7 +394,7 @@ impl Surface {
         }
         for (i, pocket) in geo.pockets.iter().enumerate() {
             let prev = (i + geo.rails.len() - 1) % geo.rails.len();
-            s.pocket(pocket, &geo.rails[prev], &geo.rails[i], table, hardware);
+            s.pocket(pocket, &geo.rails[prev], &geo.rails[i], table, finish);
         }
         s
     }
@@ -671,7 +619,7 @@ impl Surface {
         previous: &RailProfile,
         next: &RailProfile,
         table: &TableSpec,
-        hardware: bool,
+        finish: Option<Finish>,
     ) {
         let path = PocketPath::new(table, pocket);
         let (bed, ball_radius) = (table.height_m, table.ball_radius_m);
@@ -831,8 +779,8 @@ impl Surface {
             self.thread.cord(p, lip + stitch, 0.00035);
         }
 
-        if hardware {
-            let (fold, bottom) = self.skirt(&path, bed, &shoulder);
+        if let Some(finish) = finish {
+            let (fold, bottom) = self.skirt(&path, bed, &shoulder, finish);
             self.pocket_hardware(path, pocket, bed, &back, &fold, &bottom);
         }
     }
@@ -841,7 +789,7 @@ impl Surface {
 /// Use the render profiles even on a headless host, without building nets,
 /// return rails or material assets. Keep the actual cloth cut at each mouth.
 pub(crate) fn cue_obstacles(table: &TableSpec) -> Vec<[Vec3; 3]> {
-    let s = Surface::deck(table, &table.geometry(), false);
+    let s = Surface::deck(table, &table.geometry(), None);
     [
         &s.cloth, &s.cushion, &s.wood, &s.sights, &s.lining, &s.hide, &s.thread,
     ]
@@ -860,20 +808,32 @@ fn cotton() -> StandardMaterial {
     }
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct SurfaceAssets<'w> {
+    pub meshes: ResMut<'w, Assets<Mesh>>,
+    palette: Res<'w, Palette>,
+    nets: ResMut<'w, Assets<NetMaterial>>,
+    contacts: ResMut<'w, Assets<ShaderBuffer>>,
+}
+
 pub fn build_surface(
     commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    palette: &Palette,
+    assets: &mut SurfaceAssets,
     parent: Entity,
     table: &TableSpec,
-    nets: &mut Assets<NetMaterial>,
-    contacts: &mut Assets<ShaderBuffer>,
+    trim: &Trim,
 ) {
+    let SurfaceAssets {
+        meshes,
+        palette,
+        nets,
+        contacts,
+    } = assets;
     let geo = table.geometry();
     commands
         .entity(parent)
         .insert(crate::table_light::Openings::new(&geo, table));
-    let mut s = Surface::deck(table, &geo, true);
+    let mut s = Surface::deck(table, &geo, Some(trim.finish));
     for rail in &geo.rails {
         s.cushion_ao(rail, &geo.bed_outline, table.height_m);
     }
@@ -947,20 +907,20 @@ pub fn build_surface(
         Mesh3d(meshes.add(s.cushion.finish())),
         MeshMaterial3d(palette.cushion.clone()),
     ));
-    // The cue and base also use walnut. Only grade the milled rail geometry.
+    // Only the milled rail receives the table grade, even if a stand shares the finish.
     commands.spawn((
         Name::new("Milled timber rails"),
         TableColorGrade,
         ChildOf(parent),
         Mesh3d(meshes.add(s.wood.finish())),
-        MeshMaterial3d(palette.walnut.clone()),
+        MeshMaterial3d(trim.rail.clone()),
         NotShadowCaster,
     ));
     for (geometry, material, name) in [
-        (s.hide, &palette.hide, "Turned pocket hides"),
+        (s.hide, &trim.hide, "Turned pocket hides"),
         (s.stitches, &palette.cord, "Linen binding on pocket flaps"),
-        (s.stamp, &palette.hide, "Maker stamped into leather"),
-        (s.lining, &palette.lining, "Pocket linings"),
+        (s.stamp, &trim.hide, "Maker stamped into leather"),
+        (s.lining, &trim.hide, "Pocket linings"),
         (s.sights, &palette.brass, "Rail sights"),
         (s.thread, &palette.thread, "Saddle stitching"),
         (s.brass, &palette.brass, "Rail pinstripe"),
@@ -994,6 +954,29 @@ mod tests {
         mesh::VertexAttributeValues,
     };
     use std::path::Path;
+
+    #[test]
+    fn both_table_finishes_keep_the_playing_surface_and_six_pockets_identical() {
+        let table: TableSpec =
+            ron::from_str(include_str!("../../../assets/tables/chinese-nine-foot.ron")).unwrap();
+        let geo = table.geometry();
+        let kx = Surface::deck(&table, &geo, Some(Finish::Kx11));
+        let q8 = Surface::deck(&table, &geo, Some(Finish::Q8));
+        for (a, b) in [
+            (&kx.cloth, &q8.cloth),
+            (&kx.cushion, &q8.cushion),
+            (&kx.wood, &q8.wood),
+            (&kx.hide, &q8.hide),
+            (&kx.lining, &q8.lining),
+            (&kx.sights, &q8.sights),
+        ] {
+            assert!(a.triangles().eq(b.triangles()));
+        }
+        assert_eq!((kx.nets.len(), q8.nets.len()), (6, 6));
+        assert!(kx.stamp.triangles().count() > 0);
+        assert!(q8.stamp.triangles().count() > 0);
+        assert!(!kx.stamp.triangles().eq(q8.stamp.triangles()));
+    }
 
     #[test]
     fn shipped_finishes_decode_with_all_mip_levels() {
@@ -1267,7 +1250,13 @@ mod tests {
         let [hem, crest] = PocketPath::lining_heights(table.ball_radius_m);
         for (i, pocket) in g.pockets.iter().enumerate() {
             let mut s = Surface::default();
-            s.pocket(pocket, &g.rails[(i + 5) % 6], &g.rails[i], &table, true);
+            s.pocket(
+                pocket,
+                &g.rails[(i + 5) % 6],
+                &g.rails[i],
+                &table,
+                Some(Finish::Q8),
+            );
             let path = PocketPath::new(&table, pocket);
             let mesh = s.lining.finish();
             let vertices = mesh
@@ -1303,7 +1292,7 @@ mod tests {
                 &g.rails[(i + g.rails.len() - 1) % g.rails.len()],
                 &g.rails[i],
                 &table,
-                true,
+                Some(Finish::Q8),
             );
             let p = point((pocket.capture[0] + pocket.capture[1]) * 0.5, 0.0).xz();
             let mut top = f32::NEG_INFINITY;
