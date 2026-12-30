@@ -11,7 +11,7 @@ use crate::{
     controls::Controls,
     panel,
     replay::{Clip, Player, Replay},
-    settings::{QuickBreak, Settings},
+    settings::{CueKind, Settings},
 };
 use bevy::{
     prelude::*,
@@ -609,7 +609,7 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
                 "按住 S 后拉前推，触球前松开取消，触球后可送杆  ·  走球时按 W 固定 0.45 倍，鼠标转动，按住 V 平移焦点\n",
                 "避障优先保留打点，抬到 7° 仍受阻时上移打点  ·  仅剩原地侧旋时，按空格跳过余转\n",
                 "按住 B 向上抬杆、向下降杆  ·  Shift 微调  ·  右键复位  ·  松开 B 确认  ·  Esc 取消\n",
-                "轻点 B 单次开球，打完自动换回  ·  C 换杆  ·  F2 调硬弹、皮头与音量  ·  F2 后按 K 三杆校准\n",
+                "轻点 B 选开球杆，打一次后自动换斯诺克小头杆  ·  C 换杆  ·  F2 设置  ·  F2 后按 K 三杆校准\n",
                 "T 试杆 2 m/s  ·  Shift + T 大力试杆 4.5 m/s，开球杆 11 m/s  ·  均为输入速度\n",
                 "全台停稳后按 F1 重打上一杆，恢复球位、瞄准、打点和球杆  ·  R 回放上一杆\n",
                 "F3 打乱全部号码球，母球不动  ·  F11 全屏  ·  Esc 释放鼠标"
@@ -625,7 +625,7 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
                 "Hold S to stroke. Release early to cancel. After impact, tap W to lock 0.45×. Move to orbit, hold V to pan.\n",
                 "Auto clearance raises the cue to 7° before raising the tip. Space skips spin in place.\n",
                 "Hold B and move up or down to elevate. Shift for precision, RMB resets. Release to confirm.\n",
-                "Tap B  Single break     C  Cycle cue     F2  Cue feel, tip & volume     F2 then K  Calibrate\n",
+                "Tap B to break once, then switch to Snooker automatically. C  Cycle cue    F2  Settings    F2 then K  Calibrate\n",
                 "T  Test 2 m/s     Shift+T  Hard 4.5 m/s or 11 m/s with break cue. Input speeds.\n",
                 "F1  Retry after all balls stop. Restores positions, aim, spin and cue.     R  Replay last shot\n",
                 "F3  Shuffle all object balls     F11  Fullscreen     Esc  Release mouse"
@@ -837,9 +837,7 @@ pub fn refresh(
         }
     }
     let cue_label = || {
-        if (controls.finish.is_some() || session.phase() == SessionPhase::InMotion)
-            && let Some((impact, _)) = replay.latest()
-        {
+        if let Some(impact) = controls.live_impact(&session, &replay) {
             format!(
                 "{}   ·   {:.1}°",
                 impact.profile.description(impact.cue, lang.chinese),
@@ -1003,9 +1001,9 @@ pub fn refresh(
             }
             Label::Hint if controls.engaged && !controls.help && !controls.overview
                 && controls.placement.is_none() && !controls.adjusting_tip() && !controls.adjusting_angle() && controls.withdrawal().is_none()
-                && settings.quick_break == QuickBreak::Armed => lang.text(
-                    "开球杆仅用于这一杆     按住 S 后拉再快速前推     Shift + T  大力试杆     B  换回常用杆",
-                    "Break cue for one shot     Hold S, pull back and push quickly     Shift + T  Hard shot     B  Cancel",
+                && session.phase() == SessionPhase::Ready && settings.cue() == CueKind::Break => lang.text(
+                    "开球后自动换斯诺克小头杆     按住 S 后拉再快速前推     Shift + T  大力试杆     B  取消",
+                    "One break, then Snooker     Hold S, pull back and push quickly     Shift + T  Hard shot     B  Cancel",
                 ).to_owned(),
             Label::Hint if controls.engaged && !controls.help && controls.holding_cue()
                 && session.phase() == SessionPhase::Ready => lang.text(

@@ -135,7 +135,7 @@ impl Deck {
             BvhBuildStrategy::Binned,
             triangles.iter().map(Triangle::local_aabb).enumerate(),
         );
-        let profiles = CueKind::ALL.map(|kind| {
+        let profiles = CueKind::PLAYABLE.map(|kind| {
             let mut pieces = sections(kind);
             // The six rendered chalk rings approximate a spherical cap.
             // Join it to the leather and use its exact sphere for queries.

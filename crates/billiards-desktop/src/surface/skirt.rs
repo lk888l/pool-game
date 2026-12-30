@@ -127,6 +127,7 @@ impl Surface {
         match finish {
             Finish::Q8 => joy_stamp(&mut self.stamp, path.outward, project),
             Finish::Kx11 => kangxi_stamp(&mut self.stamp, path.outward, project),
+            Finish::Duya => {}
         }
         (fold, bottom)
     }

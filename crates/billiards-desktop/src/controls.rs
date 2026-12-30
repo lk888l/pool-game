@@ -16,7 +16,7 @@ use crate::chalk::Chalk;
 use crate::cue::clearance::{Clearance, CueAim};
 use crate::impact::CueImpact;
 use crate::replay::{Replay, TEST_CUE_SECONDS, TableImpact};
-use crate::settings::{Aim, CueKind, QuickBreak, Settings};
+use crate::settings::{Aim, CueKind, Settings};
 use bevy::{
     app::{RunFixedMainLoop, RunFixedMainLoopSystems},
     ecs::system::SystemParam,
@@ -55,11 +55,7 @@ impl Plugin for ControlsPlugin {
             )
             .add_systems(
                 RunFixedMainLoop,
-                (
-                    return_break_cue,
-                    follow_shot,
-                    refresh_aim.run_if(crate::hud::warmup::ready),
-                )
+                (follow_shot, refresh_aim.run_if(crate::hud::warmup::ready))
                     .chain()
                     .in_set(RunFixedMainLoopSystems::AfterFixedMainLoop),
             );
@@ -361,6 +357,16 @@ impl Controls {
             .is_some_and(|finish| finish.metres_per_count.is_some())
     }
 
+    /// The stroke on screen can still be using the previous cue, even after
+    /// the next cue has been selected for play.
+    pub fn live_impact(&self, session: &Session, replay: &Replay) -> Option<CueImpact> {
+        if self.finish.is_some() || session.phase() == SessionPhase::InMotion {
+            replay.latest().map(|(impact, _)| impact)
+        } else {
+            None
+        }
+    }
+
     pub fn can_chalk(&self, session: &Session) -> bool {
         self.engaged
             && self.observer.is_none()
@@ -529,19 +535,6 @@ fn strike_tick(clock: &Time<Virtual>, fixed: &Time<Fixed>, phase: f64) -> (u32, 
         tick - 1,
         (fixed.elapsed() + fixed.timestep() * tick).as_secs_f64(),
     )
-}
-
-fn return_break_cue(
-    session: Res<Session>,
-    controls: Res<Controls>,
-    mut settings: ResMut<Settings>,
-) {
-    if settings.quick_break == QuickBreak::InPlay
-        && session.phase() != SessionPhase::InMotion
-        && !controls.holding_cue()
-    {
-        settings.quick_break = QuickBreak::Off;
-    }
 }
 
 /// Sample the same interval as the rendered balls. Keep this view current
@@ -855,8 +848,11 @@ fn read_input(
     // Chalk between strokes, including while balls roll. Replaying an impact
     // or cancelling a backswing never changes the live coat.
     if input.keys.just_pressed(KeyCode::KeyG) && controls.can_chalk(&session) {
-        chalk.refill(settings.cue());
-        controls.chalk_notice = Some((settings.cue(), time.elapsed_secs_f64() + 0.85));
+        let cue = controls
+            .live_impact(&session, replay)
+            .map_or_else(|| settings.cue(), |hit| hit.cue);
+        chalk.refill(cue);
+        controls.chalk_notice = Some((cue, time.elapsed_secs_f64() + 0.85));
     }
     if session.phase() != SessionPhase::Ready {
         controls.wide_held = holding_wide;
@@ -901,11 +897,6 @@ fn read_input(
             controls.shot_camera = None;
         }
     }
-    // A short shot can settle while S is still held. Return the borrowed cue
-    // before handling e.g. Shift+T on the same frame as the later release.
-    if released && settings.quick_break == QuickBreak::InPlay {
-        settings.quick_break = QuickBreak::Off;
-    }
     if controls.stroke.is_none() && input.keys.just_pressed(KeyCode::KeyC) {
         controls.elevation_edit = None;
         settings.cycle_cue();
@@ -949,7 +940,7 @@ fn read_input(
     }
     if controls.overview && input.keys.just_pressed(KeyCode::KeyB) {
         // In overhead mode the mouse belongs to ball placement.
-        settings.toggle_break();
+        settings.break_shortcut(test_stroke);
     }
     if controls.overview && !test_stroke {
         controls.stop_aiming();
@@ -989,7 +980,7 @@ fn read_input(
             }
         }
         if edit.tap(seconds) {
-            settings.toggle_break();
+            settings.break_shortcut(test_stroke || start_stroke);
         }
         controls.cue_angle = edit.angle;
         controls.elevation_edit = None;
@@ -1119,9 +1110,6 @@ fn read_input(
             retry.prepare(table_before, &controls, &settings, session.generation());
             controls.retry_notice = 0.;
             controls.chalk_notice = None;
-            if settings.quick_break == QuickBreak::Armed {
-                settings.quick_break = QuickBreak::InPlay;
-            }
             let impact = CueImpact {
                 flex,
                 ..CueImpact::new(shot, cue, profile, mass, transfer)
@@ -1429,7 +1417,8 @@ mod tests {
         let natural_cps = player.app.world().resource::<Settings>().aim().natural_cps;
         assert_eq!(natural_cps, 1085.089);
         player.push(natural_cps);
-        assert!((player.clip().impact.shot.speed_mps - 1.2).abs() < 1e-5);
+        assert_eq!(player.clip().impact.cue, CueKind::Snooker);
+        assert!((player.clip().impact.shot.speed_mps - 1.2062222).abs() < 1e-5);
     }
 
     #[test]
@@ -1462,7 +1451,7 @@ mod tests {
         for hardness in 5..=7 {
             let mut previous = 0.;
             for (index, tip) in TipHardness::ALL.into_iter().enumerate() {
-                player.equip(CueKind::Chinese, hardness, tip);
+                player.equip(CueKind::Snooker, hardness, tip);
                 player.reset_layout();
                 let start = player.ball("cue");
                 player.push(499.);
@@ -1495,8 +1484,8 @@ mod tests {
         use TipHardness::*;
         let mut a = Player::position_play();
         let mut b = Player::position_play();
-        a.equip(CueKind::Chinese, 5, Soft);
-        b.equip(CueKind::Chinese, 7, Hard);
+        a.equip(CueKind::American, 5, Soft);
+        b.equip(CueKind::American, 7, Hard);
         let state = |p: &Player| p.app.world().resource::<SimState>().balls["cue"].clone();
         for (side, height) in [(0., 0.45), (0., -0.45), (-0.5, 0.), (0.3, -0.4)] {
             let tip = CueTipOffset { side, height };
@@ -3079,7 +3068,7 @@ mod tests {
         let mut player = Player::new();
         let path = std::env::temp_dir().join(format!("pool-cue-speeds-{}.ron", std::process::id()));
         let profile = path.with_extension("player.ron");
-        std::fs::write(&profile, "(cue_speeds_mps: {Chinese: 8.0, Break: 1.5})").unwrap();
+        std::fs::write(&profile, "(cue_speeds_mps: {Snooker: 8.0, Break: 1.5})").unwrap();
         player.app.insert_resource(Settings::load(&path));
         std::fs::remove_file(profile).unwrap();
 
@@ -3119,7 +3108,7 @@ mod tests {
         );
         p.frame(&[], false, Vec2::splat(900.));
         assert!(!p.controls().adjusting_angle() && p.controls().cue_angle() == target);
-        assert_eq!(cue(&p), CueKind::Chinese);
+        assert_eq!(cue(&p), CueKind::Snooker);
         assert_eq!(
             aim,
             (
@@ -3153,7 +3142,7 @@ mod tests {
             .release(MouseButton::Right);
         p.frame(&[], false, Vec2::ZERO);
         assert_eq!(p.controls().cue_angle(), original);
-        assert_eq!(cue(&p), CueKind::Chinese);
+        assert_eq!(cue(&p), CueKind::Snooker);
     }
 
     #[test]
@@ -3166,7 +3155,7 @@ mod tests {
             p.held_motion(Vec2::ZERO);
         }
         p.frame(&[], false, Vec2::ZERO);
-        assert_eq!(cue(&p), CueKind::Chinese);
+        assert_eq!(cue(&p), CueKind::Snooker);
         p.frame(&[KeyB], false, Vec2::new(2., -2.));
         p.frame(&[], false, Vec2::ZERO);
         assert_eq!(cue(&p), CueKind::Break);
@@ -3287,7 +3276,7 @@ mod tests {
         assert_eq!(cue(&player), CueKind::Break);
         player.key(KeyB);
         player.frame(&[], false, Vec2::ZERO);
-        assert_eq!(cue(&player), CueKind::Chinese);
+        assert_eq!(cue(&player), CueKind::Snooker);
         player.key(KeyB);
         player.frame(&[], false, Vec2::ZERO);
         player.frame(&[KeyS], false, Vec2::Y * 400.);
@@ -3299,6 +3288,7 @@ mod tests {
             player.held_motion(Vec2::NEG_Y * 80.);
         }
         assert_eq!(player.controls().last_shot.unwrap().speed_mps, 12.);
+        assert_eq!(cue(&player), CueKind::Snooker);
         let world = player.app.world_mut();
         for _ in 0..6000 {
             if world.resource::<Session>().phase() == SessionPhase::Ready {
@@ -3307,7 +3297,7 @@ mod tests {
             world.run_schedule(FixedUpdate);
         }
         player.held_motion(Vec2::ZERO);
-        assert_eq!(cue(&player), CueKind::Break);
+        assert_eq!(cue(&player), CueKind::Snooker);
         assert!(player.controls().holding_cue());
         let clip = player.clip();
         assert_eq!(clip.impact.cue, CueKind::Break);
@@ -3315,11 +3305,66 @@ mod tests {
         let push_time = 0.55 / (80. * 0.0018 / 0.020);
         assert!((clip.cue_gap(clip.strike_time() - push_time) - 0.559).abs() < 1e-5);
         player.frame(&[KeyT, ShiftLeft], false, Vec2::ZERO);
-        assert_eq!(cue(&player), CueKind::Chinese);
+        assert_eq!(cue(&player), CueKind::Snooker);
+        assert_eq!(player.clip().impact.cue, CueKind::Snooker);
         assert_eq!(player.controls().last_shot.unwrap().speed_mps, 4.5);
         player.reset_layout();
         player.frame(&[KeyB, KeyT, ShiftLeft], false, Vec2::ZERO);
         assert_eq!(player.controls().last_shot.unwrap().speed_mps, 11.);
+    }
+
+    #[test]
+    fn every_break_selection_switches_to_the_players_snooker_cue_at_contact() {
+        use KeyCode::*;
+        let path = std::env::temp_dir().join(format!("pool-one-break-{}.ron", std::process::id()));
+        let file = path.with_extension("player.ron");
+        for (initial, keys) in [
+            (CueKind::Jump, &[KeyB][..]),
+            (CueKind::American, &[KeyC]),
+            (CueKind::American, &[F2, KeyC, F2]),
+            (CueKind::Break, &[]),
+        ] {
+            let mut p = Player::position_play();
+            std::fs::write(&file, format!(
+                "(cue: {initial:?}, cue_speeds_mps: {{Break: 1.5, Snooker: 1.25}}, cue_profiles: {{Snooker: (hardness: 5, tip: Soft)}})"
+            )).unwrap();
+            p.app.insert_resource(Settings::load(&path));
+            for &key in keys {
+                p.key(key);
+            }
+            p.frame(&[], false, Vec2::ZERO);
+            assert_eq!(p.app.world().resource::<Settings>().cue(), CueKind::Break);
+            p.frame(&[ShiftLeft, KeyT], false, Vec2::ZERO);
+            assert_eq!(p.clip().impact.cue, CueKind::Break);
+            assert_eq!(p.clip().impact.shot.speed_mps, 1.5);
+            assert_eq!(p.app.world().resource::<Settings>().cue(), CueKind::Snooker);
+            assert_eq!(Settings::load(&path).cue(), CueKind::Snooker);
+            p.settle();
+            p.key(KeyT);
+            let next = p.clip().impact;
+            assert_eq!(next.cue, CueKind::Snooker);
+            assert_eq!(next.profile, CueProfile::new(5, TipHardness::Soft));
+            assert_eq!(next.shot.speed_mps, 1.25);
+        }
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn a_break_cancelled_before_the_first_physics_tick_is_still_available() {
+        use bevy::time::TimeUpdateStrategy::ManualDuration;
+        use std::time::Duration;
+        let mut p = Player::new();
+        p.app.insert_resource(ManualDuration(Duration::ZERO));
+        p.frame(&[KeyCode::KeyB, KeyCode::KeyT], false, Vec2::ZERO);
+        assert!(p.app.world().resource::<Replay>().clip.is_none());
+        p.reset_layout();
+        p.app
+            .insert_resource(ManualDuration(Duration::from_millis(20)));
+        p.frame(&[], false, Vec2::ZERO);
+        assert_eq!(p.app.world().resource::<Settings>().cue(), CueKind::Break);
+        p.frame(&[KeyCode::KeyB, KeyCode::KeyT], false, Vec2::ZERO);
+        assert_eq!(p.clip().impact.cue, CueKind::Break);
+        assert_eq!(p.app.world().resource::<Settings>().cue(), CueKind::Snooker);
     }
 
     #[test]

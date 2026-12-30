@@ -298,8 +298,8 @@ fn sliders(page: usize, cue: CueKind, cues: &[Slider]) -> &[Slider] {
     }
 }
 
-fn cue_sliders(cloth_limit: f32) -> [Slider; CueKind::ALL.len() + 1] {
-    std::array::from_fn(|i| match CueKind::ALL.get(i) {
+fn cue_sliders(cloth_limit: f32) -> [Slider; CueKind::PLAYABLE.len() + 1] {
+    std::array::from_fn(|i| match CueKind::PLAYABLE.get(i) {
         Some(&cue) => Slider {
             label: [cue.name(true), cue.name(false)],
             min: 0.1_f32.min(cloth_limit),
@@ -439,7 +439,7 @@ pub fn spawn(commands: &mut Commands, lang: &Language, font: impl Fn(f32, FontWe
                 ));
             });
             p.spawn(line(37.)).with_children(|p| {
-                for cue in CueKind::ALL {
+                for cue in CueKind::PLAYABLE {
                     p.spawn(button(
                         Action::Cue(cue),
                         format!("{}\n{:.1} mm", cue.name(lang.chinese), cue.tip_mm()),
@@ -756,7 +756,7 @@ pub fn input(
     if keys.just_pressed(KeyCode::KeyK) || clicked == Some(Action::Calibrate) {
         d.dragging = None;
         d.page = CUE_PAGE;
-        d.row = CueKind::ALL.iter().position(|&cue| cue == d.cue).unwrap();
+        d.row = d.cue.playable_index().unwrap();
         settings.calibration = Some(default());
         return;
     }
@@ -801,7 +801,7 @@ pub fn input(
         }
     }
     if d.page == CUE_PAGE && (next_page.is_some() || d.cue != previous_cue) {
-        d.row = CueKind::ALL.iter().position(|&cue| cue == d.cue).unwrap();
+        d.row = d.cue.playable_index().unwrap();
     }
     if d.page == MOUSE_PAGE
         && let Some(Action::SideSpin(mode)) = clicked
@@ -1031,8 +1031,8 @@ pub fn refresh(
             Caption::PreviewNote if d.page == FEEL_PAGE => {
                 let note = if d.cue == CueKind::Break {
                     lang.text(
-                        "开球杆按后拉至少 40 cm 计算。",
-                        "Break preview assumes a draw of at least 40 cm.",
+                        "开球杆按后拉至少 40 cm 计算，打一次后自动换斯诺克小头杆。",
+                        "40 cm draw or more. One break, then the Snooker cue.",
                     )
                 } else if d.cue == CueKind::Snooker {
                     lang.text(
@@ -1155,7 +1155,7 @@ mod tests {
             lighting: default(),
             table_style: None,
             calibrated: false,
-            cue: CueKind::Chinese,
+            cue: CueKind::Snooker,
             cue_speeds_mps: default(),
             cue_profiles: default(),
             cloth: ron::from_str(include_str!("../../../assets/cloths/chinese-cloth.ron")).unwrap(),
@@ -1209,14 +1209,14 @@ mod tests {
             row: 0,
             dragging: None,
         };
-        let limits = [7.5, 5.0, 8.0, 10.0, 5.5];
+        let limits = [5.0, 8.0, 10.0, 5.5];
         for (slider, speed) in cue_sliders(d.cloth.max_speed_mps).iter().zip(limits) {
             slider.change(&mut d, speed);
         }
         assert_eq!(d.cue, CueKind::American);
         for cap in [4.25, 12.] {
             d.cloth.max_speed_mps = cap;
-            for (cue, speed) in CueKind::ALL.into_iter().zip(limits) {
+            for (cue, speed) in CueKind::PLAYABLE.into_iter().zip(limits) {
                 assert_eq!(d.cue_speeds_mps.limit(cue, cap), speed.min(cap));
             }
         }
@@ -1274,15 +1274,14 @@ mod tests {
         let original = read(&app);
         key(&mut app, KeyCode::F2);
         key(&mut app, KeyCode::KeyC);
-        assert_eq!(app.world().resource::<Settings>().cue(), CueKind::Snooker);
+        assert_eq!(app.world().resource::<Settings>().cue(), CueKind::American);
         key(&mut app, KeyCode::Escape);
-        assert_eq!(app.world().resource::<Settings>().cue(), CueKind::Chinese);
+        assert_eq!(app.world().resource::<Settings>().cue(), CueKind::Snooker);
         assert!(app.world().resource::<Controls>().engaged);
         key(&mut app, KeyCode::F2);
         click(&mut app, Action::Slide(0), -0.1);
         assert_eq!(read(&app), original);
         key(&mut app, KeyCode::ArrowRight);
-        key(&mut app, KeyCode::KeyC);
         {
             let mut settings = app.world_mut().resource_mut::<Settings>();
             PAGES[1][2].change(settings.draft.as_mut().unwrap(), 0.1);
@@ -1306,7 +1305,6 @@ mod tests {
         key(&mut app, KeyCode::ArrowRight); // Squirt remains independent
         key(&mut app, KeyCode::Tab);
         key(&mut app, KeyCode::ArrowLeft); // Selected snooker cue
-        key(&mut app, KeyCode::ArrowUp);
         key(&mut app, KeyCode::ArrowUp);
         key(&mut app, KeyCode::ArrowLeft); // Volume
         key(&mut app, KeyCode::ArrowUp);
@@ -1366,10 +1364,10 @@ mod tests {
         assert_eq!(saved.profile(), custom);
         assert!((saved.aim().strike_volume - 0.60).abs() < 1e-6);
         assert!((saved.speed_limit(12.) - 6.4).abs() < 1e-6);
-        saved.toggle_break();
+        saved.break_shortcut(false);
         assert_eq!(saved.profile(), CueKind::Break.default_profile());
         assert!((saved.speed_limit(12.) - 11.9).abs() < 1e-6);
-        saved.toggle_break();
+        saved.break_shortcut(false);
         assert_eq!(saved.profile(), custom);
         assert!((saved.aim().squirt_scale - 1.05).abs() < 1e-6);
         app.insert_resource(saved);
@@ -1410,14 +1408,14 @@ mod tests {
         let cloth = &app.world().resource::<Session>().setup().cloth;
         assert_eq!(cloth.rail_roll_loss_scale, 1.0);
         let mut reset = Settings::load(&path);
-        assert_eq!(reset.cue(), CueKind::Chinese);
+        assert_eq!(reset.cue(), CueKind::Snooker);
         assert_eq!(reset.aim().squirt_scale, 1.);
         assert_eq!(reset.side_spin_mode(), SideSpinMode::BridgePivot);
         assert_eq!(reset.lighting(), LightingQuality::Balanced);
-        reset.toggle_break();
+        reset.break_shortcut(false);
         assert_eq!(reset.speed_limit(12.), 12.);
         reset.cycle_cue();
-        assert_eq!(reset.profile(), CueKind::Snooker.default_profile());
+        assert_eq!(reset.cue(), CueKind::Jump);
         std::fs::remove_file(path.with_extension("player.ron")).unwrap();
     }
 }

@@ -36,6 +36,7 @@ impl Plugin for ScenePlugin {
             Update,
             (
                 crate::studio::finish_gallery,
+                surface::finish_duya,
                 // Flush spawns before interpolation and upload the same poses
                 // to the lights and fixture that the camera will see.
                 (

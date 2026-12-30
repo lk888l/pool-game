@@ -18,8 +18,24 @@ fn cue_review(
     if !review.full_size || !matches!(review.mode.as_str(), "cue-finish" | "benchcue") {
         return;
     }
+    // Compare the same playable designs across current and historical builds.
+    #[cfg(feature = "review-playable-cues")]
+    let cues = CueKind::PLAYABLE;
+    #[cfg(not(feature = "review-playable-cues"))]
+    let cues = [
+        CueKind::Snooker,
+        CueKind::American,
+        CueKind::Break,
+        CueKind::Jump,
+    ];
+    let select = |settings: &mut crate::settings::Settings, cue| {
+        #[cfg(feature = "review-playable-cues")]
+        settings.restore_cue(cue);
+        #[cfg(not(feature = "review-playable-cues"))]
+        settings.restore_cue(cue, false);
+    };
     if settings.cue() != CueKind::Break && matches!(review.stage, Stage::Load) {
-        settings.restore_cue(CueKind::Break, false);
+        select(&mut settings, CueKind::Break);
     }
     controls.yaw = WINDOW;
     controls.elevation = LOW;
@@ -44,11 +60,11 @@ fn cue_review(
     const ZOOM_STEPS: usize = 63;
     let per_cue = stills + if review.quick { 0 } else { 360 + ZOOM_STEPS };
     let i = review.snapshots;
-    if let Some(&kind) = CueKind::ALL.get(i / per_cue) {
+    if let Some(&kind) = cues.get(i / per_cue) {
         review.stage = Stage::Aim;
         let j = i % per_cue;
         if j == 0 {
-            settings.restore_cue(kind, false);
+            select(&mut settings, kind);
             frame(&mut commands, &review, format!("cue-{kind:?}-switch"));
         }
         if j < stills {
@@ -63,7 +79,7 @@ fn cue_review(
             }
         } else {
             // Keep only a strip inside the front shaft. Saving whole frames at
-            // one-degree intervals for all five cues would take over 14 GiB.
+            // one-degree intervals for every cue would take over 10 GiB.
             let step = j - stills;
             if step < 360 {
                 controls.yaw = (step as f32 - 180.).to_radians();
@@ -84,12 +100,12 @@ fn cue_review(
         // Exercise the real angle and stroke inputs after the sweep.
         review.stage = Stage::Backswing;
         controls.yaw = std::f32::consts::PI;
-        match i - CueKind::ALL.len() * per_cue {
+        match i - cues.len() * per_cue {
             0 => {
                 commands.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
                     std::time::Duration::from_millis(20),
                 ));
-                settings.restore_cue(CueKind::Snooker, false);
+                select(&mut settings, CueKind::Snooker);
                 keys.press(KeyB);
                 motion.delta.y = -400.;
             }

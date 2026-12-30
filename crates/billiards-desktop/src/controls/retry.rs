@@ -1,6 +1,6 @@
 //! A playable address needs the physical table as well as the player's
 //! uncorrected aim. A replay frame contains only the visible poses.
-use super::{Controls, CueAim, QuickBreak, Replay, Session, SessionPhase, Settings};
+use super::{Controls, CueAim, Replay, Session, SessionPhase, Settings};
 use crate::settings::CueKind;
 use bevy::prelude::*;
 use billiards_game::PracticeSnapshot;
@@ -14,7 +14,6 @@ struct Address {
     distance: f32,
     zoom: f32,
     cue: CueKind,
-    borrowed: bool,
 }
 
 #[derive(Resource, Default)]
@@ -43,7 +42,6 @@ impl Retry {
                 distance: controls.distance,
                 zoom: controls.zoom,
                 cue: settings.cue(),
-                borrowed: settings.quick_break == QuickBreak::Armed,
             };
             (generation, address)
         });
@@ -86,7 +84,7 @@ pub(super) fn restore(
         return;
     }
     settings.apply_to(&mut session);
-    settings.restore_cue(saved.cue, saved.borrowed);
+    settings.restore_cue(saved.cue);
     replay.on_rerack(session.generation());
     let mut observer = controls.observer.take();
     if let Some(view) = &mut observer {

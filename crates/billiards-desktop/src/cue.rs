@@ -135,7 +135,7 @@ impl CueFinish {
             base.reflectance = base.reflectance.min(0.34);
         }
         // A subtle directional sheen on maple lets every normal-mapped piece
-        // use the pipeline warmed by the brushed hardware on all five cues.
+        // use the pipeline warmed by the brushed hardware on all cues.
         if base.normal_map_texture.is_some() {
             base.anisotropy_strength = base.anisotropy_strength.max(0.12);
         }
@@ -516,7 +516,7 @@ pub fn spawn(
         ..default()
     });
     let mut finishes = HashMap::new();
-    for kind in CueKind::ALL {
+    for kind in CueKind::PLAYABLE {
         let cue = commands
             .spawn((
                 kind,
@@ -687,10 +687,7 @@ impl TipView<'_> {
                 clip.chalk_at(player.time),
                 clip.impact.shot.tip,
             )
-        } else if (self.controls.finish.is_some()
-            || self.session.phase() == billiards_game::SessionPhase::InMotion)
-            && let Some((impact, _)) = self.replay.latest()
-        {
+        } else if let Some(impact) = self.controls.live_impact(&self.session, &self.replay) {
             (impact.cue, self.chalk.face(impact.cue), impact.shot.tip)
         } else {
             let cue = self.settings.cue();
@@ -705,7 +702,7 @@ impl TipView<'_> {
     pub fn just_chalked(&self, now: f64) -> bool {
         self.controls
             .chalk_notice
-            .is_some_and(|(cue, until)| cue == self.settings.cue() && now < until)
+            .is_some_and(|(cue, until)| now < until && cue == self.current().0)
     }
 }
 

@@ -14,6 +14,8 @@ pub enum Finish {
     #[default]
     Q8,
     Kx11,
+    /// Static rail caps and pocket linings come with the cabinet.
+    Duya,
 }
 
 #[derive(Deserialize)]
@@ -25,6 +27,11 @@ pub struct Style {
     pub preview: String,
     pub cabinet: String,
     pub finish: Finish,
+    /// Override the shared gallery bake and contact points for a different base.
+    #[serde(default)]
+    pub rug_lightmap: Option<String>,
+    #[serde(default)]
+    feet_xz_m: Option<Vec<[f32; 2]>>,
 }
 
 #[derive(Deserialize)]
@@ -38,7 +45,7 @@ pub struct FloorShadow {
 pub struct TableSet {
     pub reference_m: [f32; 3],
     #[serde(default)]
-    pub feet_xz_m: Vec<[f32; 2]>,
+    feet_xz_m: Vec<[f32; 2]>,
     #[serde(default)]
     pub floor_shadow: Option<FloorShadow>,
     #[serde(default)]
@@ -59,6 +66,13 @@ impl TableSet {
 
     pub fn active(&self) -> &Style {
         &self.styles[self.active]
+    }
+
+    pub fn feet_xz_m(&self) -> &[[f32; 2]] {
+        self.active()
+            .feet_xz_m
+            .as_deref()
+            .unwrap_or(&self.feet_xz_m)
     }
 
     pub fn resolve(&self, preferred: Option<&str>) -> usize {
@@ -100,6 +114,8 @@ impl TableSet {
                 preview: String::new(),
                 cabinet: std::mem::take(&mut self.cabinet),
                 finish: Finish::Q8,
+                rug_lightmap: None,
+                feet_xz_m: None,
             });
         }
         let mut ids = BTreeSet::new();
@@ -107,19 +123,25 @@ impl TableSet {
             if style.id.trim().is_empty() || !ids.insert(&style.id) {
                 return Err(invalid("empty or duplicate table style ID"));
             }
+            if let Some(feet) = &style.feet_xz_m
+                && !feet.iter().flatten().all(|x| x.is_finite())
+            {
+                return Err(invalid("invalid style foot positions"));
+            }
         }
         if !ids.contains(&self.default_style) {
             return Err(invalid("default_style must refer to a listed style"));
         }
-        // A missing optional model should not prevent use of the other tables.
+        // An incomplete optional style should not prevent use of the other tables.
         self.styles.retain(|s| {
-            let file = root.join(&s.cabinet);
-            if file.is_file() {
-                true
-            } else {
-                eprintln!("Skipping missing cabinet {}", file.display());
-                false
+            for asset in std::iter::once(&s.cabinet).chain(&s.rug_lightmap) {
+                let file = root.join(asset);
+                if !file.is_file() {
+                    eprintln!("Skipping table style {}: missing {}", s.id, file.display());
+                    return false;
+                }
             }
+            true
         });
         if self.styles.is_empty() {
             return Err(io::Error::new(
@@ -174,15 +196,18 @@ mod tests {
         let catalog = TableCatalog::load(&path, &BTreeMap::new()).unwrap();
         let set = catalog.get(ID).unwrap();
         assert_eq!(set.reference_m, [2.54, 0.812, 1.27]);
-        assert_eq!(set.feet_xz_m.len(), 6);
+        assert_eq!(set.feet_xz_m().len(), 6);
+        assert!(set.active().rug_lightmap.is_none());
         assert_eq!(set.active().id, "kx11");
         assert_eq!(set.active().finish, Finish::Kx11);
         assert_eq!(set.active().cabinet, "models/kx11-cabinet.glb");
         let q8 = &set.styles()[set.resolve(Some("q8"))];
         assert_eq!(q8.finish, Finish::Q8);
         assert_eq!(q8.cabinet, "models/q8-cabinet.glb");
-        assert_ne!(q8.preview, set.active().preview);
+        assert!(q8.rug_lightmap.is_none());
+        let mut previews = BTreeSet::new();
         for style in set.styles() {
+            assert!(previews.insert(&style.preview));
             assert!(path.parent().unwrap().join(&style.preview).is_file());
             assert!(style.name.iter().all(|s| !s.is_empty()));
         }
@@ -206,10 +231,51 @@ mod tests {
         set.prepare(&root, Some("discontinued")).unwrap();
         assert_eq!(set.active().id, "kx11");
         assert_eq!(set.styles[set.resolve(Some("q8"))].finish, Finish::Q8);
-        set.styles[1].cabinet = "missing.glb".into();
+        // Test a missing default with Q8 as the only surviving choice.
+        for style in &mut set.styles {
+            if style.id != "q8" {
+                style.cabinet = "missing.glb".into();
+            }
+        }
         set.prepare(&root, Some("kx11")).unwrap();
         assert_eq!(set.active().finish, Finish::Q8);
         assert_eq!(set.styles.len(), 1);
+    }
+
+    #[test]
+    fn duya_is_a_saved_style_of_the_same_physical_table() {
+        let path = crate::bundled_file("table-visuals.ron");
+        let mut set = shipped();
+        set.prepare(path.parent().unwrap(), Some("duya")).unwrap();
+        assert_eq!(set.active().finish, Finish::Duya);
+        assert_eq!(set.active().cabinet, "models/duya-trim.glb");
+        assert_eq!(set.active().preview, "models/duya-preview.png");
+        assert_eq!(
+            set.active().rug_lightmap.as_deref(),
+            Some("models/duya-rug.png")
+        );
+        assert_eq!(set.feet_xz_m().len(), 8);
+        assert_eq!(set.styles[set.resolve(None)].id, "kx11");
+        assert!(set.styles.iter().any(|s| s.id == "q8"));
+    }
+
+    #[test]
+    fn an_incomplete_duya_install_keeps_the_default_and_its_shadows() {
+        let path = crate::bundled_file("table-visuals.ron");
+        for missing_model in [true, false] {
+            let mut set = shipped();
+            let duya = set.styles.iter_mut().find(|s| s.id == "duya").unwrap();
+            if missing_model {
+                duya.cabinet = "missing.glb".into();
+            } else {
+                duya.rug_lightmap = Some("missing.png".into());
+            }
+            set.prepare(path.parent().unwrap(), Some("duya")).unwrap();
+            assert_eq!(set.active().id, "kx11");
+            assert_eq!(set.feet_xz_m().len(), 6);
+            assert!(set.active().rug_lightmap.is_none());
+            assert!(set.styles.iter().any(|s| s.id == "q8"));
+        }
     }
 
     #[test]
@@ -226,6 +292,9 @@ mod tests {
         assert!(set.prepare(&root, None).is_err());
         let mut set = shipped();
         set.reference_m[0] = 0.;
+        assert!(set.prepare(&root, None).is_err());
+        let mut set = shipped();
+        set.styles[0].feet_xz_m = Some(vec![[f32::NAN, 0.]]);
         assert!(set.prepare(&root, None).is_err());
     }
 

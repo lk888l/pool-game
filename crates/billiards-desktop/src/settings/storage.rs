@@ -53,6 +53,8 @@ impl Preferences {
         };
         let mut prefs: Self = ron::de::from_bytes(&bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        // Retired cues keep their own tuning but cannot be equipped.
+        prefs.cue = prefs.cue.playable();
         // An old profile only has one gain. Derive its reference once, before
         // any edits, so moving the travel slider never changes shot power.
         if prefs.aim.natural_cps == 0. {

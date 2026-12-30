@@ -6,7 +6,6 @@ use super::texture;
 use crate::tables::Finish;
 
 pub struct Trim {
-    pub finish: Finish,
     pub rail: Handle<StandardMaterial>,
     pub hide: Handle<StandardMaterial>,
 }
@@ -16,23 +15,20 @@ impl Trim {
         finish: Finish,
         server: &AssetServer,
         materials: &mut Assets<StandardMaterial>,
-    ) -> Self {
+    ) -> Option<Self> {
         let mut rail = StandardMaterial {
-            normal_map_texture: Some(texture(server, "materials/timber-normal.ktx2", false)),
             uv_transform: Affine2::from_scale(Vec2::new(1.0 / 0.78, 1.0 / 0.18)),
             ..default()
         };
-        let hide_orm = texture(server, "materials/pocket-hide-orm.ktx2", false);
         let mut hide = StandardMaterial {
-            normal_map_texture: Some(texture(server, "materials/pocket-hide-normal.ktx2", false)),
-            metallic_roughness_texture: Some(hide_orm.clone()),
-            occlusion_texture: Some(hide_orm),
             perceptual_roughness: 1.0,
             clearcoat_perceptual_roughness: 0.36,
             uv_transform: Affine2::from_scale(Vec2::splat(1.0 / 0.078)),
             ..default()
         };
         match finish {
+            // The GLB supplies both materials along with the meshes.
+            Finish::Duya => return None,
             Finish::Kx11 => {
                 rail.base_color = Color::srgb_u8(26, 28, 36);
                 rail.perceptual_roughness = 0.31;
@@ -60,10 +56,14 @@ impl Trim {
                 hide.clearcoat = 0.08;
             }
         }
-        Self {
-            finish,
+        rail.normal_map_texture = Some(texture(server, "materials/timber-normal.ktx2", false));
+        let hide_orm = texture(server, "materials/pocket-hide-orm.ktx2", false);
+        hide.normal_map_texture = Some(texture(server, "materials/pocket-hide-normal.ktx2", false));
+        hide.metallic_roughness_texture = Some(hide_orm.clone());
+        hide.occlusion_texture = Some(hide_orm);
+        Some(Self {
             rail: materials.add(rail),
             hide: materials.add(hide),
-        }
+        })
     }
 }

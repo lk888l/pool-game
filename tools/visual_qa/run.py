@@ -40,7 +40,7 @@ CLIPS = {
 }
 FREE_VIEWS = ("opening", "half", "zoom", "move", "pocket", "drag", "return", "shuffle")
 RACK_VIEWS = ("nine", "six", "four", "eight", "cue", "draw", "observe", "settings",
-              "detail", "scatter", "template", "settled",
+              "detail", "scatter", "template", "settled", "next-cue",
               "template-nine", "template-six", "no-template-four")
 SPIN_VIEWS = ("center", "high-right", "locked", "low-left", "limit", "backswing", "strike", "settings", "help")
 ORBIT_VIEWS = (
@@ -159,8 +159,11 @@ def prepare(source, work, binary="billiards-visual-review", *, vsync=False):
         manifest.write(f'\n[[bin]]\nname="{binary}"\npath="src/review.rs"\n')
         # The comparative view and timing passes also build pre-spin versions.
         manifest.write('\n[features]\nreview-spin=[]\nreview-replay=[]\nreview-racks=[]\nreview-snakes=[]\nreview-stroke=[]\nreview-delivery=[]\nreview-profiles=[]\nreview-flight=[]\nreview-clearance=[]\n')
-        manifest.write('review-sampled=[]\nreview-flex=[]\nreview-orbit=[]\n')
+        manifest.write('review-sampled=[]\nreview-flex=[]\nreview-orbit=[]\nreview-playable-cues=[]\n')
         features = []
+        settings = desktop / "src/settings.rs"
+        if settings.is_file() and 'pub const PLAYABLE:' in settings.read_text(encoding="utf-8"):
+            features.append("review-playable-cues")
         if (desktop / "src/controls/observer.rs").is_file():
             features.append("review-orbit")
         if (desktop / "src/strike_audio/mixer.rs").is_file():

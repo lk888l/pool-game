@@ -59,10 +59,8 @@ fn finish(
         && roots
             .iter()
             .all(|root| server.is_loaded_with_dependencies(root.id()))
-        && maps
-            .iter()
-            .next()
-            .is_some_and(|map| server.is_loaded(map.image.id()));
+        && !maps.is_empty()
+        && maps.iter().all(|map| server.is_loaded(map.image.id()));
     state.frames = if loaded { state.frames + 1 } else { 0 };
     if state.frames < 4 {
         if !state.timed_out {

@@ -156,7 +156,7 @@ fn observing_blocks_strokes_and_consumes_the_entire_exit_press() {
         assert!(p.controls().withdrawal().is_none() && !p.controls().adjusting_tip());
         assert!(p.controls().placement.is_none() && p.controls().last_shot.is_none());
         assert_eq!(p.ball("1"), ball);
-        assert_eq!(p.app.world().resource::<Settings>().cue(), CueKind::Chinese);
+        assert_eq!(p.app.world().resource::<Settings>().cue(), CueKind::Snooker);
     }
     p.frame(&[KeyS, ShiftLeft, KeyT], false, Vec2::Y * 300.);
     assert!(p.controls().observer.is_none());

@@ -666,6 +666,8 @@ fn rack_review(
                 motion.delta.x = -4.;
             }
             assert!(controls.observer.is_some() && session.phase() == SessionPhase::InMotion);
+            #[cfg(feature = "review-playable-cues")]
+            assert_eq!(settings.cue(), CueKind::Snooker);
             if i == 46 {
                 capture("observe");
             }
@@ -692,19 +694,30 @@ fn rack_review(
         }
         51 => {
             assert!(controls.observer.is_none() && controls.yaw == 0.);
-            assert_eq!(settings.cue(), CueKind::Chinese);
+            assert_eq!(settings.cue(), CueKind::default());
+            // Keep the template close-up, then check the normal aiming view.
+            #[cfg(feature = "review-playable-cues")]
+            {
+                let focus = controls.cue_origin(&session, &sim);
+                if controls.live_camera(focus) != controls.camera(focus) {
+                    return;
+                }
+            }
+            capture("next-cue");
+        }
+        52 => {
             commands.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
                 std::time::Duration::from_millis(80),
             ));
             keys.press(KeyO);
         }
-        52..=66 => {
+        53..=67 => {
             let (key, name) = [
                 (Digit9, "template-nine"),
                 (Digit6, "template-six"),
                 (Digit4, "no-template-four"),
-            ][(i - 52) / 5];
-            match (i - 52) % 5 {
+            ][(i - 53) / 5];
+            match (i - 53) % 5 {
                 0 => keys.press(key),
                 1 => keys.press(KeyO),
                 2 => {
@@ -734,16 +747,16 @@ fn rack_review(
             }
         }
         #[cfg(feature = "review-snakes")]
-        67 => keys.press(KeyP),
+        68 => keys.press(KeyP),
         #[cfg(feature = "review-snakes")]
-        68..=73 => {
-            let (rack, name) = if i < 71 {
+        69..=74 => {
+            let (rack, name) = if i < 72 {
                 (Rack::SnakeHorizontal, "snake-horizontal")
             } else {
                 (Rack::SnakeVertical, "snake-vertical")
             };
             assert!(controls.overhead() && controls.practice_racks);
-            match (i - 68) % 3 {
+            match (i - 69) % 3 {
                 0 => {
                     let (_, rect) = menu.iter().find(|(b, _)| b.0 == rack).unwrap();
                     window.set_cursor_position(Some(rect.translation));
@@ -1517,6 +1530,7 @@ fn input(
             review.snapshots += 1;
         }
         for (time, key) in [
+            #[cfg(not(feature = "review-playable-cues"))]
             (21.65, KeyCode::KeyC),
             (22.75, KeyCode::KeyC),
             (23.75, KeyCode::KeyC),
@@ -2180,7 +2194,7 @@ fn review_view(
         Some((Vec3::new(-0.32, 1.62, 2.4), Vec3::new(-0.32, 1.62, 0.)))
     } else if review.mode == "racks" {
         let table = &session.setup().table;
-        let rows = if review.snapshots >= 58 { 1. } else { 2. };
+        let rows = if review.snapshots >= 59 { 1. } else { 2. };
         let center = Vec3::new(
             table.length_m * 0.25 + 3.0_f32.sqrt() * rows * table.ball_radius_m,
             table.height_m,
@@ -2192,7 +2206,7 @@ fn review_view(
                 center + Vec3::new(-0.34, 0.24, 0.09),
                 center + Vec3::Y * 0.025,
             )),
-            49..=67 => Some((center + Vec3::new(-0.001, 0.38, 0.), center)),
+            49..=51 | 53..=68 => Some((center + Vec3::new(-0.001, 0.38, 0.), center)),
             _ => None,
         }
     } else if review.mode == "contact"

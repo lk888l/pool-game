@@ -6,7 +6,7 @@
             (
                 id: "kx11",
                 name: ("康溪盛世 KX-11 烈焰", "Kangxi KX-11 Flame"),
-                description: ("红黑卷纹桌裙  ·  黑色木沿  ·  黄铜挂件", "Red scrollwork  ·  Black rails  ·  Brass fittings"),
+                description: ("红黑卷纹桌裙  ·  黑色木沿  ·  黄铜挂件", "Red scrolls · Black rails · Brass"),
                 cabinet: "models/kx11-cabinet.glb",
                 finish: Kx11,
                 preview: "models/kx11-preview.png",
@@ -14,10 +14,30 @@
             (
                 id: "q8",
                 name: ("乔氏 Q8 金腿", "JOY Q8 Gold"),
-                description: ("深红木沿  ·  香槟金饰条  ·  切面金腿", "Mahogany rails  ·  Champagne trim  ·  Gold legs"),
+                description: ("深红木沿  ·  香槟金饰条  ·  切面金腿", "Mahogany · Champagne · Gold legs"),
                 cabinet: "models/q8-cabinet.glb",
                 finish: Q8,
                 preview: "models/q8-preview.png",
+            ),
+            (
+                id: "duya",
+                name: ("独牙", "DUYA"),
+                description: ("红黑钢架  ·  碳纤维饰条  ·  黑色牛皮口", "Red steel · Carbon · Black leather"),
+                cabinet: "models/duya-trim.glb",
+                finish: Duya,
+                preview: "models/duya-preview.png",
+                // The steel frame rests on eight pads instead of the six stock legs.
+                rug_lightmap: Some("models/duya-rug.png"),
+                feet_xz_m: Some([
+                    (-1.070, -0.433),
+                    (-0.520, -0.247),
+                    (0.517, -0.247),
+                    (1.055, -0.441),
+                    (-1.070, 0.433),
+                    (-0.520, 0.247),
+                    (0.517, 0.247),
+                    (1.055, 0.441),
+                ]),
             ),
         ],
         // Playing length, cloth height, playing width in metres (world X/Y/Z).

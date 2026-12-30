@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     panel::table_picker::{Choice, Picker},
     restart::{RestartFailed, RestartGame},
-    tables::{Finish, TableCatalog},
+    tables::{Finish, TableCatalog, TableSet},
 };
 use std::{
     fs,
@@ -34,13 +34,12 @@ fn profile(name: &str, initial: &str) -> PathBuf {
     path
 }
 
+fn table_set(app: &App) -> &TableSet {
+    app.world().resource::<TableCatalog>().get(ID).unwrap()
+}
+
 fn active(app: &App) -> Finish {
-    app.world()
-        .resource::<TableCatalog>()
-        .get(ID)
-        .unwrap()
-        .active()
-        .finish
+    table_set(app).active().finish
 }
 
 fn is_open(app: &App) -> bool {
@@ -143,7 +142,7 @@ fn restart_is_requested_once_after_save_and_launch_failure_is_recoverable() {
     assert_eq!(app.world().resource::<Restarts>().0, 1);
     assert_eq!(active(&app), Finish::Kx11);
     assert_eq!(active(&start(&path)), Finish::Q8);
-    assert_eq!(Settings::load(&path).cue(), CueKind::Snooker);
+    assert_eq!(Settings::load(&path).cue(), CueKind::American);
     app.world_mut().trigger(RestartFailed);
     assert!(is_open(&app));
     key(&mut app, KeyCode::F2);
@@ -183,6 +182,9 @@ fn missing_save_directory_can_be_fixed_and_retried_without_losing_the_selection(
     let path = dir.join("custom.ron");
     let mut app = start(&path);
     assert_eq!(active(&app), Finish::Kx11);
+    // Left from the first card wraps to the last installed style.
+    let expected = table_set(&app).styles().last().unwrap().id.clone();
+    assert_ne!(expected, "kx11");
     for k in [
         KeyCode::F2,
         KeyCode::KeyT,
@@ -199,9 +201,37 @@ fn missing_save_directory_can_be_fixed_and_retried_without_losing_the_selection(
     assert!(!is_open(&app));
     assert!(!app.world().resource::<Settings>().save_failed);
     assert_eq!(app.world().resource::<Restarts>().0, 1);
-    assert_eq!(active(&start(&path)), Finish::Q8);
+    assert_eq!(Settings::load(&path).table_styles()[ID], expected);
+    assert_eq!(table_set(&start(&path)).active().id, expected);
     fs::remove_file(path.with_extension("player.ron")).unwrap();
     fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn duya_can_be_selected_reloaded_and_reset_without_changing_the_cue() {
+    let path = profile("duya", "(cue: Break)");
+    let mut app = start(&path);
+    for k in [
+        KeyCode::F2,
+        KeyCode::KeyT,
+        KeyCode::ArrowRight,
+        KeyCode::ArrowRight,
+        KeyCode::Enter,
+    ] {
+        key(&mut app, k);
+    }
+    assert_eq!(app.world().resource::<Restarts>().0, 1);
+    assert_eq!(Settings::load(&path).table_styles()[ID], "duya");
+    let mut reopened = start(&path);
+    assert_eq!(active(&reopened), Finish::Duya);
+    for k in [KeyCode::F2, KeyCode::KeyT, KeyCode::Home, KeyCode::F2] {
+        key(&mut reopened, k);
+    }
+    assert_eq!(reopened.world().resource::<Restarts>().0, 0);
+    assert_eq!(active(&reopened), Finish::Duya);
+    assert_eq!(active(&start(&path)), Finish::Kx11);
+    assert_eq!(Settings::load(&path).cue(), CueKind::Break);
+    fs::remove_file(path.with_extension("player.ron")).unwrap();
 }
 
 #[test]

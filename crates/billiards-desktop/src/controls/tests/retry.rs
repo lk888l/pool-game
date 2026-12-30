@@ -88,7 +88,6 @@ fn retry_brings_back_the_edited_nine_ball_rack_and_the_borrowed_break_cue() {
         assert_eq!(world.resource::<Session>().rack_template(), None);
         assert_eq!(layout(&p), original);
         assert!(!p.controls().overview && p.cue_pose().is_some());
-        assert!(world.resource::<Settings>().quick_break == QuickBreak::Armed);
         assert_eq!(world.resource::<Settings>().cue(), CueKind::Break);
         assert!(world.resource::<Messages<CueImpact>>().is_empty());
     }
@@ -96,7 +95,7 @@ fn retry_brings_back_the_edited_nine_ball_rack_and_the_borrowed_break_cue() {
     p.frame(&[], false, Vec2::ZERO);
     p.settle();
     p.frame(&[], false, Vec2::ZERO);
-    assert_eq!(p.app.world().resource::<Settings>().cue(), CueKind::Chinese);
+    assert_eq!(p.app.world().resource::<Settings>().cue(), CueKind::Snooker);
 }
 
 #[test]
@@ -155,7 +154,7 @@ fn retry_uses_only_the_last_completed_shot_and_never_queues_while_busy() {
 #[test]
 fn retry_recomputes_rail_clearance_without_overwriting_the_requested_low_tip() {
     let mut p = Player::position_play();
-    p.load_profile("(cue_speeds_mps: {Chinese: 0.35})");
+    p.load_profile("(cue_speeds_mps: {Snooker: 0.35})");
     let world = p.app.world_mut();
     let table = &world.resource::<Session>().setup().table;
     let rail = Point::new(table.ball_radius_m - 0.5 * table.length_m, 0.);
@@ -179,7 +178,7 @@ fn retry_respects_the_new_rack_before_tick_one_and_keeps_it_after_a_cancelled_sh
     use std::time::Duration;
 
     let mut p = Player::new();
-    p.load_profile("(cue_speeds_mps: {Chinese: 0.25})");
+    p.load_profile("(cue_speeds_mps: {Snooker: 0.25})");
     p.overview();
     p.app.insert_resource(ManualDuration(Duration::ZERO));
     p.key(Digit6);

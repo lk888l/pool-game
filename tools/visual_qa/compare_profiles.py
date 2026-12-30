@@ -46,7 +46,7 @@ def contact(rows, group, take):
     row = rows[take]
     shaft = group == GROUPS[0]
     canvas, draw = page("固定中皮头，比较杆身" if shaft else "固定 6 硬 4 弹，比较皮头",
-                        "中式小头 10.5 mm    /    499 ct/s    /    中心击球")
+                        "斯诺克小头 9.5 mm    /    499 ct/s    /    中心击球")
     label(draw, (50, 185), f"{ratio(row)}     ·     {TIPS[row['tip']]}", 35, MINT, True)
     label(draw, (1046, 185), "触球慢放  0.25×     击球声原速", 23, MUTED, anchor="rm")
     for y, name, field, unit, precision in [

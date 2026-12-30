@@ -218,7 +218,7 @@ pub struct Replay {
 fn record(
     session: Res<Session>,
     sim: Res<SimState>,
-    settings: Res<Settings>,
+    mut settings: ResMut<Settings>,
     mut chalk: ResMut<Chalk>,
     mut replay: ResMut<Replay>,
     (mut impacts, mut sounds): (MessageWriter<CueImpact>, MessageWriter<TableImpact>),
@@ -260,6 +260,7 @@ fn record(
                 OrbitCamera::address(anchor, shot.direction.z.atan2(shot.direction.x)),
             )
         };
+        settings.on_strike(impact.cue);
         if !replaying {
             impacts.write(impact);
         }

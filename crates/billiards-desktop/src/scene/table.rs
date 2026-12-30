@@ -34,7 +34,14 @@ pub(super) fn update_table(
     let skin = catalog.get(&table.id);
     let finish = skin.map(|set| set.active().finish).unwrap_or_default();
     let trim = Trim::new(finish, &server, &mut materials);
-    surface::build_surface(&mut commands, &mut assets, parent, table, &trim);
+    surface::build_surface(
+        &mut commands,
+        &mut assets,
+        parent,
+        table,
+        finish,
+        trim.as_ref(),
+    );
     if let Some(skin) = skin {
         let scale = Vec3::new(table.length_m, table.height_m, table.width_m)
             / Vec3::from_array(skin.reference_m);
@@ -66,7 +73,7 @@ pub(super) fn update_table(
                 NotShadowCaster,
             ));
         }
-        for &[x, z] in &skin.feet_xz_m {
+        for &[x, z] in skin.feet_xz_m() {
             commands.spawn((
                 ChildOf(parent),
                 patches.patch(),
@@ -77,8 +84,8 @@ pub(super) fn update_table(
                 )),
             ));
         }
-    } else {
-        generic_stand(&mut commands, &mut assets.meshes, &trim, parent, table);
+    } else if let Some(trim) = &trim {
+        generic_stand(&mut commands, &mut assets.meshes, trim, parent, table);
     }
     *loaded = Some((table.id.clone(), parent));
 }

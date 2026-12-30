@@ -81,7 +81,7 @@ fn manual_and_test_shots_use_the_shown_axis_and_keep_squirt_relative_to_it() {
         p.frame(&[KeyE], false, Vec2::X * 160.);
         p.frame(&[], false, Vec2::ZERO);
         let dir = shaft(&p).xz().normalize();
-        assert!((dir.y.atan2(dir.x).to_degrees() - 4.3616).abs() < 0.001);
+        assert!((dir.y.atan2(dir.x).to_degrees() - 4.2581).abs() < 0.001);
         if overhead {
             p.overview();
         }
@@ -142,7 +142,7 @@ fn full_side_spin_is_mirrored_at_half_a_metre_in_both_modes() {
     for speed in [1., 2., 4.5] {
         for mode in [BridgePivot, Parallel] {
             p.load_profile(&format!(
-                "(cue_speeds_mps: {{Chinese: {speed:?}}}, aim: (side_spin_mode: {mode:?}))"
+                "(cue_speeds_mps: {{Snooker: {speed:?}}}, aim: (side_spin_mode: {mode:?}))"
             ));
             let [left, right] = [-1., 1.].map(|sign| {
                 p.reset_layout();

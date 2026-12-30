@@ -1,4 +1,4 @@
-//! Full-window presentation of the table picker. Only the two visible
+//! Full-window presentation of the table picker. Only the visible
 //! previews are requested from the asset server.
 use bevy::{prelude::*, text::FontWeight, ui::RelativeCursorPosition};
 use billiards_game::Session;
@@ -9,6 +9,8 @@ use crate::{
     panel::{Action, BASE, GOLD, MINT, MUTED, PAPER},
     tables::{Style, TableCatalog, TableSet},
 };
+
+const CARDS_PER_PAGE: usize = 3;
 
 #[derive(Component)]
 pub struct Screen;
@@ -77,7 +79,7 @@ pub fn display(
             })
             .with_children(|p| {
                 header(p, &lang, &size, set.styles().len());
-                preview_pair(p, &lang, &server, set, index);
+                previews(p, &lang, &server, set, index);
                 let (message, color) = status(&lang, picker.error, changed);
                 label(p, &lang, message, 17., color);
                 footer(p, &lang, changed);
@@ -96,7 +98,7 @@ fn header(p: &mut ChildSpawnerCommands, lang: &Language, size: &str, count: usiz
         );
         label(header, lang, size, 17., MUTED);
         spacer(header);
-        if count > 2 {
+        if count > CARDS_PER_PAGE {
             button(
                 header,
                 lang,
@@ -116,7 +118,7 @@ fn header(p: &mut ChildSpawnerCommands, lang: &Language, size: &str, count: usiz
     });
 }
 
-fn preview_pair(
+fn previews(
     p: &mut ChildSpawnerCommands,
     lang: &Language,
     server: &AssetServer,
@@ -124,14 +126,16 @@ fn preview_pair(
     index: usize,
 ) {
     let styles = set.styles();
-    // For an odd number of styles the last page includes the previous card.
-    let first = (index / 2 * 2).min(styles.len() - 2);
+    // Keep the last page full, including when only two styles are installed.
+    let count = styles.len().min(CARDS_PER_PAGE);
+    let first = (index / count * count).min(styles.len() - count);
     p.spawn(Node {
         column_gap: px(24),
+        align_items: AlignItems::Stretch,
         ..row()
     })
     .with_children(|cards| {
-        for (i, style) in styles.iter().enumerate().skip(first).take(2) {
+        for (i, style) in styles.iter().enumerate().skip(first).take(count) {
             card(
                 cards,
                 lang,
@@ -274,7 +278,9 @@ fn card(
         Action::Table(Choice::Select(index)),
         RelativeCursorPosition::default(),
         Node {
-            width: px(566),
+            flex_basis: px(0),
+            flex_grow: 1.,
+            min_width: px(0),
             flex_direction: FlexDirection::Column,
             border: UiRect::all(px(3)),
             border_radius: BorderRadius::all(px(12)),
@@ -289,60 +295,56 @@ fn card(
         card.spawn((
             ImageNode::new(server.load(style.preview.clone())),
             Node {
-                width: px(560),
-                height: px(315),
+                width: percent(100),
+                aspect_ratio: Some(16. / 9.),
                 border_radius: BorderRadius::top(px(9)),
                 ..default()
             },
         ));
         card.spawn(Node {
-            padding: UiRect::axes(px(22), px(20)),
-            ..row()
+            padding: UiRect::axes(px(18), px(20)),
+            flex_direction: FlexDirection::Column,
+            row_gap: px(6),
+            ..default()
         })
         .with_children(|caption| {
-            caption
-                .spawn(Node {
-                    flex_direction: FlexDirection::Column,
-                    row_gap: px(6),
-                    ..default()
-                })
-                .with_children(|text| {
-                    label(
-                        text,
-                        lang,
-                        &style.name[locale],
-                        24.,
-                        if selected { MINT } else { PAPER },
-                    );
-                    label(text, lang, &style.description[locale], 16., MUTED);
-                });
-            spacer(caption);
-            caption
-                .spawn((
-                    Node {
-                        width: px(24),
-                        height: px(24),
-                        border: UiRect::all(px(2)),
-                        border_radius: BorderRadius::MAX,
-                        align_items: AlignItems::Center,
-                        justify_content: JustifyContent::Center,
-                        ..default()
-                    },
-                    BorderColor::all(if selected { MINT } else { MUTED }),
-                ))
-                .with_children(|ring| {
-                    if selected {
-                        ring.spawn((
-                            Node {
-                                width: px(12),
-                                height: px(12),
-                                border_radius: BorderRadius::MAX,
-                                ..default()
-                            },
-                            BackgroundColor(MINT),
-                        ));
-                    }
-                });
+            caption.spawn(row()).with_children(|title| {
+                label(
+                    title,
+                    lang,
+                    &style.name[locale],
+                    24.,
+                    if selected { MINT } else { PAPER },
+                );
+                spacer(title);
+                title
+                    .spawn((
+                        Node {
+                            width: px(24),
+                            height: px(24),
+                            border: UiRect::all(px(2)),
+                            border_radius: BorderRadius::MAX,
+                            align_items: AlignItems::Center,
+                            justify_content: JustifyContent::Center,
+                            ..default()
+                        },
+                        BorderColor::all(if selected { MINT } else { MUTED }),
+                    ))
+                    .with_children(|ring| {
+                        if selected {
+                            ring.spawn((
+                                Node {
+                                    width: px(12),
+                                    height: px(12),
+                                    border_radius: BorderRadius::MAX,
+                                    ..default()
+                                },
+                                BackgroundColor(MINT),
+                            ));
+                        }
+                    });
+            });
+            label(caption, lang, &style.description[locale], 16., MUTED);
         });
         if active {
             card.spawn((

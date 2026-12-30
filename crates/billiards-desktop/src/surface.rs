@@ -1,3 +1,5 @@
+mod duya;
+pub use duya::finish_duya;
 mod finish;
 pub use finish::Trim;
 mod pockets;
@@ -57,14 +59,18 @@ pub fn tiled_texture(
         .load_builder()
         .with_settings(move |s: &mut ImageLoaderSettings| {
             s.is_srgb = srgb;
-            s.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-                address_mode_u: ImageAddressMode::Repeat,
-                address_mode_v: ImageAddressMode::Repeat,
-                anisotropy_clamp: filter,
-                ..ImageSamplerDescriptor::linear()
-            });
+            s.sampler = tiled_sampler(filter);
         })
         .load(path)
+}
+
+fn tiled_sampler(anisotropy_clamp: u16) -> ImageSampler {
+    ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        anisotropy_clamp,
+        ..ImageSamplerDescriptor::linear()
+    })
 }
 
 fn finish(rgb: [u8; 3], roughness: f32, metallic: f32) -> StandardMaterial {
@@ -390,7 +396,12 @@ impl Surface {
         let mut s = Self::default();
         s.bed(&geo.bed_outline, table.height_m);
         for rail in &geo.rails {
-            s.rail(rail, table.height_m, table.ball_radius_m);
+            s.rail(
+                rail,
+                table.height_m,
+                table.ball_radius_m,
+                finish != Some(Finish::Duya),
+            );
         }
         for (i, pocket) in geo.pockets.iter().enumerate() {
             let prev = (i + geo.rails.len() - 1) % geo.rails.len();
@@ -408,7 +419,7 @@ impl Surface {
         self.cloth.band(&top, &lower, |a, b| Vec3::Y.cross(b - a));
     }
 
-    fn rail(&mut self, rail: &RailProfile, bed: f32, ball_radius: f32) {
+    fn rail(&mut self, rail: &RailProfile, bed: f32, ball_radius: f32, include_wood: bool) {
         let top = RailTop::new(rail, bed);
         let [start, end] = top.seam;
         let (axis, outward) = (top.axis, top.outward);
@@ -495,6 +506,9 @@ impl Surface {
             self.cushion.band(&edge, &cut, |_, _| facing);
         }
 
+        if !include_wood {
+            return;
+        }
         // The outside moulding hangs from the deck and meets the cabinet
         // at the same height even when the playing surface moves up.
         let rail_point = |origin: Vec3, distance: f32, drop: f32| {
@@ -676,6 +690,13 @@ impl Surface {
         let [hem, crest] = PocketPath::lining_heights(ball_radius);
         let panel = |y, jaw| rolled_arc(path.lining_radius(y) - radius, y, jaw);
         let back = rolled_arc(path.lining_radius(hem) - radius + 0.0007, hem, binding);
+        if let Some(finish) = finish {
+            // The nets hang from the same rim even with imported pocket liners.
+            self.pocket_hardware(path, pocket, bed, &back);
+            if finish == Finish::Duya {
+                return;
+            }
+        }
         let turn = hide_top - crest;
         let top = rolled_arc(0.008, hide_top, crown);
         // Carry the actual impact surface up to a tight rolled lip. The
@@ -781,7 +802,7 @@ impl Surface {
 
         if let Some(finish) = finish {
             let (fold, bottom) = self.skirt(&path, bed, &shoulder, finish);
-            self.pocket_hardware(path, pocket, bed, &back, &fold, &bottom);
+            self.close_skirt(&path, bed, &back, &fold, &bottom);
         }
     }
 }
@@ -821,7 +842,8 @@ pub fn build_surface(
     assets: &mut SurfaceAssets,
     parent: Entity,
     table: &TableSpec,
-    trim: &Trim,
+    finish: Finish,
+    trim: Option<&Trim>,
 ) {
     let SurfaceAssets {
         meshes,
@@ -833,18 +855,11 @@ pub fn build_surface(
     commands
         .entity(parent)
         .insert(crate::table_light::Openings::new(&geo, table));
-    let mut s = Surface::deck(table, &geo, Some(trim.finish));
+    let mut s = Surface::deck(table, &geo, Some(finish));
     for rail in &geo.rails {
         s.cushion_ao(rail, &geo.bed_outline, table.height_m);
     }
     let height = rail_height(table.ball_radius_m);
-    let crown = table.height_m + height;
-    let [_, lip] = PocketPath::lining_heights(table.ball_radius_m);
-    s.lining.shade_well(
-        crown - HIDE_RECESS,
-        table.height_m + lip,
-        crown - LINING_DROP,
-    );
     // Only the narrow roll catches full light. The underside picks up light
     // from the cloth until the gap closes at the foot of the cushion.
     s.cushion.shade_by_height(|y| {
@@ -855,6 +870,13 @@ pub fn build_surface(
         let shade = 0.18 + 0.42 * underside * clearance;
         shade.lerp(1., roll)
     });
+    let mut cord = cotton();
+    let collar = if finish == Finish::Duya {
+        cord.base_color = Color::srgb_u8(40, 42, 46);
+        &palette.steel
+    } else {
+        &palette.collar
+    };
     for (path, net, distant) in s.nets {
         let far = meshes.add(distant.finish());
         let net = pockets::Net::new(
@@ -865,7 +887,7 @@ pub fn build_surface(
             contacts,
         );
         let material = nets.add(ExtendedMaterial {
-            base: cotton(),
+            base: cord.clone(),
             extension: NetExtension {
                 contacts: net.contacts.clone(),
             },
@@ -881,7 +903,7 @@ pub fn build_surface(
     }
     for (tubes, material, name) in [
         (s.steel, &palette.steel, "Blackened twin return wires"),
-        (s.collar, &palette.collar, "Pocket irons and brass collars"),
+        (s.collar, collar, "Pocket irons and collars"),
     ] {
         commands.spawn((
             Name::new(name),
@@ -907,6 +929,30 @@ pub fn build_surface(
         Mesh3d(meshes.add(s.cushion.finish())),
         MeshMaterial3d(palette.cushion.clone()),
     ));
+    // Only the three surfaces used for GT7 coverage must remain unindexed.
+    let indexed = |geometry: SurfaceMesh| {
+        geometry
+            .finish()
+            .with_merge_duplicate_vertices()
+            .expect("unindexed surface triangles")
+    };
+    commands.spawn((
+        Name::new("Cushion contact occlusion"),
+        ChildOf(parent),
+        Mesh3d(meshes.add(indexed(s.cushion_ao))),
+        MeshMaterial3d(palette.cushion_ao.clone()),
+        NotShadowCaster,
+    ));
+    let Some(trim) = trim else {
+        return;
+    };
+    let crown = table.height_m + height;
+    let [_, lip] = PocketPath::lining_heights(table.ball_radius_m);
+    s.lining.shade_well(
+        crown - HIDE_RECESS,
+        table.height_m + lip,
+        crown - LINING_DROP,
+    );
     // Only the milled rail receives the table grade, even if a stand shares the finish.
     commands.spawn((
         Name::new("Milled timber rails"),
@@ -924,22 +970,11 @@ pub fn build_surface(
         (s.sights, &palette.brass, "Rail sights"),
         (s.thread, &palette.thread, "Saddle stitching"),
         (s.brass, &palette.brass, "Rail pinstripe"),
-        (
-            s.cushion_ao,
-            &palette.cushion_ao,
-            "Cushion contact occlusion",
-        ),
     ] {
-        // Index identical attributes once. The three graded meshes above
-        // remain unindexed for the GT7 coverage pass.
-        let mesh = geometry
-            .finish()
-            .with_merge_duplicate_vertices()
-            .expect("unindexed surface triangles");
         commands.spawn((
             Name::new(name),
             ChildOf(parent),
-            Mesh3d(meshes.add(mesh)),
+            Mesh3d(meshes.add(indexed(geometry))),
             MeshMaterial3d(material.clone()),
             NotShadowCaster,
         ));
@@ -956,7 +991,7 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn both_table_finishes_keep_the_playing_surface_and_six_pockets_identical() {
+    fn all_table_finishes_keep_the_playing_surface_and_six_pockets_identical() {
         let table: TableSpec =
             ron::from_str(include_str!("../../../assets/tables/chinese-nine-foot.ron")).unwrap();
         let geo = table.geometry();
@@ -973,6 +1008,22 @@ mod tests {
             assert!(a.triangles().eq(b.triangles()));
         }
         assert_eq!((kx.nets.len(), q8.nets.len()), (6, 6));
+        let duya = Surface::deck(&table, &geo, Some(Finish::Duya));
+        assert_eq!(duya.nets.len(), 6);
+        assert!(duya.cloth.triangles().eq(kx.cloth.triangles()));
+        assert!(duya.cushion.triangles().eq(kx.cushion.triangles()));
+        for mesh in [
+            &duya.wood,
+            &duya.sights,
+            &duya.brass,
+            &duya.hide,
+            &duya.lining,
+            &duya.stitches,
+            &duya.thread,
+            &duya.stamp,
+        ] {
+            assert!(mesh.triangles().next().is_none());
+        }
         assert!(kx.stamp.triangles().count() > 0);
         assert!(q8.stamp.triangles().count() > 0);
         assert!(!kx.stamp.triangles().eq(q8.stamp.triangles()));
@@ -1045,7 +1096,7 @@ mod tests {
             ron::from_str(include_str!("../../../assets/tables/chinese-nine-foot.ron")).unwrap();
         let mut surface = Surface::default();
         for rail in &table.geometry().rails {
-            surface.rail(rail, table.height_m, table.ball_radius_m);
+            surface.rail(rail, table.height_m, table.ball_radius_m, true);
         }
         let wood = surface.wood.finish();
         let Some(VertexAttributeValues::Float32x3(positions)) =
@@ -1080,7 +1131,7 @@ mod tests {
         let radius = table.ball_radius_m;
         for rail in table.geometry().rails {
             let mut surface = Surface::default();
-            surface.rail(&rail, table.height_m, radius);
+            surface.rail(&rail, table.height_m, radius, true);
             let mesh = surface.cushion.finish();
             let vertices = mesh
                 .attribute(Mesh::ATTRIBUTE_POSITION)
@@ -1110,7 +1161,7 @@ mod tests {
         };
         for rail in table.geometry().rails {
             let mut s = Surface::default();
-            s.rail(&rail, table.height_m, table.ball_radius_m);
+            s.rail(&rail, table.height_m, table.ball_radius_m, true);
             let (wood, cloth) = (vertices(s.wood.finish()), vertices(s.cushion.finish()));
             let axis = point(rail.backing[1] - rail.backing[0], 0.0).normalize();
             let outward = Vec3::Y.cross(axis);
@@ -1188,7 +1239,7 @@ mod tests {
         let bed = table.height_m;
         for rail in table.geometry().rails {
             let mut surface = Surface::default();
-            surface.rail(&rail, bed, table.ball_radius_m);
+            surface.rail(&rail, bed, table.ball_radius_m, true);
             let mesh = surface.cushion.finish();
             let points = mesh
                 .attribute(Mesh::ATTRIBUTE_POSITION)

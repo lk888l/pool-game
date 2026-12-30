@@ -9,7 +9,7 @@ import numpy as np
 from PIL import Image
 
 
-CUES = ("Chinese", "Snooker", "American", "Break", "Jump")
+CUES = ("Snooker", "American", "Break", "Jump")
 VIEWS = ("switch", "window", "away", "oblique", "address", "close", "lamp", "high")
 SHAFT = (955, 555, 965, 599)
 ANGLES = range(-180, 180)
@@ -61,7 +61,7 @@ def export_sweep(output, key, positions, offset):
 
 def read_sweep(output, key, positions):
     with (output / f"cue-{key}.csv").open(newline="") as file:
-        rows = list(csv.DictReader(file))
+        rows = [row for row in csv.DictReader(file) if row["cue"] in CUES]
     if [(r["cue"], float(r[key])) for r in rows] != [
         (cue, pos) for cue in CUES for pos in positions
     ]:
@@ -80,7 +80,7 @@ def compare(before, after, quick_views=False):
         if gap == 0 or new_gap > gap / 2:
             raise ValueError(f"{cue}: window/away spread {gap:.2f} -> {new_gap:.2f}")
         print(f"{cue}: {old.round(1)} -> {new.round(1)}, spread down {1-new_gap/gap:.1%}")
-        carbon = cue in ("Break", "Chinese")
+        carbon = cue == "Break"
         if carbon and not 70 <= new[0] <= 90:
             raise ValueError(f"{cue}: carbon shaft outside 70–90 at the window")
         # Check first-frame pipeline readiness and compare untouched parts of
