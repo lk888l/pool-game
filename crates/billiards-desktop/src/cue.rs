@@ -201,7 +201,7 @@ impl Section {
             let side_vertices = ((segments + 1) * (SIDES + 1)) as usize;
             for [_, v] in &mut uvs[..side_vertices] {
                 let depth = self.end - *v * (self.end - self.start);
-                *v = artwork.map_or_else(|| 1. - depth / 0.29, |span| span.v(depth));
+                *v = artwork.map_or(1. - depth / 0.29, |span| span.v(depth));
             }
         }
         mesh.with_generated_tangents().expect("cue tangents")

@@ -20,7 +20,7 @@ use bevy::{
 };
 use billiards_domain::{BallId, BallRole, CueTipOffset, FactKind};
 use billiards_game::{Session, SessionPhase, ShotReport};
-use billiards_sim::SimState;
+use billiards_sim::{SimState, prediction::Scope};
 
 pub struct HudPlugin;
 
@@ -71,6 +71,7 @@ impl Language {
 
 #[derive(Component)]
 pub enum Label {
+    Heading,
     Mode,
     Phase,
     Readout,
@@ -165,7 +166,8 @@ pub fn spawn(
             })
             .with_children(|p| {
                 p.spawn((
-                    Text::new(lang.text("中式台球", "CHINESE POOL")),
+                    Label::Heading,
+                    Text::default(),
                     font(12.0, FontWeight::MEDIUM),
                     TextColor(ink(122, 198, 158)),
                 ));
@@ -605,6 +607,7 @@ fn hint(
         return lang.text(
             concat!(
                 "横移瞄准  ·  纵移调整视角  ·  滚轮调视距  ·  Shift 或右键精瞄\n",
+                "L 切换辅助线  ·  简易只画母球和目标球碰撞后的首段  ·  全球画全部走位  ·  均按球杆限速的 50% 预测\n",
                 "左键前推缩小、后拉放大  ·  按住 W 缩到 0.45 倍，松开恢复  ·  按住 M 移母球，松开放下，右键取消\n",
                 "O 俯视  ·  拖动桌上球或球盘里的球  ·  点选摆法或按 8 / 9 / 6 / 4 重摆\n",
                 "俯视时按 P 切换普通摆球和练球球形  ·  练球页按 1 横向蛇彩、2 纵向蛇彩\n",
@@ -621,6 +624,7 @@ fn hint(
             ),
             concat!(
                 "Move to aim and tilt. Scroll to adjust distance. Drag LMB up to zoom out, down to zoom in.\n",
+                "L  Guides at 50% of cue speed limit. First paths after contact, all paths, then off.\n",
                 "Hold W for 0.45×. Release to restore zoom. Hold M to move the cue ball, release to place. RMB cancels.\n",
                 "O  Overview. Drag balls from table or tray. Click a rack or press 8 / 9 / 6 / 4.\n",
                 "In overview, P switches between opening racks and practice. 1  Horizontal snake, 2  Vertical snake.\n",
@@ -669,8 +673,8 @@ fn hint(
     }
     if controls.overview {
         return lang.text(
-            "左键拖动摆球     F1  重打上一杆     F3  打乱     O  返回杆后",
-            "Drag to place     F1  Retry last shot     F3  Shuffle     O  Cue view",
+            "左键拖动摆球     L  辅助线     F1  重打上一杆     F3  打乱     O  返回杆后",
+            "Drag to place     L  Guides     F1  Retry last shot     F3  Shuffle     O  Cue view",
         );
     }
     if controls.withdrawal().is_some() {
@@ -686,8 +690,8 @@ fn hint(
         );
     }
     lang.text(
-        "按住 S  后拉前推    按住 W  拉远    按住 B  抬杆    轻点 B  开球杆    E  打点    按住 M  移母球    V  观察    O  摆球    C  换杆    F1  重打    F2  设置    R  回放    H  帮助",
-        "Hold S  Stroke    Hold W  Zoom out    Hold B  Elevate    Tap B  Break    E  Spin    M  Move cue ball    V  Observe    O  Racks    C  Cue    F1  Retry    F2  Settings    R  Replay    H  Help",
+        "按住 S  后拉前推    按住 W  拉远    按住 B  抬杆    轻点 B  开球杆    E  打点    L  辅助线    按住 M  移母球    V  观察    O  摆球    C  换杆    F1  重打    F2  设置    R  回放    H  帮助",
+        "Hold S  Stroke    Hold W  Zoom out    Hold B  Elevate    Tap B  Break    E  Spin    L  Guides    M  Move cue ball    V  Observe    O  Racks    C  Cue    F1  Retry    F2  Settings    R  Replay    H  Help",
     )
 }
 
@@ -700,6 +704,7 @@ fn replay_text(
 ) -> String {
     let end = clip.duration();
     match label {
+        Label::Heading => lang.text("中式台球", "CHINESE POOL").to_owned(),
         Label::Mode => {
             let mut title = lang.text("上一杆回放", "Shot replay").to_owned();
             if !clip.pots.is_empty() {
@@ -892,6 +897,11 @@ pub fn refresh(
                     )
                 }.to_owned()
             }
+            Label::Heading => match controls.active_guide(&session, &sim, &settings, &replay) {
+                Some(Scope::First) => lang.text("简易辅助线  50%", "SIMPLE  50%"),
+                Some(Scope::All) => lang.text("全球辅助线  50%", "ALL BALLS  50%"),
+                None => lang.text("中式台球", "CHINESE POOL"),
+            }.to_owned(),
             Label::Mode if controls.overhead() && out > 0 => {
                 format!("{} {pocketed}  ·  {} {out}", lang.text("落袋", "Potted"), lang.text("出界", "Out"))
             }

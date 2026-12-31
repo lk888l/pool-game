@@ -290,16 +290,11 @@ impl Session {
 
     /// Return the exact normalized command so the cue can follow it even
     /// before the first fixed step publishes the active shot.
-    pub fn queue_shot(&mut self, mut command: ShotCommand, ticks: u32) -> Option<ShotCommand> {
-        if self.phase != SessionPhase::Ready
-            || !command.is_valid()
-            || command.speed_mps > self.setup.cloth.max_speed_mps
-        {
+    pub fn queue_shot(&mut self, command: ShotCommand, ticks: u32) -> Option<ShotCommand> {
+        if self.phase != SessionPhase::Ready || command.speed_mps > self.setup.cloth.max_speed_mps {
             return None;
         }
-        let length = command.direction.length();
-        command.direction.x /= length;
-        command.direction.z /= length;
+        let command = command.normalized()?;
         self.queued_shot = Some((command, ticks));
         self.phase = SessionPhase::InMotion;
         Some(command)

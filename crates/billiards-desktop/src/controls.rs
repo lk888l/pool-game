@@ -25,10 +25,10 @@ use bevy::{
     window::{CursorGrabMode, CursorOptions, PrimaryWindow, WindowEvent},
 };
 use billiards_domain::{
-    CueTipOffset, DEFAULT_ELEVATION_RAD, MAX_ELEVATION_RAD, Point, ShotCommand,
+    CueTipOffset, DEFAULT_ELEVATION_RAD, MAX_ELEVATION_RAD, Point, Setup, ShotCommand, TableSpec,
 };
 use billiards_game::{Session, SessionPhase};
-use billiards_sim::{SimSet, SimState};
+use billiards_sim::{SimSet, SimState, prediction::Scope};
 
 pub struct ControlsPlugin;
 
@@ -210,6 +210,8 @@ pub struct Controls {
     shot_camera: Option<ShotView>,
     pub placement: Option<Placement>,
     pub overview: bool,
+    /// Session-only. Never written to the player's saved preferences.
+    pub guide: Option<Scope>,
     /// The visible rack page is independent of the layout on the cloth.
     pub practice_racks: bool,
     calibrating: bool,
@@ -245,6 +247,7 @@ impl Default for Controls {
             shot_camera: None,
             placement: None,
             overview: false,
+            guide: None,
             practice_racks: false,
             calibrating: false,
             observer: None,
@@ -318,6 +321,59 @@ impl Controls {
             settings.cue(),
             settings.side_spin_mode(),
         )
+    }
+
+    fn delivered_speed(&self, center: f32, table: &TableSpec, cue: CueKind) -> f32 {
+        center
+            * self
+                .tip()
+                .speed_factor_for_cue(table.ball_mass_kg, cue.mass_kg())
+    }
+
+    fn shot_command(
+        &self,
+        table: &TableSpec,
+        settings: &Settings,
+        chalk: &Chalk,
+        speed_mps: f32,
+    ) -> ShotCommand {
+        let dir = self.shaft_direction(table.ball_radius_m, settings);
+        let tip = self.tip();
+        ShotCommand {
+            direction: Point::new(dir.x, dir.z),
+            speed_mps,
+            elevation_rad: self.cue_angle(),
+            tip,
+            tip_grip: chalk.face(settings.cue()).grip(tip),
+            squirt_scale: settings.aim().squirt_scale,
+        }
+    }
+
+    pub fn guide_shot(&self, setup: &Setup, settings: &Settings, chalk: &Chalk) -> ShotCommand {
+        let center = 0.5 * settings.speed_limit(setup.cloth.max_speed_mps);
+        let speed = self.delivered_speed(center, &setup.table, settings.cue());
+        self.shot_command(&setup.table, settings, chalk, speed)
+    }
+
+    pub fn active_guide(
+        &self,
+        session: &Session,
+        sim: &SimState,
+        settings: &Settings,
+        replay: &Replay,
+    ) -> Option<Scope> {
+        self.guide.filter(|_| {
+            self.engaged
+                && session.phase() == SessionPhase::Ready
+                && !session.reset_pending()
+                && !sim.moving
+                && self.placement.is_none()
+                && self.observer.is_none()
+                && self.finish.is_none()
+                && !self.blocked()
+                && settings.draft.is_none()
+                && replay.player.is_none()
+        })
     }
 
     pub fn overhead(&self) -> bool {
@@ -889,10 +945,20 @@ fn read_input(
             || left_click
             || input
                 .keys
-                .any_just_pressed([KeyS, KeyT, KeyW, KeyM, KeyB, KeyE])
+                .any_just_pressed([KeyS, KeyT, KeyW, KeyM, KeyB, KeyE, KeyL])
         {
             controls.shot_camera = None;
         }
+    }
+    if controls.stroke.is_none()
+        && controls.placement.is_none()
+        && input.keys.just_pressed(KeyCode::KeyL)
+    {
+        controls.guide = match controls.guide {
+            None => Some(Scope::First),
+            Some(Scope::First) => Some(Scope::All),
+            Some(Scope::All) => None,
+        };
     }
     if controls.stroke.is_none() && input.keys.just_pressed(KeyCode::KeyC) {
         controls.elevation_edit = None;
@@ -1070,7 +1136,7 @@ fn read_input(
     let launch = if let Some(hit) = hit {
         let center = hit.launch(cue, profile, aim, speed_limit);
         Some((
-            center.speed_mps * tip.speed_factor_for_cue(mass, cue.mass_kg()),
+            controls.delivered_speed(center.speed_mps, &session.setup().table, cue),
             center.transfer_ratio,
             center.flex,
         ))
@@ -1092,15 +1158,7 @@ fn read_input(
         None
     };
     if let Some((speed, transfer, flex)) = launch {
-        let dir = controls.shaft_direction(session.setup().table.ball_radius_m, &settings);
-        let shot = ShotCommand {
-            direction: Point { x: dir.x, z: dir.z },
-            speed_mps: speed,
-            elevation_rad: controls.cue_angle(),
-            tip,
-            tip_grip: chalk.face(cue).grip(tip),
-            squirt_scale: aim.squirt_scale,
-        };
+        let shot = controls.shot_command(&session.setup().table, &settings, &chalk, speed);
         let (skip, start) = strike_tick(&clock, &fixed, hit.map_or(0., |h| h.phase));
         let table_before = session.practice_snapshot(&table.sim);
         if let Some(shot) = session.queue_shot(shot, skip) {
@@ -1165,6 +1223,7 @@ mod tests {
     mod chalk;
     mod clearance;
     mod flex;
+    mod guides;
     mod observation;
     mod racks;
     mod replay;

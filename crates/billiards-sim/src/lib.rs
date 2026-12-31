@@ -9,6 +9,7 @@ mod cushion;
 mod flight;
 mod material;
 pub mod pocket;
+pub mod prediction;
 
 pub use cloth::{NAP_SETTLE_GAIN, NAP_SETTLE_MPS};
 pub use cue::launch_velocity;
@@ -70,6 +71,18 @@ impl BallState {
 
     pub fn speed(&self) -> f32 {
         self.velocity.length().hypot(self.vertical_speed)
+    }
+
+    // A draw shot can momentarily have no translation but still have rolling
+    // spin. Only stationary side spin is safe to ignore for the remaining path.
+    fn stationary(&self) -> bool {
+        let [x, spin, z] = self.angular_velocity;
+        // Rapier rotates through the local inertia frame. A pure vertical
+        // spin can come back with a few ulps on the two horizontal axes.
+        self.support == Support::Cloth
+            && self.vertical_speed == 0.
+            && self.velocity == Point::default()
+            && x.hypot(z) <= 32. * f32::EPSILON * spin.abs()
     }
 
     fn at_rest(position: Point, rotation: [f32; 4]) -> Self {
@@ -288,16 +301,10 @@ impl SimState {
         self.moving
             && self.compression_j == 0.
             && !self.returning()
-            && self.balls.values().all(|ball| {
-                let [x, spin, z] = ball.angular_velocity;
-                // Rapier rotates through the local inertia frame. A pure vertical
-                // spin can come back with a few ulps on the two horizontal axes.
-                ball.removed()
-                    || (ball.support == Support::Cloth
-                        && ball.vertical_speed == 0.
-                        && ball.velocity == Point::default()
-                        && x.hypot(z) <= 32. * f32::EPSILON * spin.abs())
-            })
+            && self
+                .balls
+                .values()
+                .all(|ball| ball.removed() || ball.stationary())
     }
 
     pub fn request_skip_spin(&mut self) -> bool {

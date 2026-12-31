@@ -367,9 +367,23 @@ impl Island {
     }
 }
 
+/// Centre positions at first touch, before either ball compresses. A single
+/// fixed step can contain more than one change of direction.
+pub(super) struct Onset {
+    pub at: f32,
+    pub a: usize,
+    pub other: Other,
+    pub positions: [Vec3; 2],
+}
+
+pub(super) struct Touch<'a> {
+    pub first: (&'a str, Vec3),
+    pub second: Option<(&'a str, Vec3)>,
+}
+
 #[derive(Default)]
 pub(super) struct Events {
-    pub started: Vec<(f32, usize, Other)>,
+    pub started: Vec<Onset>,
     pub released: Vec<(usize, Other, Active, Vec3)>,
 }
 
@@ -388,6 +402,16 @@ pub(super) struct Solver {
 }
 
 impl Solver {
+    pub fn touches(&self) -> impl Iterator<Item = Touch<'_>> {
+        self.events.started.iter().map(|event| Touch {
+            first: (&self.ids[event.a].1, event.positions[0]),
+            second: match event.other {
+                Other::Ball(b) => Some((&self.ids[b].1, event.positions[1])),
+                Other::Rail(..) => None,
+            },
+        })
+    }
+
     pub fn in_contact(&self) -> bool {
         !self.pending.is_empty()
     }
@@ -418,16 +442,16 @@ impl Solver {
                 .iter()
                 .map(|l| l.compressed_energy(&f, &self.bodies))
                 .sum();
-            self.emit(state);
+            self.emit_impacts(state);
         }
     }
 
-    fn emit(&mut self, state: &mut SimState) {
+    fn emit_starts(&mut self, state: &mut SimState) {
         let geometry = &state.bed.as_ref().unwrap().0;
-        self.events.started.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (_, a, other) in self.events.started.drain(..) {
-            let id = &self.ids[a].1;
-            let kind = match other {
+        self.events.started.sort_by(|a, b| a.at.total_cmp(&b.at));
+        for start in &self.events.started {
+            let id = &self.ids[start.a].1;
+            let kind = match start.other {
                 Other::Ball(b) => ball_contact(id, &self.ids[b].1),
                 Other::Rail(i, _) => FactKind::RailContact {
                     ball: id.clone(),
@@ -439,6 +463,9 @@ impl Solver {
                 kind,
             });
         }
+    }
+
+    fn emit_impacts(&mut self, state: &mut SimState) {
         for (a, other, c, outgoing) in self.events.released.drain(..) {
             let kind = match other {
                 Other::Ball(b) => {
@@ -559,6 +586,7 @@ pub(super) fn resolve(
     let Some(table) = table else { return };
     let solver = &mut *solver;
     let state = &mut *state;
+    solver.events.started.clear();
     if !state.cloth_moving {
         solver.pending.clear();
         return;
@@ -641,5 +669,6 @@ pub(super) fn resolve(
         result.departure = b.departure;
     }
     state.compression_j = compression;
-    solver.emit(state);
+    solver.emit_starts(state);
+    solver.emit_impacts(state);
 }

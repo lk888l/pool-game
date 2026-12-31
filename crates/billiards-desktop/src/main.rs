@@ -6,6 +6,7 @@ mod cue;
 mod delivery;
 mod flex;
 mod gt7;
+mod guides;
 mod hud;
 mod impact;
 mod mesh;

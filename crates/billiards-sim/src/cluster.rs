@@ -338,7 +338,13 @@ impl Workspace {
                     initial_spin: b.w,
                     shared: false,
                 };
-                events.started.push((active.at, link.a, link.other));
+                let centre = |body: &Body| (body.p - body.v * back).as_vec3();
+                events.started.push(contacts::Onset {
+                    at: active.at,
+                    a: link.a,
+                    other: link.other,
+                    positions: [centre(a), second.map_or(Vec3::ZERO, centre)],
+                });
                 link.active = Some(active);
             }
             let ball_slip = matches!(link.other, Other::Ball(_))

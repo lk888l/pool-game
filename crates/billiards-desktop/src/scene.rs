@@ -30,6 +30,7 @@ impl Plugin for ScenePlugin {
             crate::shaders::BilliardsMaterialsPlugin,
             crate::transport::TransportPlugin,
             crate::gt7::Gt7Plugin,
+            crate::guides::GuidePlugin,
         ))
         .add_systems(Startup, (crate::studio::spawn, equipment))
         .add_systems(

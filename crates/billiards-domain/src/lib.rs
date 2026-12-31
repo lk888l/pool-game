@@ -298,6 +298,17 @@ pub struct ShotCommand {
 impl ShotCommand {
     pub const MAX_SQUIRT_SCALE: f32 = 2.0;
 
+    /// Prepare the exact shaft direction used by the simulator and replay.
+    pub fn normalized(mut self) -> Option<Self> {
+        if !self.is_valid() {
+            return None;
+        }
+        let length = self.direction.length();
+        self.direction.x /= length;
+        self.direction.z /= length;
+        Some(self)
+    }
+
     pub const fn centered(direction: Point, speed_mps: f32) -> Self {
         Self {
             direction,
