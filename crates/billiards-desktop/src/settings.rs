@@ -264,6 +264,13 @@ pub enum SideSpinMode {
     Parallel,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StrokePowerMode {
+    #[default]
+    MouseSpeed,
+    Strict,
+}
+
 // Some saved profiles include a plain FOV number. Retain it across edits
 // without adding a field to new profiles or changing the current camera.
 mod legacy_fov {
@@ -286,6 +293,7 @@ pub struct Aim {
     pub fine_scale: f32,
     pub smoothing_ms: f32,
     pub stroke_scale: f32,
+    pub stroke_power_mode: StrokePowerMode,
     /// Natural push in raw mouse counts per second, independent of cue travel.
     #[serde(default)]
     pub natural_cps: f32,
@@ -304,6 +312,7 @@ impl Default for Aim {
             fine_scale: 0.16,
             smoothing_ms: 12.0,
             stroke_scale: 1.0,
+            stroke_power_mode: StrokePowerMode::default(),
             natural_cps: 1085.089,
             strike_volume: 0.65,
             squirt_scale: 1.0,
@@ -669,6 +678,7 @@ mod tests {
         assert_eq!(legacy.aim.strike_volume, 0.65);
         assert_eq!(legacy.aim.squirt_scale, 1.);
         assert_eq!(legacy.aim.side_spin_mode, SideSpinMode::BridgePivot);
+        assert_eq!(legacy.aim.stroke_power_mode, StrokePowerMode::MouseSpeed);
         assert_eq!(legacy.aim.stroke_scale, 1.4);
         assert_eq!(legacy.cue, CueKind::Snooker);
         for (cue, hardness, tip) in [
@@ -691,6 +701,7 @@ mod tests {
         prefs.aim.strike_volume = 0.;
         prefs.aim.squirt_scale = 1.25;
         prefs.aim.side_spin_mode = SideSpinMode::Parallel;
+        prefs.aim.stroke_power_mode = StrokePowerMode::Strict;
         *prefs.cue_profiles.edit(CueKind::Snooker) = CueProfile {
             hardness: 5,
             tip: TipHardness::Soft,

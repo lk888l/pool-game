@@ -11,7 +11,7 @@ use crate::{
     controls::Controls,
     panel,
     replay::{Clip, Player, Replay},
-    settings::{CueKind, Settings},
+    settings::{CueKind, Settings, StrokePowerMode},
 };
 use bevy::{
     prelude::*,
@@ -592,7 +592,12 @@ fn readout(lang: &Language, controls: &Controls, session: &Session, settings: &S
     lang.text("中心击球", "Centre-ball strike").to_owned()
 }
 
-fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static str {
+fn hint(
+    lang: &Language,
+    controls: &Controls,
+    phase: SessionPhase,
+    power: StrokePowerMode,
+) -> &'static str {
     if !controls.engaged {
         return lang.text("点击球桌继续", "Click the table to resume");
     }
@@ -669,6 +674,12 @@ fn hint(lang: &Language, controls: &Controls, phase: SessionPhase) -> &'static s
         );
     }
     if controls.withdrawal().is_some() {
+        if power == StrokePowerMode::Strict {
+            return lang.text(
+                "后拉距离决定力度上限，慢推可轻击     按住 W 拉远     提前松开 S 取消     触球后可继续送杆",
+                "Draw sets the power limit. Push slowly for a soft shot. Hold W to zoom out. Release S early to cancel.",
+            );
+        }
         return lang.text(
             "前推越快力度越大     按住 W 缩到 0.45 倍，松开恢复     提前松开 S 取消     触球后可继续前推送杆",
             "Push faster for power. Hold W for 0.45×. Release S early to cancel. Keep pushing to follow through.",
@@ -1034,7 +1045,7 @@ pub fn refresh(
                 };
                 format!("{hand}{view}     {replay}{extra}")
             }
-            Label::Hint => hint(&lang, &controls, session.phase()).to_owned(),
+            Label::Hint => hint(&lang, &controls, session.phase(), settings.aim().stroke_power_mode).to_owned(),
         };
         if text.0 != value {
             text.0 = value;

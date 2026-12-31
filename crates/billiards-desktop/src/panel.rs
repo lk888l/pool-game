@@ -8,7 +8,10 @@ use billiards_game::{Session, SessionPhase};
 use crate::{
     controls::preview_speeds,
     hud::Language,
-    settings::{CueKind, CueProfile, Draft, LightingQuality, Settings, SideSpinMode, TipHardness},
+    settings::{
+        CueKind, CueProfile, Draft, LightingQuality, Settings, SideSpinMode, StrokePowerMode,
+        TipHardness,
+    },
 };
 
 enum Field {
@@ -260,7 +263,9 @@ const PAGES: [&[Slider]; 3] = [
 ];
 
 const MOUSE_PAGE: usize = 2;
-const SIDE_SPIN_ROW: usize = PAGES[MOUSE_PAGE].len();
+const POWER_ROW: usize = PAGES[MOUSE_PAGE].len();
+// Preserve the shortcut from the first slider to side spin via ArrowUp.
+const SIDE_SPIN_ROW: usize = POWER_ROW + 1;
 const CUE_PAGE: usize = PAGES.len();
 const FEEL_PAGE: usize = CUE_PAGE + 1;
 const LIGHTING_PAGE: usize = FEEL_PAGE + 1;
@@ -324,6 +329,7 @@ pub enum Action {
     Page(usize),
     Cue(CueKind),
     SideSpin(SideSpinMode),
+    StrokePower(StrokePowerMode),
     Lighting(LightingQuality),
     Tip(TipHardness),
     ResetCue,
@@ -339,7 +345,7 @@ pub enum Part {
     TableEntry,
     Root,
     Row(usize),
-    SideSpin,
+    MouseChoice,
     Lighting,
     Feel,
     Calibration,
@@ -350,7 +356,7 @@ pub enum Part {
 pub enum Caption {
     Label(usize),
     Value(usize),
-    SideSpin,
+    MouseChoice(usize),
     Reference,
     Tip,
     Preview(usize),
@@ -550,30 +556,52 @@ pub fn spawn(commands: &mut Commands, lang: &Language, font: impl Fn(f32, FontWe
                     p.spawn(button(Action::Lighting(mode), label.to_owned()));
                 }
             });
-            p.spawn((Part::SideSpin, line(34.))).with_children(|p| {
-                p.spawn((
-                    Caption::SideSpin,
-                    Node {
-                        width: px(114),
-                        ..default()
-                    },
-                    Text::new(lang.text("左右加塞", "Side spin")),
-                    font(14., FontWeight::MEDIUM),
-                    TextColor(PAPER),
-                ));
-                for (mode, label) in [
-                    (
-                        SideSpinMode::BridgePivot,
-                        lang.text("手架旋转", "Bridge pivot"),
-                    ),
-                    (
-                        SideSpinMode::Parallel,
-                        lang.text("平行移动", "Parallel shift"),
-                    ),
-                ] {
-                    p.spawn(button(Action::SideSpin(mode), label.to_owned()));
-                }
-            });
+            for (row, title, options) in [
+                (
+                    POWER_ROW,
+                    lang.text("击球力度模式", "Shot power"),
+                    [
+                        (
+                            Action::StrokePower(StrokePowerMode::MouseSpeed),
+                            lang.text("鼠标速度", "Mouse speed"),
+                        ),
+                        (
+                            Action::StrokePower(StrokePowerMode::Strict),
+                            lang.text("严格发力", "Strict"),
+                        ),
+                    ],
+                ),
+                (
+                    SIDE_SPIN_ROW,
+                    lang.text("左右加塞", "Side spin"),
+                    [
+                        (
+                            Action::SideSpin(SideSpinMode::BridgePivot),
+                            lang.text("手架旋转", "Bridge pivot"),
+                        ),
+                        (
+                            Action::SideSpin(SideSpinMode::Parallel),
+                            lang.text("平行移动", "Parallel shift"),
+                        ),
+                    ],
+                ),
+            ] {
+                p.spawn((Part::MouseChoice, line(34.))).with_children(|p| {
+                    p.spawn((
+                        Caption::MouseChoice(row),
+                        Node {
+                            width: px(114),
+                            ..default()
+                        },
+                        Text::new(title),
+                        font(14., FontWeight::MEDIUM),
+                        TextColor(PAPER),
+                    ));
+                    for (action, label) in options {
+                        p.spawn(button(action, label.to_owned()));
+                    }
+                });
+            }
             p.spawn((
                 Part::Feel,
                 Node {
@@ -803,12 +831,20 @@ pub fn input(
     if d.page == CUE_PAGE && (next_page.is_some() || d.cue != previous_cue) {
         d.row = d.cue.playable_index().unwrap();
     }
-    if d.page == MOUSE_PAGE
-        && let Some(Action::SideSpin(mode)) = clicked
-    {
-        d.row = SIDE_SPIN_ROW;
-        d.dragging = None;
-        d.aim.side_spin_mode = mode;
+    if d.page == MOUSE_PAGE {
+        match clicked {
+            Some(Action::SideSpin(mode)) => {
+                d.row = SIDE_SPIN_ROW;
+                d.dragging = None;
+                d.aim.side_spin_mode = mode;
+            }
+            Some(Action::StrokePower(mode)) => {
+                d.row = POWER_ROW;
+                d.dragging = None;
+                d.aim.stroke_power_mode = mode;
+            }
+            _ => {}
+        }
     }
     if d.page == FEEL_PAGE {
         match clicked {
@@ -843,7 +879,11 @@ pub fn input(
         }
         return;
     }
-    let rows = page.len() + usize::from(matches!(d.page, MOUSE_PAGE | FEEL_PAGE));
+    let rows = match d.page {
+        MOUSE_PAGE => SIDE_SPIN_ROW + 1,
+        FEEL_PAGE => page.len() + 1,
+        _ => page.len(),
+    };
     if keys.just_pressed(KeyCode::ArrowDown) {
         d.row = (d.row + 1) % rows;
     } else if keys.just_pressed(KeyCode::ArrowUp) {
@@ -855,6 +895,12 @@ pub fn input(
         if let Some(slider) = page.get(d.row) {
             let next = slider.value(d) + change as f32 * slider.step;
             slider.change(d, next);
+        } else if d.page == MOUSE_PAGE && d.row == POWER_ROW {
+            d.aim.stroke_power_mode = if change < 0 {
+                StrokePowerMode::MouseSpeed
+            } else {
+                StrokePowerMode::Strict
+            };
         } else if d.page == MOUSE_PAGE {
             d.aim.side_spin_mode = if change < 0 {
                 SideSpinMode::BridgePivot
@@ -923,12 +969,13 @@ pub fn refresh(
     let profile = d.cue_profiles.get(d.cue);
     let limit = d.cue_speeds_mps.limit(d.cue, d.cloth.max_speed_mps);
     let speeds = preview_speeds(d.cue, profile, limit);
+    let strict = d.aim.stroke_power_mode == StrokePowerMode::Strict;
     for (part, mut node) in &mut parts {
         let show = match *part {
             Part::Root => !calibrating,
             Part::TableEntry => catalog.selectable(&session.setup().table.id).is_some(),
             Part::Calibration => d.page == CUE_PAGE,
-            Part::SideSpin => d.page == MOUSE_PAGE,
+            Part::MouseChoice => d.page == MOUSE_PAGE,
             Part::Feel => d.page == FEEL_PAGE,
             Part::Lighting => d.page == LIGHTING_PAGE,
             Part::Row(i) => i < page.len(),
@@ -955,6 +1002,7 @@ pub fn refresh(
             Action::Page(i) => d.page == i,
             Action::Cue(kind) => d.cue == kind,
             Action::SideSpin(mode) => d.aim.side_spin_mode == mode,
+            Action::StrokePower(mode) => d.aim.stroke_power_mode == mode,
             Action::Lighting(quality) => d.lighting == quality,
             Action::Tip(tip) => profile.tip == tip,
             Action::Apply => true,
@@ -999,7 +1047,11 @@ pub fn refresh(
             }
             Caption::Reference if d.page == CUE_PAGE => format!(
                 "{}  {:.0} ct/s  =  {:.3} m/s",
-                lang.text("自然前推", "Natural push"),
+                if strict {
+                    lang.text("满拉自然前推", "Full draw 1×")
+                } else {
+                    lang.text("自然前推", "Natural push")
+                },
                 d.aim.natural_cps,
                 speeds[1]
             ),
@@ -1019,8 +1071,8 @@ pub fn refresh(
             }
             .to_owned(),
             Caption::Summary if d.page == FEEL_PAGE => profile.description(d.cue, lang.chinese),
-            Caption::SideSpin if d.page == MOUSE_PAGE => {
-                color.set_if_neq(TextColor(if d.row == SIDE_SPIN_ROW { MINT } else { PAPER }));
+            Caption::MouseChoice(row) if d.page == MOUSE_PAGE => {
+                color.set_if_neq(TextColor(if d.row == row { MINT } else { PAPER }));
                 continue;
             }
             Caption::Tip if d.page == FEEL_PAGE => {
@@ -1029,27 +1081,37 @@ pub fn refresh(
             }
             Caption::Preview(i) if d.page == FEEL_PAGE => format!("{:.3}", speeds[i]),
             Caption::PreviewNote if d.page == FEEL_PAGE => {
-                let note = if d.cue == CueKind::Break {
-                    lang.text(
+                let note = match (d.cue, strict) {
+                    (CueKind::Break, false) => lang.text(
                         "开球杆按后拉至少 40 cm 计算，打一次后自动换斯诺克小头杆。",
                         "40 cm draw or more. One break, then the Snooker cue.",
-                    )
-                } else if d.cue == CueKind::Snooker {
-                    lang.text(
+                    ),
+                    (CueKind::Break, true) => lang.text(
+                        "按满拉杆预览。开球后自动换斯诺克小头杆。",
+                        "Full draw. One break, then the Snooker cue.",
+                    ),
+                    (CueKind::Snooker, _) => lang.text(
                         "预览按 S 充分后拉计算。0 关闭压杆，右键滑块恢复自动。T 定速。",
                         "Full S stroke. 0 turns bend off. Right-click for auto. T is fixed.",
-                    )
-                } else {
-                    lang.text(
+                    ),
+                    (_, true) => lang.text(
+                        "按满拉杆预览。后拉一半，速度上限减半。T 定速。",
+                        "Full draw shown. Half draw halves the limit. T is fixed.",
+                    ),
+                    (_, false) => lang.text(
                         "按住 S 用相同手速试打。T 为定速试杆。",
                         "Use S to compare strokes at the same hand speed. T is fixed.",
-                    )
+                    ),
                 };
                 format!(
                     "{}  {:.0} ct/s    ·    {}  {limit:.2} m/s\n{note}",
                     lang.text("自然手速", "Natural push"),
                     d.aim.natural_cps,
-                    lang.text("中杆上限", "Speed limit")
+                    if strict {
+                        lang.text("严格发力 · 满拉上限", "Strict · Full draw limit")
+                    } else {
+                        lang.text("中杆上限", "Speed limit")
+                    }
                 )
             }
             Caption::Summary if d.page == CUE_PAGE => format!(
@@ -1077,6 +1139,12 @@ pub fn refresh(
                     "More drag shortens roll. Loss uses normal speed.",
                 )
                 .to_owned(),
+            Caption::Summary if d.page == MOUSE_PAGE && d.row == 4 && strict => lang
+                .text(
+                    "行程倍率改变后拉距离和力度上限，手速校准保持不变。",
+                    "Cue travel changes the draw limit. Hand calibration stays fixed.",
+                )
+                .to_owned(),
             Caption::Summary if d.page == MOUSE_PAGE && d.row == 4 => lang
                 .text(
                     "只改变球杆行程。按 K 校准自然前推的力度。",
@@ -1102,6 +1170,18 @@ pub fn refresh(
                 }
                 .to_owned()
             }
+            Caption::Summary if d.page == MOUSE_PAGE && d.row == POWER_ROW => if strict {
+                lang.text(
+                    "后拉一半最多打出一半力度。拉满后慢推也能轻击。",
+                    "Half draw caps power at 50%. Push slowly for a softer shot.",
+                )
+            } else {
+                lang.text(
+                    "按触球前的鼠标速度控制力度。按 K 校准自然前推。",
+                    "Push speed controls power. Press K to calibrate.",
+                )
+            }
+            .to_owned(),
             Caption::Summary => lang
                 .text(
                     "Shift 或右键锁定俯仰精瞄。平滑设为 0 可关闭。",
@@ -1261,6 +1341,50 @@ mod tests {
     }
 
     #[test]
+    fn stroke_power_buttons_and_keys_edit_only_the_draft_until_saved() {
+        use KeyCode::*;
+        use StrokePowerMode::*;
+        let path = std::env::temp_dir().join(format!("pool-power-{}.ron", std::process::id()));
+        let mut app = editor(&path);
+        let draft = |app: &App| {
+            let settings = app.world().resource::<Settings>();
+            settings.draft.as_ref().unwrap().aim.stroke_power_mode
+        };
+        key(&mut app, F2);
+        click(&mut app, Action::Page(MOUSE_PAGE), 0.);
+        assert_eq!(draft(&app), MouseSpeed);
+        key(&mut app, ArrowUp); // Side spin
+        key(&mut app, ArrowUp);
+        key(&mut app, ArrowRight);
+        assert_eq!(draft(&app), Strict);
+        assert_eq!(
+            app.world().resource::<Settings>().side_spin_mode(),
+            SideSpinMode::BridgePivot
+        );
+        key(&mut app, ArrowLeft);
+        assert_eq!(draft(&app), MouseSpeed);
+        click(&mut app, Action::StrokePower(Strict), 0.);
+        assert_eq!(draft(&app), Strict);
+        key(&mut app, Escape);
+        assert_eq!(
+            app.world().resource::<Settings>().aim().stroke_power_mode,
+            MouseSpeed
+        );
+
+        key(&mut app, F2);
+        click(&mut app, Action::Page(MOUSE_PAGE), 0.);
+        click(&mut app, Action::StrokePower(Strict), 0.);
+        key(&mut app, F2);
+        assert_eq!(Settings::load(&path).aim().stroke_power_mode, Strict);
+        key(&mut app, F2);
+        key(&mut app, Home);
+        assert_eq!(draft(&app), MouseSpeed);
+        key(&mut app, Enter);
+        assert_eq!(Settings::load(&path).aim().stroke_power_mode, MouseSpeed);
+        std::fs::remove_file(path.with_extension("player.ron")).unwrap();
+    }
+
+    #[test]
     fn preview_cancel_drag_save_and_reset() {
         let path = std::env::temp_dir().join(format!("pool-panel-{}.ron", std::process::id()));
         let mut app = editor(&path);
@@ -1301,6 +1425,7 @@ mod tests {
         assert_eq!(mode(&app), SideSpinMode::BridgePivot);
         click(&mut app, Action::SideSpin(SideSpinMode::Parallel), 0.);
         assert_eq!(mode(&app), SideSpinMode::Parallel);
+        key(&mut app, KeyCode::ArrowUp); // Shot power
         key(&mut app, KeyCode::ArrowUp);
         key(&mut app, KeyCode::ArrowRight); // Squirt remains independent
         key(&mut app, KeyCode::Tab);

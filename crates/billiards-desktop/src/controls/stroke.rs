@@ -11,7 +11,7 @@ use bevy::{
 use crate::{
     flex::{Loading, SnookerFlex},
     replay::StrokeTrace,
-    settings::{Aim, CueKind, CueProfile},
+    settings::{Aim, CueKind, CueProfile, StrokePowerMode},
 };
 
 pub(crate) const ADDRESS_GAP_M: f32 = 0.009;
@@ -225,33 +225,36 @@ pub(crate) fn preview_speeds(cue: CueKind, profile: CueProfile, limit: f32) -> [
         } else {
             SnookerFlex::default()
         };
-        center_launch(cue, profile, ratio, 0.40, limit, flex).speed_mps
+        // At full draw both modes have the same ceiling.
+        center_launch(cue, profile, ratio, cue.backswing_m() as f64, limit, flex).speed_mps
     })
 }
 
 impl Contact {
-    pub fn launch(
-        self,
-        cue: CueKind,
-        profile: CueProfile,
-        natural_cps: f32,
-        limit: f32,
-    ) -> CenterLaunch {
-        let ratio = self.counts_per_sec as f64 / natural_cps as f64;
+    pub fn launch(self, cue: CueKind, profile: CueProfile, aim: Aim, limit: f32) -> CenterLaunch {
+        let natural_cps = aim.natural_cps as f64;
+        let ratio = self.counts_per_sec as f64 / natural_cps;
         let flex = if cue == CueKind::Snooker {
             SnookerFlex::at_contact(
                 self.peak_m,
                 [
                     ratio,
-                    self.recent_cps / natural_cps as f64,
-                    self.finish_cps / natural_cps as f64,
+                    self.recent_cps / natural_cps,
+                    self.finish_cps / natural_cps,
                 ],
                 self.drive_time,
             )
         } else {
             SnookerFlex::default()
         };
-        center_launch(cue, profile, ratio, self.drive_draw, limit, flex)
+        let mut launch = center_launch(cue, profile, ratio, self.drive_draw, limit, flex);
+        if aim.stroke_power_mode == StrokePowerMode::Strict {
+            // Cap the last forward stroke after all cue gains and the normal
+            // soft limit, before the off-centre hit reduces the speed.
+            let fraction = self.drive_draw / cue.backswing_m() as f64;
+            launch.speed_mps = launch.speed_mps.min((limit as f64 * fraction) as f32);
+        }
+        launch
     }
 }
 
@@ -383,7 +386,89 @@ impl Stroke {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::controls::tests::reference_aim;
     use crate::settings::TipHardness;
+
+    fn strict_aim() -> Aim {
+        Aim {
+            stroke_power_mode: StrokePowerMode::Strict,
+            ..reference_aim()
+        }
+    }
+
+    #[test]
+    fn strict_power_caps_the_existing_curve_after_all_cue_gains() {
+        for cue in CueKind::PLAYABLE {
+            let profile = cue.default_profile();
+            let limit = crate::settings::CueSpeeds::default().limit(cue, 12.);
+            for (ratio, american_speed) in
+                [(0.5, 0.5_f32), (1., 1.2), (1.5, 2.4), (2., 4.5), (3., 6.5)]
+            {
+                let mut s = Stroke::manual(strict_aim(), SnookerFlex::capacity(profile, 0.));
+                s.advance(400., 0.2, cue, 1.);
+                let full = s.advance(-400., 0.4 / ratio, cue, 1.).unwrap();
+                let old = full.launch(cue, profile, reference_aim(), limit);
+                assert_eq!(
+                    full.launch(cue, profile, strict_aim(), limit).speed_mps,
+                    old.speed_mps
+                );
+
+                // Hold measured hand speed constant, including on draws shorter
+                // than the 56 ms window. The raw gesture is tested separately.
+                let mut previous = 0.;
+                for fraction in [0.1, 0.2, 0.3, 0.5, 0.8, 1.] {
+                    let hit = Contact {
+                        drive_draw: full.drive_draw * fraction,
+                        ..full
+                    };
+                    let original = hit.launch(cue, profile, reference_aim(), limit);
+                    let strict = hit.launch(cue, profile, strict_aim(), limit);
+                    let cap = limit * fraction as f32;
+                    assert!((strict.speed_mps - original.speed_mps.min(cap)).abs() < 1e-6);
+                    assert!(strict.speed_mps >= previous);
+                    assert_eq!(strict.flex, original.flex);
+                    assert_eq!(strict.transfer_ratio, original.transfer_ratio);
+                    previous = strict.speed_mps;
+                    if cue == CueKind::American {
+                        assert!((strict.speed_mps - american_speed.min(cap)).abs() < 1e-5);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strict_power_locks_the_last_drive_across_pauses_and_ignores_tremors() {
+        let cue = CueKind::American;
+        let speed = |packets: &[(f32, f32)], limit| {
+            let mut stroke = Stroke::manual(strict_aim(), 0.);
+            let hit = packets
+                .iter()
+                .find_map(|&(dy, dt)| stroke.advance(dy, dt, cue, 1.))
+                .unwrap();
+            hit.launch(cue, cue.default_profile(), strict_aim(), limit)
+                .speed_mps
+        };
+        // 22.5 cm pull. A 1.5 mm reversal retains that cap. A second
+        // 1.5 mm packet starts a new drive from 18 mm behind the ball.
+        let tremor = [(150., 0.2), (-140., 0.02), (1., 0.001), (-11., 0.001)];
+        assert!((speed(&tremor, 6.5) - 3.25).abs() < 1e-6);
+        let retry = [
+            (150., 0.2),
+            (-140., 0.02),
+            (1., 0.001),
+            (1., 0.001),
+            (0., 2.),
+            (-90., 0.003),
+        ];
+        assert!((speed(&retry, 6.5) - 0.26).abs() < 1e-6);
+        let flick = [(30., 0.1), (0., 3.), (-90., 0.003)];
+        assert!((speed(&flick, 6.5) - 0.65).abs() < 1e-6);
+        // Even the old minimum speed may not override the draw cap.
+        assert!((speed(&flick, 0.1) - 0.01).abs() < 1e-6);
+        let brake = [(300., 0.2), (-299., 0.08), (-1., 0.1)];
+        assert_eq!(speed(&brake, 6.5), 0.05);
+    }
 
     #[test]
     fn previews_match_full_strokes_for_all_profiles_and_stock_tips_are_counted_once() {
@@ -407,19 +492,13 @@ mod tests {
                     let speeds = preview_speeds(cue, profile, limit);
                     for (i, cps) in [500., 1000., 2000.].into_iter().enumerate() {
                         let mut stroke = if cue == CueKind::Snooker {
-                            Stroke::manual(
-                                Aim {
-                                    natural_cps: 1000.,
-                                    ..default()
-                                },
-                                SnookerFlex::capacity(profile, 0.),
-                            )
+                            Stroke::manual(reference_aim(), SnookerFlex::capacity(profile, 0.))
                         } else {
                             Stroke::default()
                         };
                         stroke.advance(280., 0.2, cue, 1.);
                         let contact = stroke.advance(-280., 280. / cps, cue, 1.).unwrap();
-                        let launch = contact.launch(cue, profile, 1000., limit);
+                        let launch = contact.launch(cue, profile, reference_aim(), limit);
                         assert!((launch.speed_mps - speeds[i]).abs() < 2e-6);
                         assert!(speeds[i] > previous[i]);
                     }
@@ -466,7 +545,7 @@ mod tests {
                 .flat_map(|n| std::iter::repeat_n(n, split))
                 .find_map(|n| stroke.advance(-n / split as f32, 0.009 / split as f32, cue, 1.))
                 .unwrap()
-                .launch(cue, cue.default_profile(), 1000., 6.5)
+                .launch(cue, cue.default_profile(), reference_aim(), 6.5)
                 .speed_mps
         };
         for split in [2, 3, 9, 18, 36] {
@@ -478,14 +557,11 @@ mod tests {
     fn travel_gain_is_independent_of_power_and_the_tip_reaches_contact_at_hand_speed() {
         let cue = CueKind::Snooker;
         for gain in [0.25, 0.55, 1., 2.] {
-            let mut s = Stroke::manual(
-                Aim {
-                    natural_cps: 1000.,
-                    stroke_scale: gain,
-                    ..default()
-                },
-                0.004,
-            );
+            let aim = Aim {
+                stroke_scale: gain,
+                ..reference_aim()
+            };
+            let mut s = Stroke::manual(aim, 0.004);
             s.advance(100., 0.1, cue, gain);
             let draw = 0.150 * gain;
             assert!((s.withdrawal() - draw).abs() < 1e-6);
@@ -493,7 +569,7 @@ mod tests {
             assert!((s.gap() - 0.001 * draw).abs() < 1e-7);
             let hit = s.advance(-1., 0.001, cue, gain).unwrap();
             assert!(
-                (hit.launch(cue, cue.default_profile(), 1000., 6.5).speed_mps - 1.2062222).abs()
+                (hit.launch(cue, cue.default_profile(), aim, 6.5).speed_mps - 1.2062222).abs()
                     < 1e-5
             );
             assert!((hit.shaft_mps - gain * 1.5).abs() < 1e-5);
@@ -534,10 +610,7 @@ mod tests {
     #[test]
     fn natural_push_is_repeatable_across_integer_reports_and_render_frames() {
         let cue = CueKind::Snooker;
-        let aim = Aim {
-            natural_cps: 1000.,
-            ..default()
-        };
+        let aim = reference_aim();
         let mut contacts = vec![];
         // A 120-count push, with arbitrary report phase and sub-count
         // position. Stationary HID reports do not generate motion events.
@@ -597,7 +670,7 @@ mod tests {
                             },
                             ..hit
                         }
-                        .launch(cue, profile, 1000., 12.)
+                        .launch(cue, profile, aim, 12.)
                         .speed_mps
                     })
                     .collect();
@@ -678,7 +751,18 @@ mod tests {
                             }
                         }
                         let hit = hit.unwrap();
-                        let launch = hit.launch(cue, cue.default_profile(), aim.natural_cps, 7.5);
+                        let launch = hit.launch(cue, cue.default_profile(), aim, 7.5);
+                        let strict = hit.launch(
+                            cue,
+                            cue.default_profile(),
+                            Aim {
+                                stroke_power_mode: StrokePowerMode::Strict,
+                                ..aim
+                            },
+                            7.5,
+                        );
+                        // 200 counts at 0.55 travel = 16.5 cm of the 45 cm stroke.
+                        assert!((strict.speed_mps - launch.speed_mps.min(2.75)).abs() < 1e-5);
                         assert_eq!(launch.flex.peak_m, 0.0045);
                         assert!(
                             launch.speed_mps <= 7.5
@@ -702,10 +786,7 @@ mod tests {
     #[test]
     fn snooker_rejects_flicks_braking_and_interrupted_drives() {
         let cue = CueKind::Snooker;
-        let aim = Aim {
-            natural_cps: 1000.,
-            ..default()
-        };
+        let aim = reference_aim();
         let flex = |push: &[(f32, f32)]| {
             let mut s = Stroke::manual(aim, 0.004);
             s.advance(120., 0.2, cue, 1.);
@@ -713,7 +794,7 @@ mod tests {
                 .iter()
                 .find_map(|&(dy, dt)| s.advance(dy, dt, cue, 1.))
                 .unwrap();
-            hit.launch(cue, cue.default_profile(), 1000., 7.5).flex
+            hit.launch(cue, cue.default_profile(), aim, 7.5).flex
         };
         let normal = flex(&[(-120., 0.060)]);
         let profile = cue.default_profile();
@@ -737,7 +818,7 @@ mod tests {
             s.advance(20., 0.02, cue, 1.);
             s.advance(-20., ms * 0.001, cue, 1.)
                 .unwrap()
-                .launch(cue, cue.default_profile(), 1000., 6.5)
+                .launch(cue, cue.default_profile(), reference_aim(), 6.5)
                 .speed_mps
         };
         for (time, expected) in [(40., 0.49), (20., 1.02), (10., 1.74)] {
@@ -750,7 +831,7 @@ mod tests {
         assert_eq!(
             s.advance(-1., 0.005, cue, 1.)
                 .unwrap()
-                .launch(cue, cue.default_profile(), 1000., 6.5)
+                .launch(cue, cue.default_profile(), reference_aim(), 6.5)
                 .speed_mps,
             0.05
         );

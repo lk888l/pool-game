@@ -1068,7 +1068,7 @@ fn read_input(
     let mass = session.setup().table.ball_mass_kg;
     let profile = settings.profile();
     let launch = if let Some(hit) = hit {
-        let center = hit.launch(cue, profile, aim.natural_cps, speed_limit);
+        let center = hit.launch(cue, profile, aim, speed_limit);
         Some((
             center.speed_mps * tip.speed_factor_for_cue(mass, cue.mass_kg()),
             center.transfer_ratio,
@@ -1177,6 +1177,13 @@ mod tests {
 
     // Recorded mouse gestures and their expected speeds use a 1000 ct/s reference.
     const REFERENCE_STROKE: &str = "(aim: (natural_cps: 1000.))";
+
+    pub(super) fn reference_aim() -> Aim {
+        Aim {
+            natural_cps: 1000.,
+            ..default()
+        }
+    }
 
     struct Player {
         app: App,
@@ -2962,7 +2969,7 @@ mod tests {
                 hit.launch(
                     CueKind::Chinese,
                     CueKind::Chinese.default_profile(),
-                    1000.,
+                    reference_aim(),
                     6.5,
                 )
                 .speed_mps
@@ -2988,7 +2995,7 @@ mod tests {
                 .launch(
                     CueKind::Chinese,
                     CueKind::Chinese.default_profile(),
-                    1000.,
+                    reference_aim(),
                     6.5,
                 )
                 .speed_mps
@@ -3009,13 +3016,7 @@ mod tests {
             let limit = CueSpeeds::default().limit(cue, cloth_limit);
             let dt = 1. / fps;
             let mut stroke = if cue == CueKind::Snooker {
-                Stroke::manual(
-                    Aim {
-                        natural_cps: 1000.,
-                        ..default()
-                    },
-                    0.004,
-                )
+                Stroke::manual(reference_aim(), 0.004)
             } else {
                 Stroke::default()
             };
@@ -3024,7 +3025,7 @@ mod tests {
             let speed = (0..500)
                 .find_map(|_| stroke.advance(-hand_speed * dt, dt, cue, 1.))
                 .unwrap()
-                .launch(cue, cue.default_profile(), 1000., limit)
+                .launch(cue, cue.default_profile(), reference_aim(), limit)
                 .speed_mps;
             (distance, speed)
         };
@@ -3056,6 +3057,87 @@ mod tests {
             assert!((hard - 11.18325).abs() < 1e-5);
             assert_eq!(strike(CueKind::Break, 400., 4000., fps, 12.).1, 12.);
             assert_eq!(strike(CueKind::Break, 400., 4000., fps, 3.5).1, 3.5);
+        }
+    }
+
+    #[test]
+    fn strict_power_caps_before_tip_loss_and_replay_keeps_the_original_shot() {
+        use KeyCode::*;
+        let mut p = Player::position_play();
+        p.load_profile("(cue: American, cue_speeds_mps: {American: 5.}, aim: (natural_cps: 1000., stroke_power_mode: Strict))");
+        p.frame(&[KeyE], false, Vec2::new(96., -64.));
+        p.frame(&[], false, Vec2::ZERO);
+        let tip = p.controls().tip();
+        assert!(tip.side > 0. && tip.height > 0.);
+        let start = p.ball("cue");
+        p.frame(&[KeyS], false, Vec2::Y * 300.);
+        p.frame(&[], false, Vec2::ZERO);
+        assert!(p.controls().last_shot.is_none());
+        assert_eq!(p.controls().tip(), tip);
+
+        // 60 counts = 9 cm, so the centre shot is capped at 20% of 5 m/s.
+        let strike = |p: &mut Player| {
+            p.frame(&[KeyS], false, Vec2::Y * 60.);
+            p.held_motion(Vec2::NEG_Y * 90.);
+            p.frame(&[], false, Vec2::ZERO);
+        };
+        strike(&mut p);
+        let impact = p.clip().impact;
+        let mass = p
+            .app
+            .world()
+            .resource::<Session>()
+            .setup()
+            .table
+            .ball_mass_kg;
+        let factor = tip.speed_factor_for_cue(mass, CueKind::American.mass_kg());
+        assert_eq!(impact.shot.tip, tip);
+        assert!((impact.shot.speed_mps - factor).abs() < 1e-6);
+        assert!((impact.impulse_ns - factor * mass).abs() < 1e-6);
+        assert!(p.clip().delivery().is_some());
+        p.settle();
+
+        // A replay uses the recorded speed. An F1 retry uses the new mode.
+        p.load_profile(
+            "(cue: American, cue_speeds_mps: {American: 5.}, aim: (natural_cps: 1000.))",
+        );
+        p.key(KeyR);
+        let (clip, _) = p.app.world().resource::<Replay>().active().unwrap();
+        assert_eq!(clip.impact, impact);
+        p.key(Escape);
+        p.key(F1);
+        assert_eq!(p.ball("cue"), start);
+        assert_eq!(p.controls().tip(), tip);
+        strike(&mut p);
+        assert!(p.clip().impact.shot.speed_mps > impact.shot.speed_mps);
+        assert_eq!(p.clip().impact.shot.direction, impact.shot.direction);
+        assert_eq!(
+            p.clip().impact.shot.elevation_rad,
+            impact.shot.elevation_rad
+        );
+    }
+
+    #[test]
+    fn strict_power_does_not_limit_dry_run_calibration_or_fixed_speed_shots() {
+        use KeyCode::*;
+        let mut p = Player::position_play();
+        p.load_profile("(cue: American, aim: (natural_cps: 1000., stroke_scale: 0.25, stroke_power_mode: Strict))");
+        p.key(F2);
+        p.key(KeyK);
+        for speed in [1200., 900., 1800.] {
+            p.push(speed);
+            p.frame(&[], false, Vec2::ZERO);
+        }
+        let settings = p.app.world().resource::<Settings>();
+        assert!(settings.calibration.is_none());
+        assert!((settings.draft.as_ref().unwrap().aim.natural_cps - 1200.).abs() < 0.001);
+        assert!(p.app.world().resource::<Replay>().clip.is_none());
+        p.key(Escape);
+        for (keys, expected) in [(&[KeyT][..], 2.), (&[ShiftLeft, KeyT], 4.5)] {
+            p.reset_layout();
+            p.frame(keys, false, Vec2::ZERO);
+            assert_eq!(p.clip().impact.shot.speed_mps, expected);
+            assert!(p.clip().delivery().is_none());
         }
     }
 
@@ -3375,7 +3457,7 @@ mod tests {
                 .launch(
                     CueKind::Chinese,
                     CueKind::Chinese.default_profile(),
-                    1000.,
+                    reference_aim(),
                     6.5,
                 )
                 .speed_mps
