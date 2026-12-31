@@ -196,6 +196,9 @@ fn align_capture_clock(
     {
         let remainder = fixed.overstep();
         fixed.discard_overstep(remainder);
+        // Strike timestamps use the fixed clock, but the hand and side
+        // rebound use virtual time. Keep both origins aligned across takes.
+        fixed.advance_by(remainder);
         info!("QA capture aligned after warmup, remainder {remainder:?}");
     }
 }

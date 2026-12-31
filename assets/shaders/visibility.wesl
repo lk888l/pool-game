@@ -1,4 +1,4 @@
-import package::shaders::table_light::{scene, CUE_BOUND, strip_axis, strip_delta, cue_radius, cue_bend, cue_down};
+import package::shaders::table_light::{scene, CUE_BOUND, strip_axis, strip_delta, cue_radius, cue_bend};
 
 // Fraction of a finite line source hidden by a sphere. In the plane of
 // the wedge between the two endpoints, a sphere cuts out a circle. Map
@@ -25,12 +25,12 @@ fn cue_shadow(p: vec3<f32>, light: vec3<f32>, rect: vec4<f32>) -> f32 {
     var projected = axis.xz - ray_slope*axis.y;
     var front = start.xz - ray_slope*start.y;
     var t = -dot(projected,front)/max(dot(projected,projected),0.01);
-    if scene.bend.x != 0. && t > scene.bend.y && t < scene.bend.w {
+    if (scene.bend.x != 0. && t > scene.bend.y && t < scene.bend.w) ||
+       (scene.side_bend.x != 0. && t < scene.bend.y) {
         // Reproject the local tangent at the straight-line estimate.
         let b = cue_bend(t);
-        let down = cue_down();
-        start += down * (b.x - t*b.y);
-        axis += down * b.y;
+        start += b[0] - t*b[1];
+        axis += b[1];
         projected = axis.xz - ray_slope*axis.y;
         front = start.xz - ray_slope*start.y;
         t = -dot(projected,front)/max(dot(projected,projected),0.01);

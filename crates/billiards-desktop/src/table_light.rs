@@ -25,11 +25,14 @@ const GRID: UVec2 = UVec2::new(32, 16);
 const POCKET_START: usize = 5 + 7;
 const PAPER: usize = POCKET_START + 4;
 const BEND: usize = PAPER + 1;
-const TRANSPORT: usize = BEND + 1;
+const SIDE_BEND: usize = BEND + 1;
+const TRANSPORT: usize = SIDE_BEND + 1;
 const TILE_START: usize = TRANSPORT + 1;
 const CUE_START: usize = TILE_START + 32 * 16 / 4;
 pub(crate) const MAX_SECTIONS: usize = 32;
-pub(crate) const BENT_SHAFT_SECTIONS: usize = 17;
+const RING_CHORDS: usize = 6;
+#[cfg(test)]
+pub(crate) const BENT_SHAFT_SECTIONS: usize = 3 * RING_CHORDS;
 const FIRST_BALL: usize = CUE_START + 2 * MAX_SECTIONS;
 const STRIDE: usize = 3;
 const MIN_ROWS: usize = FIRST_BALL + 16 * STRIDE;
@@ -156,35 +159,48 @@ fn paper_geometry(rack: Option<Rack>, table: &TableSpec) -> [f32; 4] {
 
 /// Split the ash only during motion. The ball shader intersects each short
 /// taper along a chord of the same curve used for the visible mesh.
-fn pack_cue(rows: &mut [[f32; 4]], pieces: &[[[f32; 4]; 2]], bend: ShaftBend) {
+fn pack_cue(rows: &mut [[f32; 4]], pieces: &[[[f32; 4]; 2]], bend: ShaftBend, right: Vec3) {
     let [amount, bridge, peak, splice] = bend.shader();
     rows[BEND] = bend.shader();
+    rows[SIDE_BEND] = bend.side_shader(right);
     let mut count = 0;
     for &[[start, end, r0, r1], tint] in pieces {
-        // Keep the brass-to-bridge run straight. Eight chords on each
-        // cubic retain the exact peak and bound the error below 0.07 mm.
-        let steps = if amount != 0. && end == splice {
-            BENT_SHAFT_SECTIONS
-        } else {
-            1
-        };
         let mut left = [start, r0];
-        for i in 1..=steps {
-            let right = if i == steps {
-                [end, r1]
-            } else {
-                let depth = if i <= 9 {
-                    bridge.lerp(peak, (i - 1) as f32 / 8.)
+        let mut span = |to: f32, steps: usize| {
+            let from = left[0];
+            for i in 1..=steps {
+                let depth = if i == steps {
+                    to
                 } else {
-                    peak.lerp(end, (i - 9) as f32 / 8.)
+                    from.lerp(to, i as f32 / steps as f32)
                 };
-                [depth, r0.lerp(r1, (depth - start) / (end - start))]
-            };
-            assert!(count < MAX_SECTIONS);
-            rows[CUE_START + 2 * count] = [left[0], right[0], left[1], right[1]];
-            rows[CUE_START + 2 * count + 1] = tint;
-            count += 1;
-            left = right;
+                let radius = if depth == end {
+                    r1
+                } else {
+                    r0.lerp(r1, (depth - start) / (end - start))
+                };
+                assert!(count < MAX_SECTIONS);
+                rows[CUE_START + 2 * count] = [left[0], depth, left[1], radius];
+                rows[CUE_START + 2 * count + 1] = tint;
+                count += 1;
+                left = [depth, radius];
+            }
+        };
+        if end == splice && (amount != 0. || bend.side_m != 0.) {
+            // Before contact up to 6 mm of vertical preload needs eight
+            // chords per cubic. Both post-impact peaks are <= 3 mm, so six
+            // suffice for < 0.07 mm error within the 32-section budget.
+            let sideways = bend.side_m != 0.;
+            span(bridge, if sideways { RING_CHORDS } else { 1 });
+            if amount != 0. {
+                let n = if sideways { RING_CHORDS } else { 8 };
+                span(peak, n);
+                span(end, n);
+            } else {
+                span(end, 1);
+            }
+        } else {
+            span(end, 1);
         }
     }
     rows[4][0] = count as f32;
@@ -222,7 +238,7 @@ pub fn upload(
         let length = pieces.last().unwrap()[0][1];
         rows[2] = pose.translation.extend(profile.tip).to_array();
         rows[3] = (-(pose.rotation * Vec3::Y)).extend(length).to_array();
-        pack_cue(&mut rows, pieces, *bend);
+        pack_cue(&mut rows, pieces, *bend, pose.rotation * Vec3::NEG_Z);
     }
     for (i, (x, z, w, d)) in CANOPY.strips.into_iter().enumerate() {
         rows[5 + i] = [x, z, 0.5 * w, 0.5 * d];
@@ -318,29 +334,40 @@ mod tests {
         let splice = ShaftBend::default().shader()[3];
         let ash = [[0.013, splice, 0.00483, 0.01121], [1.; 4]];
         let mut rows = [[0.; 4]; MIN_ROWS];
-        for advance in [-0.45, -0.12, 0., 0.125] {
-            let bend = ShaftBend::new(&line, advance, 0.006);
-            pack_cue(&mut rows, &[ash], bend);
+        for (advance, vertical, side, sections) in [
+            (-0.45, 0.006, 0., 17),
+            (-0.12, 0.006, 0., 17),
+            (0., 0.006, 0., 17),
+            (0.125, 0.006, 0., 17),
+            (0., 0., -0.0026, 7),
+            (0.015, -0.003, 0.0026, 18),
+            (0.125, 0.003, -0.0026, 18),
+        ] {
+            let bend = ShaftBend::new(&line, advance, vertical, side);
+            pack_cue(&mut rows, &[ash], bend, Vec3::Z);
             assert_eq!(rows[BEND], bend.shader());
-            assert_eq!(rows[4][0], 17.);
+            assert_eq!(rows[SIDE_BEND], [side, ash[0][0], 0., 1.]);
+            assert_eq!(rows[4][0], sections as f32);
             let mut prev = [ash[0][0], ash[0][2]];
-            for i in 0..17 {
+            let offset = |d| Vec2::new(bend.at(d).0, bend.side_at(d).0);
+            for i in 0..sections {
                 let [x, y, a, b] = rows[CUE_START + 2 * i];
                 assert_eq!([x, a], prev);
                 assert!(y > x && b > a);
                 for j in 0..=12 {
                     let t = j as f32 / 12.;
-                    let chord = bend.at(x).0.lerp(bend.at(y).0, t);
-                    assert!((chord - bend.at(x.lerp(y, t)).0).abs() < 0.00007);
+                    let chord = offset(x).lerp(offset(y), t);
+                    assert!(chord.distance(offset(x.lerp(y, t))) < 0.00007);
                 }
                 prev = [y, b];
             }
             assert_eq!(prev, [splice, ash[0][3]]);
         }
-        pack_cue(&mut rows, &[ash], default());
+        pack_cue(&mut rows, &[ash], default(), Vec3::Z);
         assert_eq!(rows[4][0], 1.);
         assert_eq!(rows[CUE_START], ash[0]);
         assert_eq!(rows[BEND][0], 0.);
+        assert_eq!(rows[SIDE_BEND][0], 0.);
     }
 
     #[test]

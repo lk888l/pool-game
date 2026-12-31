@@ -5,6 +5,12 @@ fn shaft(p: &Player) -> Vec3 {
     p.cue_pose().unwrap().rotation * Vec3::Y
 }
 
+fn bridge_pivot_player() -> Player {
+    let mut p = Player::position_play();
+    p.load_profile("(aim: (side_spin_mode: BridgePivot))");
+    p
+}
+
 #[test]
 fn switching_the_draft_rechecks_the_back_of_the_shaft_without_moving_the_camera() {
     let mut p = Player::position_play();
@@ -20,9 +26,9 @@ fn switching_the_draft_rechecks_the_back_of_the_shaft_without_moving_the_camera(
             .place_ball("1", behind)
     );
     p.frame(&[KeyE], false, Vec2::X * 160.);
-    assert!(shaft(&p).z > 0.);
+    assert!(shaft(&p).z.abs() < 1e-6);
     p.frame(&[], false, Vec2::ZERO);
-    let pivot = p.cue_pose().unwrap();
+    let parallel = p.cue_pose().unwrap();
     let tip = p.controls().tip();
     assert_eq!(
         tip,
@@ -31,24 +37,24 @@ fn switching_the_draft_rechecks_the_back_of_the_shaft_without_moving_the_camera(
             height: 0.
         }
     );
-    assert!(p.controls().cue_angle() > DEFAULT_ELEVATION_RAD);
-    for key in [F2, Tab, Tab, ArrowUp, ArrowRight] {
+    assert_eq!(p.controls().cue_angle(), DEFAULT_ELEVATION_RAD);
+    assert!(!p.controls().auto_adjusted());
+    for key in [F2, Tab, Tab, ArrowUp, ArrowLeft] {
         p.key(key);
     }
     assert_eq!(camera(&p), view);
-    assert!(shaft(&p).z.abs() < 1e-6);
+    assert!(shaft(&p).z > 0.);
     assert_eq!(p.controls().tip(), tip);
-    assert_eq!(p.controls().cue_angle(), DEFAULT_ELEVATION_RAD);
-    assert!(!p.controls().auto_adjusted());
+    assert!(p.controls().cue_angle() > DEFAULT_ELEVATION_RAD);
     p.key(Escape);
-    assert_eq!(p.cue_pose(), Some(pivot));
+    assert_eq!(p.cue_pose(), Some(parallel));
     assert_eq!(camera(&p), view);
     assert_eq!(p.controls().tip(), tip);
 }
 
 #[test]
 fn both_modes_leave_centre_follow_and_draw_identical() {
-    let mut pivot = Player::position_play();
+    let mut pivot = bridge_pivot_player();
     let mut parallel = Player::position_play();
     parallel.load_profile("(aim: (side_spin_mode: Parallel))");
     for height in [0., 160., -160.] {
@@ -77,7 +83,7 @@ fn manual_and_test_shots_use_the_shown_axis_and_keep_squirt_relative_to_it() {
         (false, true, false),
         (false, true, true),
     ] {
-        let mut p = Player::position_play();
+        let mut p = bridge_pivot_player();
         p.frame(&[KeyE], false, Vec2::X * 160.);
         p.frame(&[], false, Vec2::ZERO);
         let dir = shaft(&p).xz().normalize();
@@ -107,7 +113,9 @@ fn manual_and_test_shots_use_the_shown_axis_and_keep_squirt_relative_to_it() {
 fn instant_break_uses_the_new_crown_and_squirt_does_not_rotate_the_shaft() {
     let [straight, deflected] = [0., 2.].map(|scale| {
         let mut p = Player::position_play();
-        p.load_profile(&format!("(aim: (squirt_scale: {scale:?}))"));
+        p.load_profile(&format!(
+            "(aim: (side_spin_mode: BridgePivot, squirt_scale: {scale:?}))"
+        ));
         p.frame(&[KeyE], false, Vec2::new(96., -64.));
         p.frame(&[], false, Vec2::ZERO);
         let ordinary = shaft(&p).xz().normalize();
@@ -181,7 +189,7 @@ fn full_side_spin_is_mirrored_at_half_a_metre_in_both_modes() {
 
 #[test]
 fn replay_keeps_the_original_shaft_but_retry_uses_the_current_mode() {
-    let mut p = Player::position_play();
+    let mut p = bridge_pivot_player();
     p.frame(&[KeyE], false, Vec2::new(-96., -64.));
     p.frame(&[], false, Vec2::ZERO);
     let address = p.cue_pose().unwrap();

@@ -25,6 +25,7 @@ struct TableLight {
     frame: vec4<f32>,      // outer half-extents and radii of the two slate arcs
     paper: vec4<f32>,      // apex x, pitch (zero when absent), last row, widest half-row
     bend: vec4<f32>,       // signed downward deflection, support, peak, splice in metres
+    side_bend: vec4<f32>,  // signed right deflection, ferrule end, right direction xz
     transport: vec4<f32>, // reflection limit, hemisphere samples, history epoch, jaw reach
     tiles: array<u32, 512>,
     pieces: array<CueSection, 32>,
@@ -171,18 +172,28 @@ fn canopy(p: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     return scene.lamp.rgb * energy;
 }
 
-// Same cubic spans as ShaftBend::at. Local down stays normal to the shaft.
-fn cue_down() -> vec3<f32> {
-    return normalize(scene.axis.xyz*scene.axis.y-vec3<f32>(0.,1.,0.));
-}
-
-fn cue_bend(depth: f32) -> vec2<f32> {
+// World-space displacement and its derivative along the shaft, in the
+// same frame as the visible mesh. The tip and ferrule translate rigidly.
+fn cue_bend(depth: f32) -> mat2x3<f32> {
     let b = scene.bend;
-    if b.x == 0. || depth <= b.y || depth >= b.w { return vec2<f32>(0.); }
-    let base = select(b.w,b.y,depth<b.z);
-    let width = b.z-base;
+    let s = scene.side_bend;
+    var delta: vec3<f32>;
+    var base: f32;
+    var width: f32;
+    if depth < b.y && s.x != 0. {
+        delta = s.x*vec3<f32>(s.z,0.,s.w);
+        if depth <= s.y { return mat2x3<f32>(delta,vec3<f32>(0.)); }
+        base = b.y;
+        width = s.y-base;
+    } else if depth > b.y && depth < b.w && b.x != 0. {
+        delta = b.x*normalize(scene.axis.xyz*scene.axis.y-vec3<f32>(0.,1.,0.));
+        base = select(b.w,b.y,depth<b.z);
+        width = b.z-base;
+    } else {
+        return mat2x3<f32>(vec3<f32>(0.),vec3<f32>(0.));
+    }
     let t = (depth-base)/width;
-    return b.x*vec2<f32>(t*t*(3.-2.*t),6.*t*(1.-t)/width);
+    return mat2x3<f32>(delta*(t*t*(3.-2.*t)),delta*(6.*t*(1.-t)/width));
 }
 
 fn cue_radius(t: f32) -> f32 {

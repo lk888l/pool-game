@@ -188,10 +188,20 @@ impl Clip {
         self.strike_time() + end + 0.30
     }
 
+    fn tick_at(&self, time: f64) -> f64 {
+        ((time - self.strike_time()) * HZ).clamp(0., self.ticks as f64)
+    }
+
     pub fn pose(&self, id: &str, time: f64) -> Option<BallPose> {
+        self.tracks.get(id)?.at(self.tick_at(time))
+    }
+
+    /// Re-racking can change which numbered balls are on the live table.
+    pub fn positions(&self, time: f64) -> impl Iterator<Item = Vec3> {
+        let tick = self.tick_at(time);
         self.tracks
-            .get(id)?
-            .at(((time - self.strike_time()) * HZ).clamp(0., self.ticks as f64))
+            .values()
+            .filter_map(move |track| track.at(tick).map(|p| p.position))
     }
 }
 

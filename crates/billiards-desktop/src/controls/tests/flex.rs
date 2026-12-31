@@ -8,6 +8,15 @@ fn bend(p: &Player) -> ShaftBend {
     *p.app.world().get::<ShaftBend>(p.cue).unwrap()
 }
 
+fn seek_bend(p: &mut Player, elapsed: f64) -> ShaftBend {
+    let mut replay = p.app.world_mut().resource_mut::<Replay>();
+    let (clip, player) = replay.active_mut().unwrap();
+    player.time = clip.strike_time() + elapsed;
+    player.paused = true;
+    p.frame(&[], false, Vec2::ZERO);
+    bend(p)
+}
+
 fn prepare(p: &mut Player, hardness: u8, tip: CueTipOffset) {
     p.load_profile(&format!(
         "(cue: Snooker, cue_profiles: {{Snooker: (hardness: {hardness}, tip: Medium)}}, aim: (natural_cps: 1000., stroke_scale: 0.55, side_spin_mode: Parallel))"
@@ -319,6 +328,267 @@ fn live_bend_matches_seeking_and_retry_picks_up_new_profile() {
 }
 
 #[test]
+fn snooker_side_bend_tracks_the_strike_in_both_aim_modes_and_replay() {
+    let mut p = Player::position_play();
+    for (mode, side, height, preload) in [
+        ("Parallel", 0.5, 0., true),
+        ("Parallel", -0.3, 0.4, false),
+        ("BridgePivot", 0.3, -0.4, true),
+        ("BridgePivot", -0.5, 0., false),
+    ] {
+        let tip = CueTipOffset { side, height };
+        prepare(&mut p, 6, tip);
+        let mm = if preload { 4.5 } else { 0. };
+        p.load_profile(&format!(
+            "(cue_profiles: {{Snooker: (hardness: 6, tip: Medium, bend_mm: Some({mm:.1}))}}, aim: (natural_cps: 1000., side_spin_mode: {mode}))"
+        ));
+        p.frame(&[KeyS], false, Vec2::Y * 200.);
+        assert_eq!(bend(&p).side_m, 0.);
+        assert_eq!(bend(&p).amount_m > 0., preload);
+        let before = (p.cue_pose().unwrap().rotation * Vec3::Y).xz().normalize();
+        for _ in 0..5 {
+            p.held_motion(Vec2::NEG_Y * 40.);
+        }
+        let impact = p.clip().impact;
+        let mut live = Vec::new();
+        for _ in 0..8 {
+            let now = p.app.world().resource::<Time<Virtual>>().elapsed_secs_f64();
+            let t = p.controls().finish.unwrap().elapsed(now);
+            let shape = bend(&p);
+            assert!(
+                (shape.side_m - impact.side_bend_m(t)).abs() < 1e-7,
+                "{mode} {tip:?} at {t:.8}: {shape:?}",
+            );
+            assert_eq!(shape.amount_m, impact.bend_m(t));
+            // Side spin cannot rotate the whole snooker cue around its tip.
+            let axis = p.cue_pose().unwrap().rotation * Vec3::Y;
+            assert!(before.abs_diff_eq(axis.xz().normalize(), 1e-6));
+            live.push((t, shape));
+            p.held_motion(Vec2::ZERO);
+        }
+        assert!(live.iter().any(|(_, b)| b.side_m * side > 0.0002));
+        assert!(live.iter().any(|(_, b)| b.side_m * side < 0.));
+        assert_eq!(live.last().unwrap().1, default());
+        p.frame(&[], false, Vec2::ZERO);
+        p.settle();
+        // Move a ball into the recorded shaft and change the current cue.
+        // Neither may influence clearance or stiffness when seeking the clip.
+        let at = impact.shot.direction;
+        let obstacle = Point::new(
+            p.clip().anchor.x - 0.12 * at.x,
+            p.clip().anchor.z - 0.12 * at.z,
+        );
+        assert!(
+            p.app
+                .world_mut()
+                .resource_mut::<SimState>()
+                .place_ball("1", obstacle)
+        );
+        p.equip(CueKind::American, 9, TipHardness::Hard);
+        p.key(KeyR);
+        for &(t, expected) in live.iter().rev() {
+            let actual = seek_bend(&mut p, t);
+            assert!((actual.side_m - expected.side_m).abs() < 1e-7);
+            assert!((actual.amount_m - expected.amount_m).abs() < 1e-7);
+        }
+        for ms in [-10., 0., 20., 65., 100., 130.] {
+            let t = ms / 1000.;
+            assert!((seek_bend(&mut p, t).side_m - impact.side_bend_m(t)).abs() < 1e-7);
+        }
+        p.key(KeyR);
+    }
+}
+
+#[test]
+fn snooker_side_follow_through_brakes_before_the_near_cushion() {
+    let tip_position = |p: &Player| {
+        let pose = p.cue_pose().unwrap();
+        pose.translation - pose.rotation * Vec3::Z * bend(p).side_m
+    };
+    let mut p = Player::position_play();
+    for sign in [-1., 1.] {
+        let tip = CueTipOffset {
+            side: sign * 0.5,
+            height: 0.,
+        };
+        prepare(&mut p, 6, tip);
+        let world = p.app.world_mut();
+        let table = &world.resource::<Session>().setup().table;
+        let edge = table.width_m * 0.5;
+        let at = Point::new(-0.25, sign * (edge - table.ball_radius_m - 0.0001));
+        assert!(world.resource_mut::<SimState>().place_ball("cue", at));
+        world.resource_mut::<Controls>().yaw = sign * 0.25;
+        p.frame(&[], false, Vec2::ZERO);
+        p.frame(&[ShiftLeft, KeyT], false, Vec2::ZERO);
+        let impact = p.clip().impact;
+        assert_eq!(impact.shot.tip, tip);
+        assert_eq!(impact.shot.speed_mps, 4.5);
+        assert!(sign * bend(&p).side_m > 0.);
+        let mut samples = Vec::new();
+        for _ in 0..10 {
+            let head = tip_position(&p);
+            assert!(sign * head.z + impact.cue.tip_mm() * 0.0005 < edge);
+            let now = p.app.world().resource::<Time<Virtual>>().elapsed_secs_f64();
+            samples.push((p.controls().finish.unwrap().elapsed(now), head));
+            p.frame(&[], false, Vec2::ZERO);
+        }
+        p.settle();
+        p.key(KeyR);
+        for (elapsed, head) in samples.into_iter().rev() {
+            seek_bend(&mut p, elapsed);
+            assert!(head.abs_diff_eq(tip_position(&p), 1e-6));
+        }
+        p.key(KeyR);
+    }
+}
+
+#[test]
+fn snooker_side_clearance_replays_the_blocker_even_after_a_smaller_rerack() {
+    let mut p = Player::new();
+    p.load_profile("(cue: Snooker, aim: (side_spin_mode: Parallel))");
+    let origin = p.ball("cue");
+    // Ball 15 clears the straight cue by a fraction of a millimetre
+    // but leaves too little room for a full swing towards it.
+    let obstacle = origin + Point::new(-0.085, 0.0528);
+    assert!(
+        p.app
+            .world_mut()
+            .resource_mut::<SimState>()
+            .place_ball("15", obstacle)
+    );
+    p.frame(&[KeyE], false, Vec2::X * 160.);
+    p.frame(&[], false, Vec2::ZERO);
+    assert!(!p.controls().auto_adjusted());
+    p.frame(&[ShiftLeft, KeyT], false, Vec2::ZERO);
+    let now = p.app.world().resource::<Time<Virtual>>().elapsed_secs_f64();
+    let t = p.controls().finish.unwrap().elapsed(now);
+    let actual = bend(&p).side_m;
+    let free = p.clip().impact.side_bend_m(t);
+    assert!(
+        actual > 0. && actual < free,
+        "permitted {actual}, free {free}"
+    );
+    assert_eq!(p.ball("15"), obstacle);
+    p.settle();
+    p.overview();
+    p.key(Digit4);
+    p.frame(&[], false, Vec2::ZERO);
+    assert!(
+        !p.app
+            .world()
+            .resource::<SimState>()
+            .balls
+            .contains_key("15")
+    );
+    p.key(KeyR);
+    assert!((seek_bend(&mut p, t).side_m - actual).abs() < 1e-7);
+}
+
+#[test]
+fn snooker_side_rebound_keeps_its_timing_at_quarter_speed_across_frame_rates() {
+    use bevy::time::TimeUpdateStrategy::ManualDuration;
+    use std::time::Duration;
+
+    let mut p = Player::position_play();
+    prepare(
+        &mut p,
+        6,
+        CueTipOffset {
+            side: 0.5,
+            height: 0.,
+        },
+    );
+    p.frame(&[ShiftLeft, KeyT], false, Vec2::ZERO);
+    p.settle();
+    p.key(KeyR);
+    p.key(ArrowDown);
+    p.key(ArrowDown);
+    let impact = p.clip().impact;
+    let strike = p.clip().strike_time();
+    // At all three frame rates, 1/6 second is an integer number of
+    // frames. Start just before contact to land on the peak together.
+    let start = 0.020 - 0.25 / 6.;
+    for fps in [30, 60, 144] {
+        let step = 1. / f64::from(fps);
+        p.app
+            .insert_resource(ManualDuration(Duration::from_secs_f64(step)));
+        let mut replay = p.app.world_mut().resource_mut::<Replay>();
+        let player = replay.player.as_mut().unwrap();
+        assert_eq!(player.speed, 0.25);
+        player.time = strike + start;
+        for i in 1..=4 * (fps / 6) {
+            p.frame(&[], false, Vec2::ZERO);
+            let t = start + f64::from(i) * 0.25 * step;
+            let side = bend(&p).side_m;
+            assert!(
+                (side - impact.side_bend_m(t)).abs() < 1e-8,
+                "{fps} fps at {t}"
+            );
+            if i == fps / 6 {
+                assert!((side - 0.002).abs() < 1e-8);
+            }
+        }
+        assert_eq!(bend(&p), ShaftBend::default());
+    }
+}
+
+#[test]
+fn snooker_side_bend_preserves_the_whole_shot_and_chalk() {
+    let [visible, hidden] = [true, false].map(|visible| {
+        let mut p = Player::position_play();
+        prepare(
+            &mut p,
+            6,
+            CueTipOffset {
+                side: 0.5,
+                height: 0.,
+            },
+        );
+        if !visible {
+            p.overview();
+        }
+        p.frame(&[ShiftLeft, KeyT], false, Vec2::ZERO);
+        let hit = p.clip().impact;
+        assert_eq!(bend(&p).side_m > 0., visible);
+        let ball = &p.app.world().resource::<SimState>().balls["cue"];
+        let launch = (ball.velocity, ball.angular_velocity);
+        let mut strikes = Vec::new();
+        for _ in 0..10 {
+            strikes.extend(
+                p.app
+                    .world_mut()
+                    .resource_mut::<Messages<CueImpact>>()
+                    .drain(),
+            );
+            p.frame(&[], false, Vec2::ZERO);
+        }
+        assert_eq!(strikes, [hit]);
+        p.settle();
+        let clip = p.clip();
+        assert!(clip.contacts.iter().any(|i| i.kind == ImpactKind::Cushion));
+        let track: Vec<_> = (0..=(clip.elapsed() * HZ).round() as u64)
+            .map(|tick| clip.pose("cue", clip.strike_time() + tick as f64 / HZ))
+            .collect();
+        let chalk: Vec<_> = p
+            .app
+            .world()
+            .resource::<Chalk>()
+            .face(hit.cue)
+            .samples()
+            .collect();
+        (
+            hit,
+            launch,
+            clip.launch_speed_mps,
+            track,
+            clip.contacts.clone(),
+            chalk,
+        )
+    });
+    assert_eq!(visible, hidden);
+}
+
+#[test]
 fn more_hand_motion_after_contact_extends_only_the_cue() {
     let mut p = Player::position_play();
     let [stop, push_on] = [0., -36.].map(|dy| {
@@ -405,7 +675,13 @@ fn interrupted_strokes_fixed_speeds_and_elevated_shots_have_no_stale_load() {
                     ..ShotCommand::centered(Point::new(1., 0.), if hard { 4.5 } else { 2. })
                 }
             );
-            assert_eq!(bend(&p), default());
+            // Fixed speed suppresses the vertical preload. The fresh
+            // right-hand hit can still move the tip at the rendered time.
+            let now = p.app.world().resource::<Time<Virtual>>().elapsed_secs_f64();
+            let elapsed = p.controls().finish.unwrap().elapsed(now);
+            assert_eq!(bend(&p).amount_m, 0.);
+            assert_eq!(bend(&p).side_m, hit.side_bend_m(elapsed));
+            assert!(bend(&p).side_m > 0.);
         }
     }
     for deg in [7_f32, 13.5, 20., 45.] {

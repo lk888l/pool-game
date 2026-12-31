@@ -9,7 +9,7 @@ use billiards_sim::SimState;
 use crate::{
     camera::{FAR_M, Lens, NEAR_M},
     controls::Controls,
-    cue::{CueLine, ShaftBend},
+    cue::{CueLine, ShaftBend, clearance::Clearance},
     delivery,
     impact::CueImpact,
     occlusion::ContactPatches,
@@ -330,8 +330,9 @@ impl CueLine {
         elapsed: f64,
         impact: CueImpact,
         hand: Option<&delivery::Delivery>,
+        room: f32,
     ) -> (f32, Vec3) {
-        let advance = delivery::travel(elapsed, impact, self.above_cloth(f32::INFINITY), hand);
+        let advance = delivery::travel(elapsed, impact, self.above_cloth(room), hand);
         // A raised shaft has less room to follow through. Withdraw the
         // tip promptly as the slate sends the ball back up the strike line.
         let steep = ((-self.axis.y - 0.14) / 0.64).clamp(0., 1.);
@@ -343,18 +344,21 @@ impl CueLine {
         if angle == 0. {
             return (advance, self.axis);
         }
-        // Keep the apex on the original line. The whole cue, its shadow and
-        // its reflection share this small tilt, with yaw for side spin.
         let right = self.axis.cross(Vec3::Y).normalize();
         let side = impact.shot.tip.side / CueTipOffset::MAX_RADIUS;
-        let tilt = (right.cross(self.axis) + side * right).normalize();
+        let mut tilt = (right.cross(self.axis) + side * right).normalize();
+        if self.kind == CueKind::Snooker {
+            // Preserve the old vertical component without also swinging
+            // the butt sideways. Only the wood ahead of the bridge bends.
+            tilt = tilt.reject_from_normalized(right);
+        }
         (advance, (self.axis + tilt * angle).normalize())
     }
 }
 
 pub fn update_view(
     session: Res<Session>,
-    (controls, settings): (Res<Controls>, Res<Settings>),
+    (controls, settings, clearance): (Res<Controls>, Res<Settings>, Res<Clearance>),
     (replay, sim): (Res<Replay>, Res<SimState>),
     (time, fixed): (Res<Time>, Res<Time<Fixed>>),
     camera: Single<(&mut Transform, &mut Projection, &Camera), PlayerCamera>,
@@ -380,7 +384,15 @@ pub fn update_view(
     camera.set_if_neq(pose);
     let (mut cue, mut visible, mut bend) = cue.into_inner();
     let radius = table.ball_radius_m;
-    let (anchor, line, pose, amount) = if let Some((clip, player)) = replay.active() {
+    let follow = |anchor, line: &CueLine, elapsed, impact: CueImpact, hand| {
+        let room = if impact.cue == CueKind::Snooker && impact.shot.tip.side != 0. {
+            clearance.follow_room(anchor, line)
+        } else {
+            delivery::MAX_TRAVEL_M
+        };
+        line.follow(elapsed, impact, hand, room)
+    };
+    let (anchor, line, pose, amount, side_m) = if let Some((clip, player)) = replay.active() {
         let strike = clip.strike_time();
         let elapsed = player.time - strike;
         let line = CueLine::strike(clip.impact.shot, radius, clip.impact.cue);
@@ -389,14 +401,26 @@ pub fn update_view(
         } else {
             clip.cue_release()
                 .is_none_or(|release| player.time < strike + release)
-                .then(|| line.follow(elapsed, clip.impact, clip.delivery()))
+                .then(|| follow(clip.anchor, &line, elapsed, clip.impact, clip.delivery()))
         };
-        (clip.anchor, line, pose, clip.bend_m(player.time))
+        (
+            clip.anchor,
+            line,
+            pose,
+            clip.bend_m(player.time),
+            clip.impact.side_bend_m(elapsed),
+        )
     } else if let (Some(finish), Some((impact, hand))) = (controls.finish, replay.latest()) {
         let elapsed = finish.elapsed(time.elapsed_secs_f64());
         let line = CueLine::strike(impact.shot, radius, impact.cue);
-        let pose = line.follow(elapsed, impact, hand);
-        (finish.anchor, line, Some(pose), impact.bend_m(elapsed))
+        let pose = follow(finish.anchor, &line, elapsed, impact, hand);
+        (
+            finish.anchor,
+            line,
+            Some(pose),
+            impact.bend_m(elapsed),
+            impact.side_bend_m(elapsed),
+        )
     } else {
         let line = CueLine::new(
             controls.shaft_direction(radius, &settings),
@@ -406,7 +430,7 @@ pub fn update_view(
             controls.cue_angle(),
         );
         let pose = (ready && !controls.blocked()).then(|| (-controls.cue_gap(), line.axis));
-        (cue_origin, line, pose, controls.bend_m())
+        (cue_origin, line, pose, controls.bend_m(), 0.)
     };
     let show_cue =
         replay.player.is_some() || (!controls.overhead() && controls.placement.is_none());
@@ -421,31 +445,48 @@ pub fn update_view(
         return;
     };
     visible.set_if_neq(Visibility::Visible);
+    // Use the same interpolation as the ball meshes. The recorded layout
+    // can differ from the live table, including which balls are in play.
+    let height = Vec3::Y * table.height_m;
+    let live_ball = |id: &str| {
+        let [a, b] = sim.poses(id)?;
+        let t = if sim.moving {
+            fixed.overstep_fraction()
+        } else {
+            1.
+        };
+        Some(a.interpolate(b, t).position + height)
+    };
     if -line.axis.y > 0.14 {
         let id = &session.setup().practice.cue_ball().id;
         let ball = if let Some((clip, player)) = replay.active() {
             clip.pose(id, player.time)
+                .map(|pose| pose.position + height)
         } else if controls.finish.is_some() {
-            sim.poses(id).map(|[a, b]| {
-                a.interpolate(
-                    b,
-                    if sim.moving {
-                        fixed.overstep_fraction()
-                    } else {
-                        1.
-                    },
-                )
-            })
+            live_ball(id)
         } else {
             None
         };
         if let Some(ball) = ball {
-            advance = line.clear_ball(advance, ball.position + Vec3::Y * table.height_m - anchor);
+            advance = line.clear_ball(advance, ball - anchor);
         }
     }
     advance = line.above_cloth(advance);
-    bend.set_if_neq(ShaftBend::new(&line, advance, amount));
     let translation = anchor + line.apex(advance);
+    let mut shape = ShaftBend::new(&line, advance, amount, side_m);
+    if side_m != 0. {
+        let limited = if let Some((clip, player)) = replay.active() {
+            let balls = clip.positions(player.time).map(|p| p + height);
+            clearance.side_room(translation, axis, shape, balls)
+        } else {
+            let balls = sim.balls.keys().filter_map(|id| live_ball(id));
+            clearance.side_room(translation, axis, shape, balls)
+        };
+        if limited != side_m {
+            shape = ShaftBend::new(&line, advance, amount, limited);
+        }
+    }
+    bend.set_if_neq(shape);
     let side = Vec3::Y.cross(axis).normalize();
     let rotation = Quat::from_mat3(&Mat3::from_cols(axis.cross(side), axis, side));
     let scale = cue.scale;
@@ -512,7 +553,9 @@ mod view_tests {
                     let clearance = line.above_cloth(f32::INFINITY);
                     for profile in crate::settings::CueProfile::all() {
                         let impact = CueImpact::new(shot, cue, profile, table.ball_mass_kg, 1.);
-                        let at = |elapsed, input| line.follow(elapsed, impact, input);
+                        let at = |elapsed, input| {
+                            line.follow(elapsed, impact, input, delivery::MAX_TRAVEL_M)
+                        };
                         let end = at(0.165, None).0;
                         assert_eq!(at(0., Some(&hand)), (0., line.axis));
                         assert_eq!(at(2., None), (end, line.axis));

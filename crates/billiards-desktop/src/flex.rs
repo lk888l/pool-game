@@ -1,6 +1,7 @@
-//! Vertical flex of the 9.5 mm ash cue. Distances are in metres. These are
+//! Flex of the 9.5 mm ash cue. Distances are in metres. These are
 //! game calibration points, not measurements of wood or of a player's force.
 use crate::settings::CueProfile;
+use billiards_domain::CueTipOffset;
 
 fn smooth(x: f64) -> f32 {
     let t = x.clamp(0., 1.);
@@ -76,8 +77,8 @@ impl Loading {
     }
 }
 
-/// Immutable state at the one contact. A fixed-speed, direct or unpressed
-/// strike uses the zero default, even when the selected cue is a snooker cue.
+/// Vertical preload at the one contact. A fixed-speed, direct or unpressed
+/// strike has no preload, but can still excite the tip sideways.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct SnookerFlex {
     pub peak_m: f32,
@@ -87,9 +88,12 @@ pub(crate) struct SnookerFlex {
 impl SnookerFlex {
     pub const MAX_M: f32 = CueProfile::MAX_BEND_MM / 1000.;
 
+    fn elevation_scale(angle: f32) -> f32 {
+        1. - smooth(((angle.to_degrees() - 7.) / 13.) as f64)
+    }
+
     pub fn capacity(profile: CueProfile, angle: f32) -> f32 {
-        let lift = smooth(((angle.to_degrees() - 7.) / 13.) as f64);
-        profile.snooker_bend_mm() / 1000. * (1. - lift)
+        profile.snooker_bend_mm() / 1000. * Self::elevation_scale(angle)
     }
 
     pub fn at_contact(peak_m: f32, rates: [f64; 3], drive_s: f64) -> Self {
@@ -127,11 +131,47 @@ impl SnookerFlex {
         self.peak_m / Self::MAX_M * (0.25 + 0.75 * self.release)
     }
 
+    fn ring_duration(stiffness: f32) -> f32 {
+        0.160 - 0.060 * stiffness
+    }
+
+    /// Visual displacement to the player's right. The scales use only the
+    /// delivered shot, so a T strike and an S strike need no separate clocks
+    /// or extra replay samples. The shaft is straight at the instant of impact.
+    pub fn side_ring_m(
+        elapsed: f64,
+        stiffness: f32,
+        impulse_ns: f32,
+        side: f32,
+        angle: f32,
+    ) -> f32 {
+        let duration = Self::ring_duration(stiffness);
+        if side == 0. || impulse_ns <= 0.05 || elapsed <= 0. || elapsed as f32 >= duration {
+            return 0.;
+        }
+        let english = (side / CueTipOffset::MAX_RADIUS).clamp(-1., 1.);
+        let strength = smooth(((impulse_ns - 0.05) / 0.65) as f64);
+        let peak =
+            (0.0026 - 0.0012 * stiffness) * english * strength * Self::elevation_scale(angle);
+        // Time in milliseconds on the default 6/4 cue. Each extremum has a
+        // horizontal tangent, including the final return to the rest pose.
+        let ms = 130. * elapsed / f64::from(duration);
+        let mut from = (0., 0.);
+        for (end, value) in [(20., 1.), (65., -0.25), (100., 0.045), (130., 0.)] {
+            if ms <= end {
+                let t = smooth((ms - from.0) / (end - from.0));
+                return peak * (from.1 + (value - from.1) * t);
+            }
+            from = (end, value);
+        }
+        0.
+    }
+
     /// Begin straight at contact, spring upward, then dissipate. Time is
     /// relative to impact, so pause, seek and slow motion are deterministic.
     pub fn ring_m(self, elapsed: f64, stiffness: f32, force_n: f32) -> f32 {
         let t = elapsed as f32;
-        let duration = 0.160 - 0.060 * stiffness;
+        let duration = Self::ring_duration(stiffness);
         if self.peak_m == 0. || !(0. ..duration).contains(&t) {
             return 0.;
         }

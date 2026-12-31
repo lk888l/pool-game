@@ -3,6 +3,7 @@
 use crate::impact::CueImpact;
 
 const FOLLOW_SECONDS: f32 = 0.135;
+pub(crate) const MAX_TRAVEL_M: f32 = 0.125;
 const VIBRATION_SECONDS: f64 = 0.120;
 const INPUT_SECONDS: f64 = 0.120;
 const DAMPING_SECONDS: f64 = 0.020;
@@ -103,7 +104,7 @@ pub fn vibration(elapsed: f64, impact: CueImpact) -> f32 {
 pub fn travel(elapsed: f64, impact: CueImpact, clearance: f32, hand: Option<&Delivery>) -> f32 {
     let residual = impact.residual_cue_mps;
     let speed = hand.map_or(residual, |hand| residual.min(0.80 * hand.shaft_mps));
-    let available = clearance.clamp(0., 0.125);
+    let available = clearance.clamp(0., MAX_TRAVEL_M);
     if elapsed <= 0. || speed <= 0. || available <= 0. {
         return 0.;
     }

@@ -1,7 +1,8 @@
-//! Pre-strike geometry only. Nothing here is added to the physics world.
-use super::{CueLine, Finish, Section, bending, sections};
+//! Cue clearance for aiming and rendering. Nothing here is added to the physics world.
+use super::{CueLine, Finish, Section, ShaftBend, bending, sections};
 use crate::{
     controls::ADDRESS_GAP_M,
+    delivery::MAX_TRAVEL_M,
     flex::SnookerFlex,
     settings::{CueKind, CueProfile},
     surface,
@@ -25,6 +26,7 @@ const TABLE_MARGIN: f32 = MARGIN + 0.000003;
 const LIFT_LIMIT: f32 = 7_f32.to_radians();
 const ANGLE_TOLERANCE: f32 = 0.005_f32.to_radians();
 const TIP_TOLERANCE_M: f32 = 0.00001;
+const MOTION_TOLERANCE_M: f32 = 0.000005;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CueAim {
@@ -115,6 +117,27 @@ impl Clearance {
             .as_ref()
             .unwrap()
             .flex_room(address, aim, &self.balls, limit)
+    }
+
+    /// Keep the straight tip out of a cushion before adding sideways motion.
+    /// This is a limit for the visual follow-through, never for the strike.
+    pub fn follow_room(&self, anchor: Vec3, line: &CueLine) -> f32 {
+        self.deck.as_ref().map_or(MAX_TRAVEL_M, |deck| {
+            deck.follow_room(anchor + line.apex(0.), line.axis)
+        })
+    }
+
+    /// Only the table geometry is shared with aiming. Use the current tip
+    /// pose and the visible balls (including replay tracks) during delivery.
+    pub fn side_room(
+        &self,
+        apex: Vec3,
+        axis: Vec3,
+        bend: ShaftBend,
+        balls: impl Iterator<Item = Vec3>,
+    ) -> f32 {
+        let Some(deck) = &self.deck else { return 0. };
+        deck.side_room(apex, axis, bend, balls)
     }
 }
 
@@ -311,24 +334,114 @@ impl Deck {
                 !balls.iter().any(|&ball| shape.hits_ball(ball, r + MARGIN))
                     && self.clear_shapes(side, std::iter::once(shape))
             };
-            if !fits(allowed) {
-                let (mut lo, mut hi) = (0., allowed);
-                while hi - lo > 0.000005 {
-                    let mid = (lo + hi) * 0.5;
-                    if fits(mid) {
-                        lo = mid;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                allowed = lo;
-                if allowed == 0. {
-                    return 0.;
-                }
+            allowed = limit_motion(allowed, MOTION_TOLERANCE_M, fits);
+            if allowed == 0. {
+                return 0.;
             }
             start = end;
         }
         allowed
+    }
+
+    /// Only test the newly occupied space beyond the original contact.
+    /// Extending the ash taper to the apex encloses the narrower brass,
+    /// leather and chalk throughout the stroke. The limit stays constant
+    /// across all replay frames, so delivery can brake smoothly before it.
+    fn follow_room(&self, apex: Vec3, axis: Vec3) -> f32 {
+        let side = axis.cross(Vec3::Y).normalize();
+        let ash = self.profiles[&CueKind::Snooker]
+            .iter()
+            .find(|s| s.is_snooker_shaft(CueKind::Snooker))
+            .unwrap();
+        let slope = (ash.bottom - ash.radius) / (ash.end - ash.start);
+        limit_motion(MAX_TRAVEL_M, MOTION_TOLERANCE_M, |travel| {
+            let front = Section {
+                start: 0.,
+                end: travel,
+                bottom: ash.radius + travel * slope,
+                ..*ash
+            };
+            let sweep = Sweep {
+                start: apex + axis * travel,
+                end: apex,
+                back: -axis,
+                piece: &front,
+                pull: 0.,
+                crown: 0.,
+            };
+            self.clear_shapes(side, std::iter::once(sweep))
+        })
+    }
+
+    /// Limit the new horizontal motion only. A short frustum enlarged by
+    /// half the local excursion and translated halfway towards the bend
+    /// contains every intermediate position, for either sign of the swing.
+    /// Pad the bridge by a mesh ring to include the last interpolated chord.
+    fn side_room(
+        &self,
+        apex: Vec3,
+        axis: Vec3,
+        bend: ShaftBend,
+        balls: impl Iterator<Item = Vec3>,
+    ) -> f32 {
+        let right = axis.cross(Vec3::Y).normalize();
+        let pad = bending::RING_STEP_M;
+        let length = bend.bridge + pad;
+        let radius = self.table.ball_radius_m + MARGIN;
+        let pieces = &self.profiles[&CueKind::Snooker];
+        let front = &pieces[..=pieces.partition_point(|piece| piece.end < length)];
+        let reach = radius + bend.side_m.abs() + front.last().unwrap().bottom;
+        let near: Vec<_> = balls
+            .filter(|&ball| {
+                let v = apex - ball;
+                // Every moving ring travels in the same direction. A ball
+                // on the opposite side can only get farther from the wood.
+                // In particular, let the tip leave the cue ball immediately
+                // instead of sticking until it clears the margin.
+                v.dot(right) * bend.side_m < 0.
+                    && (v - axis * v.dot(axis).clamp(0., length)).length_squared() <= reach * reach
+            })
+            .collect();
+        let mut fraction = 1.;
+        for piece in front {
+            let r = |d| {
+                piece
+                    .radius
+                    .lerp(piece.bottom, (d - piece.start) / (piece.end - piece.start))
+            };
+            let mut start = piece.start;
+            while start < piece.end.min(length) {
+                let end = (start + 0.032).min(piece.end).min(length);
+                let half = 0.5 * bend.side_at(start - pad).0;
+                let fits = |scale: f32| {
+                    let offset = half * scale;
+                    let center = apex + right * offset;
+                    let part = Section {
+                        start,
+                        end,
+                        radius: r(start) + offset.abs(),
+                        bottom: r(end) + offset.abs(),
+                        finish: piece.finish,
+                    };
+                    let shape = Sweep {
+                        start: center - axis * start,
+                        end: center - axis * end,
+                        back: -axis,
+                        piece: &part,
+                        pull: 0.,
+                        crown: 0.,
+                    };
+                    !near.iter().any(|&ball| shape.hits_ball(ball, radius))
+                        && self.clear_shapes(right, std::iter::once(shape))
+                };
+                fraction = limit_motion(fraction, MOTION_TOLERANCE_M / bend.side_m.abs(), fits);
+                if fraction == 0. {
+                    return 0.;
+                }
+                start = end;
+            }
+        }
+        bend.side_m * fraction
     }
 
     fn clear_shapes<'a>(&self, side: Vec3, shapes: impl Iterator<Item = Sweep<'a>>) -> bool {
@@ -384,6 +497,24 @@ impl Deck {
         }
         true
     }
+}
+
+/// All three swept envelopes grow monotonically. Most of the time the
+/// complete motion fits and no intermediate geometry needs to be tested.
+fn limit_motion(mut hi: f32, tolerance: f32, fits: impl Fn(f32) -> bool) -> f32 {
+    if fits(hi) {
+        return hi;
+    }
+    let mut lo = 0.;
+    while hi - lo > tolerance {
+        let mid = (lo + hi) * 0.5;
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
 }
 
 /// Search one stage, keeping the upper endpoint on the safe side even for

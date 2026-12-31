@@ -259,8 +259,8 @@ impl CueSpeeds {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SideSpinMode {
-    #[default]
     BridgePivot,
+    #[default]
     Parallel,
 }
 
@@ -677,7 +677,7 @@ mod tests {
         assert_eq!(legacy.aim.natural_cps, 1000. / 1.4);
         assert_eq!(legacy.aim.strike_volume, 0.65);
         assert_eq!(legacy.aim.squirt_scale, 1.);
-        assert_eq!(legacy.aim.side_spin_mode, SideSpinMode::BridgePivot);
+        assert_eq!(legacy.aim.side_spin_mode, SideSpinMode::Parallel);
         assert_eq!(legacy.aim.stroke_power_mode, StrokePowerMode::MouseSpeed);
         assert_eq!(legacy.aim.stroke_scale, 1.4);
         assert_eq!(legacy.cue, CueKind::Snooker);
@@ -700,7 +700,7 @@ mod tests {
         prefs.aim.natural_cps = 1712.;
         prefs.aim.strike_volume = 0.;
         prefs.aim.squirt_scale = 1.25;
-        prefs.aim.side_spin_mode = SideSpinMode::Parallel;
+        prefs.aim.side_spin_mode = SideSpinMode::BridgePivot;
         prefs.aim.stroke_power_mode = StrokePowerMode::Strict;
         *prefs.cue_profiles.edit(CueKind::Snooker) = CueProfile {
             hardness: 5,

@@ -582,6 +582,7 @@ pub fn spawn(
                 Span {
                     start: position,
                     length: end - position,
+                    snooker_head: kind == CueKind::Snooker && end <= snooker::FERRULE_END,
                 },
                 Mesh3d(mesh),
                 Transform::from_xyz(0., -(position + end) * 0.5, 0.),
@@ -610,6 +611,7 @@ pub fn spawn(
 pub struct Span {
     start: f32,
     length: f32,
+    snooker_head: bool,
 }
 
 // Move the *visible* end of the cue away from the lens as it rises through
@@ -663,6 +665,10 @@ pub fn clip_near_eye(
         pose.scale.y = length / span.length;
         if let Some(mut ash) = ash {
             ash.update(&mut meshes, mesh, span, pose.scale.y, *bend);
+        } else if span.snooker_head {
+            // The local Z axis points left. Move all six chalk rings, the
+            // leather and the rigid ferrule by the same amount as the ash.
+            pose.translation.z = -bend.side_m;
         }
         transform.set_if_neq(pose);
     }

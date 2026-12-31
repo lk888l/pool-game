@@ -73,7 +73,7 @@ fn snooker_pressure_fits_the_gap_to_an_obstructing_ball_on_the_entire_draw() {
         // pulls the whole front of the cue behind the virtual bridge.
         for step in 0..=50 {
             let gap = (a.kind.backswing_m() + ADDRESS_GAP_M) * step as f32 / 50.;
-            let bend = bending::ShaftBend::new(&line, -gap, allowed);
+            let bend = bending::ShaftBend::new(&line, -gap, allowed, 0.);
             let ash = d.profiles[&a.kind]
                 .iter()
                 .find(|p| p.is_snooker_shaft(a.kind))
@@ -85,6 +85,57 @@ fn snooker_pressure_fits_the_gap_to_an_obstructing_ball_on_the_entire_draw() {
                 let surface = a.origin + line.apex(-gap - depth) - up * (radius + bend.at(depth).0);
                 assert!(surface.distance(ball) - r >= MARGIN - 1e-6);
             }
+        }
+    }
+}
+
+#[test]
+fn snooker_side_swing_is_limited_by_the_front_ball_and_cushion_only() {
+    let d = deck();
+    let r = d.table.ball_radius_m;
+    let line = CueLine::new(Vec3::X, r, CueTipOffset::CENTER, CueKind::Snooker, 0.);
+    let apex = Vec3::new(-0.40, d.table.height_m + r, 0.);
+    assert_eq!(d.follow_room(apex, line.axis), MAX_TRAVEL_M);
+    let ash = d.profiles[&line.kind]
+        .iter()
+        .find(|s| s.is_snooker_shaft(line.kind))
+        .unwrap();
+    let taper = |depth| {
+        ash.radius
+            .lerp(ash.bottom, (depth - ash.start) / (ash.end - ash.start))
+    };
+    for sign in [-1., 1.] {
+        let offset = sign * 0.0026;
+        let side = Vec3::Z * sign;
+        let bend = ShaftBend::new(&line, 0., 0., offset);
+        let room = |tip, balls: &[Vec3]| d.side_room(tip, line.axis, bend, balls.iter().copied());
+        assert_eq!(room(apex, &[]), offset);
+        let behind = apex - line.axis * (bend.bridge + 0.10);
+        assert_eq!(room(apex, &[behind]), offset);
+        let at_rail = apex + side * (0.5 * d.table.width_m - 0.007);
+        let reduced = room(at_rail, &[]) * sign;
+        assert!(reduced > 0. && reduced < offset.abs(), "rail {reduced}");
+        for depth in [0.008, 0.065, 0.12] {
+            let radius = crate::cue::shaft_radius_at(line.kind, depth).unwrap();
+            let center = apex - line.axis * depth;
+            let across = side * (r + MARGIN + radius + 0.00055);
+            assert_eq!(room(apex, &[center - across]), offset);
+            let block = center + across;
+            let allowed = room(apex, &[block]);
+            assert!(
+                allowed * sign > 0. && allowed.abs() < offset.abs(),
+                "{depth}: {allowed}"
+            );
+            let curve = ShaftBend::new(&line, 0., 0., allowed);
+            for i in 0..=400 {
+                let z = ash.start.lerp(curve.bridge, i as f32 / 400.);
+                let surface = apex - line.axis * z + side * (taper(z) + curve.side_at(z).0.abs());
+                assert!(surface.distance(block) >= r + MARGIN - 1e-6);
+            }
+            // Even when normal follow-through has reached the ball, do
+            // not add any new motion through it.
+            assert_eq!(room(apex, &[center + side * (r + radius)]), 0.);
+            assert_eq!(room(apex, &[center - side * (r + radius)]), offset);
         }
     }
 }
@@ -107,7 +158,7 @@ fn snooker_pressure_near_the_rail_keeps_the_resolved_line_and_the_margin() {
         let amount = d.flex_room(a, aim, &[], 0.006);
         restricted += usize::from(amount < 0.006);
         for gap in [0., 0.01, 0.04, 0.08, 0.18, 0.32, 0.459] {
-            let curve = bending::ShaftBend::new(&line, -gap, amount);
+            let curve = bending::ShaftBend::new(&line, -gap, amount, 0.);
             let apex = a.origin + line.apex(-gap);
             for (x, y) in nose_rows(d.table.ball_radius_m) {
                 let point = Vec3::new(-d.table.length_m * 0.5 - x, d.table.height_m + y, 0.) - apex;
@@ -421,6 +472,7 @@ fn clearance_rotation_cost() {
     ] {
         let mut samples = vec![];
         let mut bends = vec![];
+        let mut rebounds = vec![];
         let mut a = from_rail(CueKind::Snooker, 1.);
         a.origin.x = x;
         a.origin.z = z;
@@ -435,9 +487,20 @@ fn clearance_rotation_cost() {
             let allowed = d.flex_room(a, aim, &[], 0.006);
             bends.push(start.elapsed().as_secs_f64() * 1e6);
             assert!((0. ..=0.006).contains(&allowed));
+            let line = CueLine::new(a.direction, r, aim.tip, a.kind, aim.angle);
+            let start = std::time::Instant::now();
+            let room = d.follow_room(a.origin + line.apex(0.), line.axis);
+            let advance = room.min(0.02);
+            let apex = a.origin + line.apex(advance);
+            let bend = ShaftBend::new(&line, advance, -0.001, 0.0026);
+            let allowed = d.side_room(apex, line.axis, bend, std::iter::empty());
+            rebounds.push(start.elapsed().as_secs_f64() * 1e6);
+            assert!((0. ..=MAX_TRAVEL_M).contains(&room));
+            assert!((0. ..=bend.side_m).contains(&allowed));
         }
         samples.sort_by(f64::total_cmp);
         bends.sort_by(f64::total_cmp);
+        rebounds.sort_by(f64::total_cmp);
         eprintln!(
             "{case} median={:.1} p95={:.1} max={:.1} us",
             samples[360], samples[684], samples[719]
@@ -445,6 +508,10 @@ fn clearance_rotation_cost() {
         eprintln!(
             "{case} S flex median={:.1} p95={:.1} max={:.1} us",
             bends[360], bends[684], bends[719]
+        );
+        eprintln!(
+            "{case} side rebound median={:.1} p95={:.1} max={:.1} us",
+            rebounds[360], rebounds[684], rebounds[719]
         );
     }
 }

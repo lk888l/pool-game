@@ -5,7 +5,7 @@ import bevy_pbr::render::{
     pbr_functions::{calculate_F0_dielectric, main_pass_post_lighting_processing},
     pbr_lighting as lighting,
 };
-import package::shaders::table_light::{scene, Ball, CLOTH, CUE_BOUND, cue_bend, cue_down, canopy, room_sampler, room_light, opening_gap, distance_to_cushion};
+import package::shaders::table_light::{scene, Ball, CLOTH, CUE_BOUND, cue_bend, canopy, room_sampler, room_light, opening_gap, distance_to_cushion};
 import package::shaders::radiance::{bed_radiance, sphere_light, lamp_color, incident_at, resin_flux};
 import package::shaders::rail_trace::rail_hit;
 
@@ -207,7 +207,7 @@ fn cue_hit(p: vec3<f32>, r: vec3<f32>, limit: f32, footprint: f32) -> vec4<f32> 
     let offset = s*a-rel;
     let depth = dot(offset,r);
     let miss = offset-r*depth;
-    let bound = CUE_BOUND + abs(scene.bend.x);
+    let bound = CUE_BOUND + max(abs(scene.bend.x),abs(scene.side_bend.x));
     if depth < -bound || dot(miss,miss) > bound*bound { return vec4<f32>(0.,0.,0.,1.); }
     let straight = rel-h*a;
     let ray = r-z*a;
@@ -219,12 +219,13 @@ fn cue_hit(p: vec3<f32>, r: vec3<f32>, limit: f32, footprint: f32) -> vec4<f32> 
         let shape = scene.pieces[i].shape;
         var radial = straight;
         var dr = ray;
-        if scene.bend.x != 0. && shape.y > scene.bend.y && shape.x < scene.bend.w {
-            let d0 = cue_bend(shape.x).x;
-            let d1 = cue_bend(shape.y).x;
-            let down = cue_down();
-            let shear = down*((d1-d0)/(shape.y-shape.x));
-            radial -= down*d0 + (h-shape.x)*shear;
+        let bent = (scene.bend.x != 0. && shape.y > scene.bend.y && shape.x < scene.bend.w) ||
+                   (scene.side_bend.x != 0. && shape.x < scene.bend.y);
+        if bent {
+            let d0 = cue_bend(shape.x)[0];
+            let d1 = cue_bend(shape.y)[0];
+            let shear = (d1-d0)/(shape.y-shape.x);
+            radial -= d0 + (h-shape.x)*shear;
             dr -= z*shear;
         }
         let slope = (shape.w-shape.z)/(shape.y-shape.x);
@@ -244,8 +245,8 @@ fn cue_hit(p: vec3<f32>, r: vec3<f32>, limit: f32, footprint: f32) -> vec4<f32> 
             let local = radial+t*dr;
             // Shade with the continuous tangent across chord boundaries.
             var gradient = slope*radius;
-            if scene.bend.x != 0. {
-                gradient += cue_bend(height).y*dot(cue_down(),local);
+            if bent {
+                gradient += dot(cue_bend(height)[1],local);
             }
             n = normalize(local-a*gradient);
         }

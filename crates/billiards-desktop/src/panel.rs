@@ -1091,8 +1091,8 @@ pub fn refresh(
                         "Full draw. One break, then the Snooker cue.",
                     ),
                     (CueKind::Snooker, _) => lang.text(
-                        "预览按 S 充分后拉计算。0 关闭压杆，右键滑块恢复自动。T 定速。",
-                        "Full S stroke. 0 turns bend off. Right-click for auto. T is fixed.",
+                        "预览按 S 充分后拉计算。0 只关闭压杆，右键恢复自动。T 定速。",
+                        "Full S stroke. 0 disables preload only. Right-click for auto. T is fixed.",
                     ),
                     (_, true) => lang.text(
                         "按满拉杆预览。后拉一半，速度上限减半。T 定速。",
@@ -1359,7 +1359,7 @@ mod tests {
         assert_eq!(draft(&app), Strict);
         assert_eq!(
             app.world().resource::<Settings>().side_spin_mode(),
-            SideSpinMode::BridgePivot
+            SideSpinMode::Parallel
         );
         key(&mut app, ArrowLeft);
         assert_eq!(draft(&app), MouseSpeed);
@@ -1417,14 +1417,14 @@ mod tests {
         key(&mut app, KeyCode::ArrowLeft);
         key(&mut app, KeyCode::Tab);
         let mode = |app: &App| app.world().resource::<Settings>().side_spin_mode();
-        assert_eq!(mode(&app), SideSpinMode::BridgePivot);
-        key(&mut app, KeyCode::ArrowUp);
-        key(&mut app, KeyCode::ArrowRight);
         assert_eq!(mode(&app), SideSpinMode::Parallel);
+        key(&mut app, KeyCode::ArrowUp);
         key(&mut app, KeyCode::ArrowLeft);
         assert_eq!(mode(&app), SideSpinMode::BridgePivot);
-        click(&mut app, Action::SideSpin(SideSpinMode::Parallel), 0.);
+        key(&mut app, KeyCode::ArrowRight);
         assert_eq!(mode(&app), SideSpinMode::Parallel);
+        click(&mut app, Action::SideSpin(SideSpinMode::BridgePivot), 0.);
+        assert_eq!(mode(&app), SideSpinMode::BridgePivot);
         key(&mut app, KeyCode::ArrowUp); // Shot power
         key(&mut app, KeyCode::ArrowUp);
         key(&mut app, KeyCode::ArrowRight); // Squirt remains independent
@@ -1484,7 +1484,7 @@ mod tests {
         assert!((read(&app) - 0.625).abs() < 1e-6);
         let mut saved = Settings::load(&path);
         assert_eq!(saved.cue(), CueKind::Snooker);
-        assert_eq!(saved.side_spin_mode(), SideSpinMode::Parallel);
+        assert_eq!(saved.side_spin_mode(), SideSpinMode::BridgePivot);
         assert_eq!(saved.lighting(), LightingQuality::Cinematic);
         assert_eq!(saved.profile(), custom);
         assert!((saved.aim().strike_volume - 0.60).abs() < 1e-6);
@@ -1519,11 +1519,11 @@ mod tests {
         key(&mut app, KeyCode::ArrowRight);
         assert_eq!(profile(&app), CueProfile::new(7, TipHardness::Medium));
         key(&mut app, KeyCode::Home);
-        assert_eq!(mode(&app), SideSpinMode::BridgePivot);
+        assert_eq!(mode(&app), SideSpinMode::Parallel);
         assert_eq!(lighting(&app), LightingQuality::Balanced);
         key(&mut app, KeyCode::Escape);
         assert_eq!(lighting(&app), LightingQuality::Cinematic);
-        assert_eq!(mode(&app), SideSpinMode::Parallel);
+        assert_eq!(mode(&app), SideSpinMode::BridgePivot);
         assert!((app.world().resource::<Settings>().speed_limit(12.) - 6.4).abs() < 1e-6);
         assert_eq!(profile(&app), custom);
         key(&mut app, KeyCode::F2);
@@ -1535,7 +1535,7 @@ mod tests {
         let mut reset = Settings::load(&path);
         assert_eq!(reset.cue(), CueKind::Snooker);
         assert_eq!(reset.aim().squirt_scale, 1.);
-        assert_eq!(reset.side_spin_mode(), SideSpinMode::BridgePivot);
+        assert_eq!(reset.side_spin_mode(), SideSpinMode::Parallel);
         assert_eq!(reset.lighting(), LightingQuality::Balanced);
         reset.break_shortcut(false);
         assert_eq!(reset.speed_limit(12.), 12.);
